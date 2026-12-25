@@ -16,6 +16,7 @@ template <> inline const GUID& wv_iid<ICoreWebView2WebMessageReceivedEventHandle
 template <> inline const GUID& wv_iid<ICoreWebView2AcceleratorKeyPressedEventHandler>() { static const GUID g = { 0xb29c7e28, 0xfa79, 0x41a8, { 0x8e, 0x44, 0x65, 0x81, 0x1c, 0x76, 0xdc, 0xb2 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>() { static const GUID g = { 0xb99369f3, 0x9b11, 0x47b5, { 0xbc, 0x6f, 0x8e, 0x78, 0x95, 0xfc, 0xea, 0x17 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2ExecuteScriptCompletedHandler>() { static const GUID g = { 0x49511172, 0xcc67, 0x4bca, { 0x99, 0x23, 0x13, 0x71, 0x12, 0xf4, 0xc4, 0xcc } }; return g; }
+template <> inline const GUID& wv_iid<ICoreWebView2CapturePreviewCompletedHandler>() { static const GUID g = { 0x697e05e9, 0x3d8f, 0x45fa, { 0x96, 0xf4, 0x8f, 0xfe, 0x1e, 0xde, 0xda, 0xf5 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2DownloadStartingEventHandler>() { static const GUID g = { 0xefedc989, 0xc396, 0x41ca, { 0x83, 0xf7, 0x07, 0xf8, 0x45, 0xa5, 0x57, 0x24 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2TrySuspendCompletedHandler>() { static const GUID g = { 0x00f206a7, 0x9d17, 0x4605, { 0x91, 0xf6, 0x4e, 0x8e, 0x4d, 0xe1, 0x92, 0xe3 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2ClearBrowsingDataCompletedHandler>() { static const GUID g = { 0xe9710a06, 0x1d1d, 0x49b2, { 0x82, 0x34, 0x22, 0x6f, 0x35, 0x84, 0x6a, 0xe5 } }; return g; }

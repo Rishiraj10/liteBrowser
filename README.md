@@ -22,6 +22,17 @@ and **Control Panel > Programs and Features**, so it can be uninstalled like any
 other app. No administrator rights are needed. Your profile data in
 `%LOCALAPPDATA%\LiteBrowser` is kept when you reinstall or update.
 
+**Default browser:** the installer — and Blake itself on its first normal start —
+registers Blake per-user in Windows, so it is listed in **Settings > Apps >
+Default apps** and in the "Open with" picker. Choose Blake there and click
+**Set default** to open `http` and `https` links, web documents (`.htm`, `.html`,
+`.shtml`, `.xht`, `.xhtml`, `.mht`, `.mhtml`, `.svg`, `.webp`) and `.pdf` files
+with it. Windows only changes your defaults when you pick them; the installer
+does not hijack existing associations. `mailto:`, `tel:`, `sms:`, `irc:` and
+`ftp:` links are deliberately left alone, so making Blake the default browser
+never breaks e-mail, phone or FTP links. Uninstalling removes the registration
+unless it points at another copy of Blake.
+
 Silent install from a terminal:
 
 ```powershell
@@ -97,9 +108,11 @@ The WebView2 SDK headers and loader DLL are vendored in
 ### Publishing a release
 
 Before building, bump the version in `native\assets\app.rc` (`FILEVERSION`,
-`PRODUCTVERSION`, `FileVersion`, `ProductVersion`) and `kAppVersion` in
-`installer\src\common.h` so they match. After `native\build.ps1` and
-`installer\build_setup.ps1` have run:
+`PRODUCTVERSION`, `FileVersion`, `ProductVersion`), `native\assets\app.manifest`,
+`kAppVersion` in `installer\src\common.h` and the installer resources
+(`installer\src\setup.rc`, `uninstall.rc`, `setup.manifest`, `uninstall.manifest`)
+so they all match. After `native\build.ps1` and `installer\build_setup.ps1` have
+run:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\release.ps1
@@ -127,9 +140,18 @@ Normal use needs no environment variables. For testing:
 
 ## Features
 
+**Links and documents**
+- Opens web links and local documents handed to it by Windows: `Blake.exe
+  "https://…"` starts on that page, `Blake.exe "C:\path\page.html"` (paths with
+  spaces included) opens the file, and a link clicked in another app opens as a
+  new tab in the running window.
+
 **Tabs and windows**
 - Horizontal tabs, a vertical tab sidebar, split view, tab groups, pinned tabs,
   tab hibernation, muting, duplicating, detaching, and reopen closed tab.
+- Vertical sidebar glass: when the hover-revealed sidebar is open, the glass
+  backdrop always shows the page currently behind it, including after switching
+  tabs from the sidebar.
 - Containers keep cookies and site data separate so several accounts on one site
   can be signed in side by side.
 - Incognito windows use a temporary profile that saves no history.
@@ -245,6 +267,7 @@ and cloud setup continue to work.
 | Path | Purpose |
 | --- | --- |
 | `native\src\app.cpp` | Win32 host: windows, WebView2 tabs, native panels, settings, IPC |
+| `native\src\browser_reg.h` | Per-user Windows registration as a browser and handler for web links and documents (shared by the app, installer and uninstaller) |
 | `native\src\web_ui.h` | Embedded UI pages (toolbar, New Tab, Settings, Extensions, menu, sidebar) |
 | `native\src\close_ui.h`, `perm_ui.h`, `restore_ui.h` | Embedded HTML for close confirmation, permission prompts, restore prompt |
 | `native\src\cloud_sync.cpp/.h` | Blake Cloud Service: Google sign-in, Firebase session, Drive record sync, encryption |

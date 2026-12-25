@@ -47,6 +47,7 @@
 #include "resource.h"
 #include "shields_bridge.h"
 #include "cloud_sync.h"
+#include "browser_reg.h"
 
 namespace {
 
@@ -87,6 +88,7 @@ const int kTimerSidebarReveal = 16;            // reveal the sidebar popup after
 const int kTimerTabDrag = 17;                  // safety net: finish a tab drag whose page stopped reporting (button released)
 const int kTimerCloud = 18;                    // Blake Cloud Service: debounce after a local change before syncing
 const int kTimerIdle = 19;                     // Memory Saver: lower memory priority while Blake is minimized, unfocused or idle
+const int kTimerSidebarBackdrop = 20;          // re-capture the sidebar's over-the-page snapshot after the active page changes under it
 const ULONGLONG kBalancedSuspendDelayMs = 30000; // how long a hidden tab stays alive in Balanced before it may be suspended
 const ULONGLONG kIdleLowDelayMs = 30000;       // how long Blake must be unfocused or idle before Memory Saver lowers priority
 const UINT WM_APP_SHIELD_JOB = WM_APP + 9;
@@ -5648,6 +5650,8 @@ public:
     // of the wallpaper slice. Docked beside the page the snapshot is empty and the wallpaper stays.
     std::wstring sidebar_backdrop_url_;      // data: URL of the last page snapshot (empty = none)
     std::wstring last_sidebar_backdrop_msg_; // last lb-backdrop message posted to the sidebar page
+    bool sidebar_backdrop_is_page_ = false;  // snapshot is a full capture of the active page WebView (anchored to its bounds)
+    unsigned sidebar_backdrop_gen_ = 0;      // generation of the async page capture, so late results are dropped
     RECT last_sidebar_win_rc_{};
     RECT last_sidebar_ctl_rc_{};
     bool has_last_sidebar_ctl_rc_ = false;
@@ -5973,6 +5977,9 @@ public:
     void ClearSiteData(const std::wstring& site);
     void PositionSidebarPopup();
     void ClearSidebarBackdrop();
+    void ScheduleSidebarBackdropRefresh(int delay_ms);
+    void CaptureSidebarBackdropFromPage();
+    void OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url);
     void RevealSidebar();
     void OnSidebarController(HRESULT hr, ICoreWebView2Controller* c);
     void OnPanelController(HRESULT hr, ICoreWebView2Controller* c);
@@ -6591,6 +6598,39 @@ struct EvalCb : ComBase<ICoreWebView2ExecuteScriptCompletedHandler> {
     EvalCb(App* a, int i, const wchar_t* k) : app(a), id(i), kind(k) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, LPCWSTR result) override {
         if (app && !app->shutting_down_) app->OnScriptResult(id, kind, hr, result);
+        return S_OK;
+    }
+};
+static std::wstring UiBase64(const unsigned char* data, size_t len);
+// Result of ICoreWebView2::CapturePreview (active page WebView -> JPEG stream -> data: URL). Used to
+// refresh the sidebar's glass-over-page snapshot while the panel covers the page it depicts.
+struct BackdropCaptureCb : ComBase<ICoreWebView2CapturePreviewCompletedHandler> {
+    App* app;
+    unsigned gen;
+    IStream* stream;
+    BackdropCaptureCb(App* a, unsigned g, IStream* s) : app(a), gen(g), stream(s) {
+        if (stream) stream->AddRef();
+    }
+    ~BackdropCaptureCb() {
+        if (stream) stream->Release();
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr) override {
+        std::wstring url;
+        if (SUCCEEDED(hr) && stream) {
+            STATSTG st{};
+            if (SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 &&
+                st.cbSize.QuadPart <= (16u << 20)) {
+                std::string bytes((size_t)st.cbSize.QuadPart, '\0');
+                LARGE_INTEGER zero{};
+                ULONG got = 0;
+                if (SUCCEEDED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)) &&
+                    SUCCEEDED(stream->Read(&bytes[0], (ULONG)bytes.size(), &got)) && got > 0) {
+                    url = L"data:image/jpeg;base64," +
+                          UiBase64(reinterpret_cast<const unsigned char*>(bytes.data()), (size_t)got);
+                }
+            }
+        }
+        if (app && !app->shutting_down_) app->OnSidebarBackdropCaptured(gen, url);
         return S_OK;
     }
 };
@@ -9923,7 +9963,7 @@ void App::ApplyCloudMergedData() {
 std::wstring AppVersionString() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
-    cached = L"1.0.1.0";
+    cached = L"1.0.2.0";
     wchar_t path[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return cached;
     DWORD dummy = 0;
@@ -11280,6 +11320,15 @@ void App::PositionShieldsPanel() {
 // Defined next to the WIC helpers below; snapshots the screen rect and returns a JPEG data: URL.
 static std::wstring UiCaptureBackdropUrl(int sx, int sy, int sw, int sh);
 
+// Physical px -> CSS px in tenths, formatted by hand (no locale-dependent %f in swprintf). Negative
+// values are valid JSON numbers ("-12.5").
+static std::wstring TenthsOfPx(long long px, UINT dpi) {
+    long long v = (px * 960 + (px >= 0 ? (long long)dpi / 2 : -(long long)dpi / 2)) / (long long)dpi;
+    bool neg = v < 0;
+    if (neg) v = -v;
+    return std::wstring(neg ? L"-" : L"") + std::to_wstring(v / 10) + L"." + std::to_wstring(v % 10);
+}
+
 void App::PositionSidebarPopup() {
     if (!hwnd_ || !sidebar_hwnd_) return;
     bool main_visible = IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
@@ -11353,31 +11402,38 @@ void App::PositionSidebarPopup() {
         if (has_ov) {
             // Already covered by the visible popup (re-layout with the panel in the same spot):
             // keep the snapshot taken when the panel opened; it is re-stretched to the new box.
+            // A page capture (sidebar_backdrop_is_page_) is anchored to the active page WebView and
+            // is refreshed when that page changes, so it is never replaced by a screen grab here.
             bool covered = sidebar_visible_ && last_sidebar_win_rc_.right > last_sidebar_win_rc_.left &&
                            last_sidebar_win_rc_.left <= ov.left && last_sidebar_win_rc_.top <= ov.top &&
                            last_sidebar_win_rc_.right >= ov.right && last_sidebar_win_rc_.bottom >= ov.bottom;
-            if (!covered && main_visible && !pending_show_ && !IsIconic(hwnd_)) {
+            if (!covered && !sidebar_backdrop_is_page_ && main_visible && !pending_show_ && !IsIconic(hwnd_)) {
                 std::wstring url = UiCaptureBackdropUrl((int)ov.left, (int)ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
                 if (!url.empty()) sidebar_backdrop_url_ = url;
             }
         } else {
             sidebar_backdrop_url_.clear();
+            sidebar_backdrop_is_page_ = false;
         }
         if (sidebar_backdrop_url_.empty()) {
             ClearSidebarBackdrop();
         } else if (sidebar_webview_ && sidebar_ready_) {
-            // Snapshot box in the sidebar page's CSS px, relative to the panel's top-left. Geometry
-            // is formatted in tenths with integers (no locale-dependent %f in swprintf).
-            long long rx10 = ((long long)(ov.left - x) * 960 + dpi / 2) / dpi;
-            long long ry10 = ((long long)(ov.top - y) * 960 + dpi / 2) / dpi;
-            long long rw10 = ((long long)(ov.right - ov.left) * 960 + dpi / 2) / dpi;
-            long long rh10 = ((long long)(ov.bottom - ov.top) * 960 + dpi / 2) / dpi;
-            wchar_t head[256];
-            swprintf(head, 256,
-                L"{\"type\":\"lb-backdrop\",\"x\":%d.%d,\"y\":%d.%d,\"w\":%d.%d,\"h\":%d.%d,\"url\":\"",
-                (int)(rx10 / 10), (int)(rx10 % 10), (int)(ry10 / 10), (int)(ry10 % 10),
-                (int)(rw10 / 10), (int)(rw10 % 10), (int)(rh10 / 10), (int)(rh10 % 10));
-            std::wstring msg = std::wstring(head) + sidebar_backdrop_url_ + L"\"}";
+            // Snapshot box in the sidebar page's CSS px, relative to the panel's top-left. A screen
+            // snapshot covers exactly the overlap; a page capture covers the whole active page
+            // WebView, so the sidebar places it at the page's own spot (possibly outside the panel,
+            // where the panel's own bounds clip it).
+            RECT box = ov;
+            if (sidebar_backdrop_is_page_) {
+                RECT wr = last_content_rc_;
+                Tab* at = ActiveTab();
+                if (at && at->has_bounds) wr = at->last_bounds;
+                box = {tl.x + wr.left, tl.y + wr.top, tl.x + wr.right, tl.y + wr.bottom};
+            }
+            std::wstring msg = L"{\"type\":\"lb-backdrop\",\"x\":" + TenthsOfPx(box.left - x, dpi) +
+                               L",\"y\":" + TenthsOfPx(box.top - y, dpi) +
+                               L",\"w\":" + TenthsOfPx(box.right - box.left, dpi) +
+                               L",\"h\":" + TenthsOfPx(box.bottom - box.top, dpi) +
+                               L",\"url\":\"" + sidebar_backdrop_url_ + L"\"}";
             if (msg != last_sidebar_backdrop_msg_) {
                 last_sidebar_backdrop_msg_ = msg;
                 sidebar_webview_->PostWebMessageAsJson(msg.c_str());
@@ -11434,6 +11490,40 @@ void App::PositionSidebarPopup() {
             SetTimer(hwnd_, kTimerSidebarReveal, 80, nullptr);
         }
     }
+}
+
+// The over-the-page snapshot is only valid while the page under the panel stays the same. When the
+// active page changes while the panel is still shown (switching tabs from the sidebar, a page
+// finishing loading, an internal page becoming ready) the panel covers the very area a screen grab
+// would need, so the active tab's WebView is captured directly a moment later, once it has painted
+// the new page, and the picture is re-anchored to that WebView's current bounds.
+void App::ScheduleSidebarBackdropRefresh(int delay_ms) {
+    if (!hwnd_ || shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_) return;
+    if (sidebar_backdrop_url_.empty()) return;  // nothing under the glass (docked beside the page / hidden)
+    SetTimer(hwnd_, kTimerSidebarBackdrop, (UINT)std::max(1, delay_ms), nullptr);
+}
+
+void App::CaptureSidebarBackdropFromPage() {
+    if (shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_) return;
+    if (sidebar_backdrop_url_.empty()) return;
+    Tab* t = ActiveTab();
+    if (!t || !t->webview || !t->controller || !t->visible || t->internal_pending || minimized_) return;
+    IStream* stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return;
+    unsigned gen = ++sidebar_backdrop_gen_;
+    auto* cb = new BackdropCaptureCb(this, gen, stream);
+    HRESULT hr = t->webview->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, stream, cb);
+    cb->Release();
+    stream->Release();
+    if (FAILED(hr)) ++sidebar_backdrop_gen_;  // drop anything that still arrives for this attempt
+}
+
+void App::OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url) {
+    if (shutting_down_ || gen != sidebar_backdrop_gen_ || data_url.empty()) return;
+    if (!sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || sidebar_backdrop_url_.empty()) return;
+    sidebar_backdrop_url_ = data_url;
+    sidebar_backdrop_is_page_ = true;
+    PositionSidebarPopup();
 }
 
 void App::RevealSidebar() {
@@ -13064,6 +13154,8 @@ void App::ClearSidebarBackdrop() {
     // applies when the panel is beside the page / hidden) and forget the cached picture so the
     // next reveal snapshots the page fresh.
     sidebar_backdrop_url_.clear();
+    sidebar_backdrop_is_page_ = false;
+    ++sidebar_backdrop_gen_;  // a page capture still in flight is now stale
     static const wchar_t kEmpty[] = L"{\"type\":\"lb-backdrop\",\"url\":\"\"}";
     if (!sidebar_webview_ || !sidebar_ready_) { last_sidebar_backdrop_msg_.clear(); return; }
     if (last_sidebar_backdrop_msg_ == kEmpty) return;
@@ -17222,6 +17314,15 @@ void App::OnClearDataDone(HRESULT hr) {
 std::wstring App::NormalizeInput(const std::wstring& raw) const {
     std::wstring s = Trim(raw);
     if (s.empty()) return std::wstring();
+    // Local files handed to Blake by Windows (a double-clicked .html/.pdf/..., "Open with", or a URL
+    // association) arrive as a plain path such as C:\dir\page.html. Open existing files as file:/// URLs.
+    bool drive_path = s.size() >= 3 && s[1] == L':' && (s[2] == L'\\' || s[2] == L'/') &&
+                      ((s[0] >= L'A' && s[0] <= L'Z') || (s[0] >= L'a' && s[0] <= L'z'));
+    bool unc_path = s.size() > 2 && s[0] == L'\\' && s[1] == L'\\';
+    if (drive_path || unc_path) {
+        DWORD attr = GetFileAttributesW(s.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return FileUrlFromPath(s);
+    }
     if (StartsWithI(s, L"about:home") || StartsWithI(s, L"about:newtab") || StartsWithI(s, L"lite://newtab")) return CurrentNewTabUrl();
     if (StartsWithI(s, L"lite://extensions") || StartsWithI(s, L"helium://extensions")) return extensions_url_;
     if (StartsWithI(s, L"lite://settings") || StartsWithI(s, L"helium://settings")) {
@@ -17893,6 +17994,7 @@ void App::CloseTab(int id, bool remember) {
         TouchMruTab(active_id_);
         Layout();
         FocusActiveContent();
+        ScheduleSidebarBackdropRefresh(140);
     }
     // Only one tab left: there is no "all tabs" to confirm any more.
     if (close_hwnd_ && IsWindowVisible(close_hwnd_) && tabs_.size() <= 1) {
@@ -17975,6 +18077,9 @@ void App::SwitchTab(int id) {
             zoom_mgr_.SyncFromNative(t->controller);
         }
     }
+    // Switching tabs from the open sidebar leaves the panel hovering over the page: let the glass
+    // snapshot under it follow the newly active page instead of keeping the previous one.
+    ScheduleSidebarBackdropRefresh(140);
     ScheduleState();
 }
 
@@ -18823,6 +18928,9 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
     if (t->is_settings) SendSettingsPageState(t);
     if (t->is_extensions) SendExtensionsPageState(t);
     Layout();
+    // A page that just finished loading under an open hover-sidebar panel changes the picture
+    // behind the glass: re-capture it from the page WebView shortly.
+    if (t->id == active_id_) ScheduleSidebarBackdropRefresh(160);
     ScheduleState();
     ScheduleTrim();
 }
@@ -20050,16 +20158,19 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     }
     if (StartsWithI(msg, L"newtabready")) {
         if (t->internal_pending) { t->internal_pending = false; Layout(); }
+        if (t->id == active_id_) ScheduleSidebarBackdropRefresh(90);
         if (t->is_newtab) SendNewTabState(t);
         return;
     }
     if (StartsWithI(msg, L"settingsready")) {
         if (t->internal_pending) { t->internal_pending = false; Layout(); }
+        if (t->id == active_id_) ScheduleSidebarBackdropRefresh(90);
         if (t->is_settings) SendSettingsPageState(t);
         return;
     }
     if (StartsWithI(msg, L"extready")) {
         if (t->internal_pending) { t->internal_pending = false; Layout(); }
+        if (t->id == active_id_) ScheduleSidebarBackdropRefresh(90);
         if (t->is_extensions) {
             SendExtensionsPageState(t);
             RefreshBrowserExtensions();
@@ -20489,6 +20600,7 @@ void App::Shutdown() {
         KillTimer(hwnd_, kTimerSiteUsage);
         KillTimer(hwnd_, kTimerTabDrag);
         KillTimer(hwnd_, kTimerCloud);
+        KillTimer(hwnd_, kTimerSidebarBackdrop);
         cloud_timer_armed_ = false;
         KillTimer(hwnd_, 2);
     }
@@ -21225,6 +21337,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->OnCloudTimer();
                 return 0;
             }
+            if (wp == kTimerSidebarBackdrop) {
+                KillTimer(hwnd, kTimerSidebarBackdrop);
+                app->CaptureSidebarBackdropFromPage();
+                return 0;
+            }
             break;
         case WM_APP_STATE:
             app->SendStateNow();
@@ -21352,6 +21469,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (mutex) CloseHandle(mutex);
         if (SUCCEEDED(co)) CoUninitialize();
         return 0;
+    }
+    // Keep Blake listed in Settings > Apps > Default apps: registers the per-user browser entries on
+    // first run and refreshes them when they already point at this executable. Skipped in dev/test
+    // runs (LB_DEV / LB_DATA_DIR / --incognito / --new-window), which must not touch the real registry.
+    if (!dev_mode && GetEnvironmentVariableW(L"LB_DATA_DIR", nullptr, 0) == 0) {
+        wchar_t self_path[MAX_PATH] = {};
+        DWORD self_len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+        if (self_len > 0 && self_len < MAX_PATH) lbreg::EnsureRegistered(std::wstring(self_path, self_len));
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);

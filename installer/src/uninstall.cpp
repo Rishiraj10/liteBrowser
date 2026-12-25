@@ -79,6 +79,8 @@ static void RemoveAppFiles(const std::wstring& dir) {
 static bool DoRemove(bool deleteData) {
     if (BlakeRunningFrom(g_dir)) return false;
     RemoveShortcuts();
+    // Removes the Default apps registration only when it points at this copy of Blake.
+    lbreg::UnregisterBrowser(g_dir + L"\\Blake.exe");
     SHDeleteKeyW(HKEY_CURRENT_USER, kUninstallKey);
     if (deleteData) RemoveDataDir();
     RemoveAppFiles(g_dir);

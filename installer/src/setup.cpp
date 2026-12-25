@@ -163,6 +163,10 @@ static bool InstallAll(HWND hwnd, const std::wstring& dir, bool desktop, bool st
     RegSetDword(HKEY_CURRENT_USER, kUninstallKey, L"NoModify", 1);
     RegSetDword(HKEY_CURRENT_USER, kUninstallKey, L"NoRepair", 1);
     RegSetDword(HKEY_CURRENT_USER, kUninstallKey, L"EstimatedSize", total / 1024);
+
+    // Register Blake (per-user) as a browser and handler for web links and web documents, so it is
+    // listed in Settings > Apps > Default apps. Best effort: a registry failure must not fail the install.
+    lbreg::RegisterBrowser(target);
     return true;
 }
 
