@@ -139,42 +139,50 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-install.ps1
   an in-place `/U` upgrade, and restores your own Blake registration and
   shortcuts afterwards.
 
-After the builds:
+To publish, just commit and push to `main`. The **Auto Release** workflow
+(`.github\workflows\auto-release.yml`) runs on every push to `main` and does the
+whole release:
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File installer\release.ps1
-```
+1. Takes the newest `vX.Y.Z` tag and bumps the patch part (`v1.0.5` becomes
+   `v1.0.6`).
+2. Runs `tools\bump-version.ps1 -Version 1.0.6`, commits the bump as
+   `chore(release): v1.0.6 [skip release]` and pushes it to `main`.
+3. Creates and pushes the annotated tag `v1.0.6`.
+4. Calls the **Release** workflow (`.github\workflows\release.yml`) for that tag.
+   It builds Blake and the installer on `windows-latest`, runs
+   `check-version.ps1 -Tag`, `verify-install.ps1` and `release.ps1`, and creates
+   the GitHub release with `Blake_Setup_v1.0.6.exe` attached (a copy of the
+   installer) next to `BlakeSetup.exe`, which is the asset the in-app updater
+   downloads. If `docs\release-notes\<tag>.md` exists it is used as the release
+   body (`@@SIZE@@` and `@@SHA@@` are replaced with the installer's size and
+   SHA-256), otherwise GitHub generates the notes. A tag that does not match the
+   built version fails before anything is published.
 
-This runs `tools\check-version.ps1` (including the tag check), confirms
-`BlakeSetup.exe` is newer than every file in `native\bin`, and prints the
-installer's SHA-256, size and signing status. To publish, push the release commit
-and then push a version tag:
+Notes on the automatic release:
 
-```powershell
-git tag -a v1.0.6 -m "Blake v1.0.6"
-git push origin v1.0.6
-```
-
-The **Release** workflow (`.github\workflows\release.yml`) runs on `v*` tags. It
-builds Blake and the installer on `windows-latest`, runs
-`check-version.ps1 -Tag`, `verify-install.ps1` and `release.ps1`, and creates the
-GitHub release with `BlakeSetup.exe` attached. If `docs\release-notes\<tag>.md`
-exists it is used as the release body (`@@SIZE@@` and `@@SHA@@` are
-replaced with the installer's size and SHA-256), otherwise GitHub generates the
-notes. A tag that does not match the built version fails before anything is
-published.
+- Put `[skip release]` in a commit message to push without releasing.
+- Pushes made with the workflow's own token do not start other workflows, which
+  is why Auto Release calls Release directly; each push still produces at most
+  one release.
+- Re-running a failed Auto Release run never bumps twice: when `main` is already
+  at the release commit it only retries publishing that tag (or does nothing when
+  the release already exists).
+- To release a `minor` or `major` bump instead of `patch`, start **Auto Release**
+  from the Actions tab by hand and pick the version part.
+- If you bumped the version yourself (bump-version.ps1 + commit), the next push
+  to `main` tags and releases exactly that version instead of bumping again.
+- You can still tag by hand (`git tag -a v1.0.6 -m "Blake v1.0.6"` then
+  `git push origin v1.0.6`); the Release workflow runs on `v*` tags too, and can
+  be started from the Actions tab with an existing tag to rebuild/publish it.
+- The `chore(release)` commit changes version strings only; the binaries
+  committed in the repository stay at the version they were last built at, since
+  CI builds fresh ones from source for every release.
 
 The **CI** workflow (`.github\workflows\ci.yml`) runs on every push to `main`, pull
 request and manual dispatch: it installs MinGW-w64 (MSYS2) and the Rust
 `stable-x86_64-pc-windows-gnu` toolchain, builds Blake and the installer, runs both
 verification scripts and uploads `native\bin` and `BlakeSetup.exe` as a build
-artifact. Both workflows can be started from the repository's **Actions** tab.
-
-Alternatively, with the GitHub CLI (`gh`) installed and signed in, run
-`installer\release.ps1 -Publish` from a clean working tree to create the release
-locally. Keep the repository public: the in-app updater reads the GitHub
-"latest release" feed and private releases return HTTP 404 to it. Do not rebuild
-the installer after publishing, or the published SHA-256 changes.
+artifact. All three workflows can be started from the repository's **Actions** tab.
 
 ### Development hooks
 
@@ -346,7 +354,7 @@ and cloud setup continue to work.
 | `native\bin\` | Built application and runtime files |
 | `installer\` | `BlakeSetup.exe` wizard + uninstaller; sources in `installer\src\`, build script `installer\build_setup.ps1`, release helper `installer\release.ps1` |
 | `tools\` | `bump-version.ps1` (update every version site), `check-version.ps1` (source / binary / payload version check), `verify-install.ps1` (sandboxed installer test) |
-| `.github\workflows\` | `ci.yml` (build + verify on pushes and pull requests) and `release.yml` (build, verify and publish on `v*` tags) |
+| `.github\workflows\` | `ci.yml` (build + verify on pushes and pull requests), `auto-release.yml` (bump version, commit, tag and release on every push to `main`) and `release.yml` (build, verify and publish for a tag; runs on `v*` tags or when called by Auto Release) |
 | `docs\` | Cloud sync guide, known limits, architecture notes, `release-notes\` |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit together,

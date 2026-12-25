@@ -4,6 +4,18 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (for example v1.0.6). Must match kAppVersion in installer\src\common.h.'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and publish (for example v1.0.6). Must match kAppVersion in installer\src\common.h.'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install MinGW-w64 GCC (MSYS2)
         id: msys2
@@ -41,48 +55,52 @@ jobs:
 
       - name: Check version sources agree
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-version.ps1 -SkipBinaries -Tag $env:TAG
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/check-version.ps1 -SkipBinaries -Tag $env:TAG
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
 
       - name: Build Blake (native host + Rust cores)
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1
 
       - name: Build installer
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_setup.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./installer/build_setup.ps1
 
       - name: Check built binaries, embedded payload and tag
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-version.ps1 -Tag $env:TAG
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/check-version.ps1 -Tag $env:TAG
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
 
       - name: Sandboxed install / failure / upgrade test
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\verify-install.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/verify-install.ps1
 
       - name: Validate release
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\release.ps1 -Tag $env:TAG
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./installer/release.ps1 -Tag $env:TAG
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
 
       - name: Create GitHub Release
         shell: powershell
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:TAG
+          $setup = 'installer\BlakeSetup.exe'
+          $versionedName = "Blake_Setup_$tag.exe"
+          $versioned = Join-Path 'installer' $versionedName
+          Copy-Item -LiteralPath $setup -Destination $versioned -Force
           $notesFile = Join-Path 'docs\release-notes' ($tag + '.md')
-          $ghArgs = @('release', 'create', $tag, 'installer\BlakeSetup.exe', '--repo', $env:REPO, '--title', "Blake $tag", '--verify-tag')
+          $ghArgs = @('release', 'create', $tag, $versioned, $setup, '--repo', $env:REPO, '--title', "Blake $tag", '--verify-tag')
           if (Test-Path -LiteralPath $notesFile) {
-            $sha = (Get-FileHash -LiteralPath 'installer\BlakeSetup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-            $size = (Get-Item -LiteralPath 'installer\BlakeSetup.exe').Length.ToString('N0')
+            $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item -LiteralPath $setup).Length.ToString('N0')
             $body = [IO.File]::ReadAllText($notesFile).Replace('@@SIZE@@', $size).Replace('@@SHA@@', $sha)
             $tmpNotes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
             [IO.File]::WriteAllText($tmpNotes, $body, (New-Object System.Text.UTF8Encoding($false)))
@@ -93,7 +111,9 @@ jobs:
           & gh @ghArgs
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)." }
           $asset = gh release view $tag --repo $env:REPO --json url,assets | ConvertFrom-Json
-          $remote = @($asset.assets | Where-Object { $_.name -eq 'BlakeSetup.exe' })
-          if ($remote.Count -ne 1) { throw 'BlakeSetup.exe is not attached to the release.' }
+          foreach ($want in @($versionedName, 'BlakeSetup.exe')) {
+            $remote = @($asset.assets | Where-Object { $_.name -eq $want })
+            if ($remote.Count -ne 1) { throw "$want is not attached to the release." }
+            Write-Host ("Asset {0}: {1} bytes  digest: {2}" -f $want, $remote[0].size, $remote[0].digest)
+          }
           Write-Host ("Published {0}: {1}" -f $tag, $asset.url)
-          Write-Host ("Asset size: {0} bytes  digest: {1}" -f $remote[0].size, $remote[0].digest)

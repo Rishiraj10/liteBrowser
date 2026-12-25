@@ -12,7 +12,7 @@ param(
 # Without -Publish it only validates the build (version metadata agrees between
 # native\bin\Blake.exe and installer\src\common.h, and BlakeSetup.exe is newer
 # than every file in native\bin), prints the installer SHA-256 and the release
-# steps to run by hand.
+# steps (pushing to main releases automatically through .github\workflows\auto-release.yml).
 #
 # With -Publish it uses the GitHub CLI (gh) to create the GitHub release with
 # installer\BlakeSetup.exe attached. The in-app updater reads the repository's
@@ -97,17 +97,20 @@ if ($dirty) {
 }
 
 function Show-ManualSteps {
-    Write-Host 'Manual release steps:'
-    Write-Host '  1. Commit and push the sources:'
-    Write-Host '       git add -A'
-    Write-Host ("       git commit -m ""Release {0}""" -f $Tag)
-    Write-Host '       git push'
-    Write-Host '  2. Create and push the version tag. The Release workflow (.github\workflows\release.yml)'
-    Write-Host '     builds, verifies and publishes the GitHub release with BlakeSetup.exe attached:'
-    Write-Host ("       git tag -a {0} -m ""Blake {0}""" -f $Tag)
-    Write-Host ("       git push origin {0}" -f $Tag)
-    Write-Host ("     Or on GitHub open Releases > Draft a new release, choose tag {0}," -f $Tag)
-    Write-Host '     attach installer\BlakeSetup.exe and publish. Do not rebuild afterwards, or the published SHA-256 changes.'
+    Write-Host 'Publishing (automatic):'
+    Write-Host '  1. Commit and push your changes to main.'
+    Write-Host '  2. The Auto Release workflow (.github\workflows\auto-release.yml) bumps the patch version,'
+    Write-Host '     commits the bump, pushes the version tag and calls the Release workflow, which builds,'
+    Write-Host '     verifies and publishes the GitHub release with Blake_Setup_<tag>.exe and BlakeSetup.exe attached.'
+    Write-Host '     Add [skip release] to the commit message to push without releasing; start Auto Release'
+    Write-Host '     from the Actions tab to bump minor or major instead.'
+    Write-Host ''
+    Write-Host 'Manual alternative (the sources must already carry the version in the tag):'
+    Write-Host ("  git tag -a {0} -m ""Blake {0}""" -f $Tag)
+    Write-Host ("  git push origin {0}" -f $Tag)
+    Write-Host '  The Release workflow runs on v* tags too, or can be started from the Actions tab with the tag.'
+    Write-Host '  Or on GitHub open Releases > Draft a new release, choose the tag,'
+    Write-Host '  attach installer\BlakeSetup.exe and publish. Do not rebuild afterwards, or the published SHA-256 changes.'
     Write-Host '  3. The repository must be public. For a private repository the update feed returns HTTP 404 and people cannot download the asset.'
     Write-Host ''
     Write-Host 'Alternative feed: host a JSON manifest anywhere over HTTPS:'
@@ -140,7 +143,12 @@ if ($vis -eq 'PRIVATE' -and -not $AllowPrivate) {
 & gh release view $Tag --repo $Repo 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) { throw "Release $Tag already exists in $Repo. Bump the version or choose another -Tag." }
 
-$ghArgs = @('release', 'create', $Tag, $setup, '--repo', $Repo, '--title', "Blake $Tag")
+# Upload a copy named Blake_Setup_<tag>.exe next to BlakeSetup.exe (the name the in-app
+# updater looks for first), exactly like the Release workflow does.
+$versionedName = "Blake_Setup_$Tag.exe"
+$versioned = Join-Path ([IO.Path]::GetTempPath()) $versionedName
+Copy-Item -LiteralPath $setup -Destination $versioned -Force
+$ghArgs = @('release', 'create', $Tag, $versioned, $setup, '--repo', $Repo, '--title', "Blake $Tag")
 if ($NotesFile) {
     if (-not (Test-Path $NotesFile)) { throw "Notes file not found: $NotesFile" }
     $ghArgs += @('--notes-file', (Resolve-Path $NotesFile).Path)
@@ -150,5 +158,7 @@ if ($NotesFile) {
     $ghArgs += @('--notes', "Blake $Tag")
 }
 & gh @ghArgs
-if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)." }
-Write-Host ("Published {0}. Attach hash: {1}" -f $Tag, $sha)
+$code = $LASTEXITCODE
+Remove-Item -LiteralPath $versioned -Force -ErrorAction SilentlyContinue
+if ($code -ne 0) { throw "gh release create failed (exit code $code)." }
+Write-Host ("Published {0} with {1} and BlakeSetup.exe attached. Installer SHA-256: {2}" -f $Tag, $versionedName, $sha)

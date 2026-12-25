@@ -1,0 +1,148 @@
+name: Auto Release
+
+# Every push to main gets a new version: the version is bumped from the latest v* tag,
+# the bump is committed and tagged, and the Release workflow builds, verifies and
+# publishes the GitHub release with Blake_Setup_<tag>.exe attached.
+# Add [skip release] to a commit message to push without releasing.
+# Pushes made with GITHUB_TOKEN do not trigger other workflows, so the release job below
+# calls .github/workflows/release.yml directly instead of relying on the tag push event.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version part to bump before releasing'
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]')
+    runs-on: windows-latest
+    outputs:
+      release: ${{ steps.next.outputs.release }}
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
+
+      - name: Bump version, commit, push tag
+        id: next
+        shell: powershell
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Fail([string]$Message) { throw $Message }
+          function GitQuiet {
+            param([string[]]$GitArgs)
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & git @GitArgs 2>$null | Out-Null; return $LASTEXITCODE }
+            finally { $ErrorActionPreference = $old }
+          }
+          function HasRelease([string]$TagName) {
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & gh release view $TagName --repo $env:REPO 2>$null | Out-Null; return ($LASTEXITCODE -eq 0) }
+            finally { $ErrorActionPreference = $old }
+          }
+
+          $bump = "$env:BUMP".Trim().ToLowerInvariant()
+          if (@('patch', 'minor', 'major') -notcontains $bump) { Fail "Invalid bump input: '$bump'" }
+
+          # Re-run safety: if main is already at a release commit whose tag exists, never bump again.
+          # Publish that tag when its release is missing; do nothing when it is already published.
+          $headMsg = (& git log -1 --format=%s HEAD | Out-String).Trim()
+          if ($headMsg -match '^chore\(release\):\s*(v\d+\.\d+\.\d+)\b') {
+            $existing = $Matches[1]
+            if ((GitQuiet @('rev-parse', '-q', '--verify', "refs/tags/$existing")) -eq 0) {
+              if (HasRelease $existing) {
+                Write-Host "Release $existing is already published for the latest commit on main; nothing to do."
+                Add-Content -Path $env:GITHUB_OUTPUT -Value 'release=false'
+                exit 0
+              }
+              Write-Host "Release commit for $existing is already on main but its release is missing; publishing $existing."
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$existing"
+              Add-Content -Path $env:GITHUB_OUTPUT -Value 'release=true'
+              exit 0
+            }
+          }
+
+          # Base version: newest vX.Y.Z tag, else kAppVersion from installer\src\common.h.
+          $tags = @(& git tag --list 'v*' --sort=-v:refname)
+          $base = $null
+          foreach ($t in $tags) {
+            if ($t -match '^v(\d+)\.(\d+)\.(\d+)$') { $base = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3]); break }
+          }
+          if (-not $base) {
+            $common = [IO.File]::ReadAllText((Join-Path (Get-Location) 'installer\src\common.h'))
+            $m = [regex]::Match($common, 'kAppVersion\[\]\s*=\s*L"(\d+)\.(\d+)\.(\d+)"')
+            if (-not $m.Success) { Fail 'Could not find the current version in tags or installer\src\common.h.' }
+            $base = @([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
+          }
+          if ($bump -eq 'major') { $next = @(($base[0] + 1), 0, 0) }
+          elseif ($bump -eq 'minor') { $next = @($base[0], ($base[1] + 1), 0) }
+          else { $next = @($base[0], $base[1], ($base[2] + 1)) }
+          while ($true) {
+            $ver = '{0}.{1}.{2}' -f $next[0], $next[1], $next[2]
+            if ((GitQuiet @('rev-parse', '-q', '--verify', "refs/tags/v$ver")) -ne 0) { break }
+            $next[2]++
+          }
+          Write-Host ("Version bump ({0}): {1} -> {2}" -f $bump, ($base -join '.'), $ver)
+
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\bump-version.ps1 -Version $ver
+          if ($LASTEXITCODE -ne 0) { Fail "tools\bump-version.ps1 failed (exit code $LASTEXITCODE)." }
+
+          # Sources already at $ver (a manual bump) only need a tag; otherwise commit the bump first.
+          $dirty = -not [string]::IsNullOrWhiteSpace((& git status --porcelain | Out-String))
+          $tag = "v$ver"
+          if ($dirty) {
+            & git config user.name 'github-actions[bot]'
+            & git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            & git add -A
+            if ($LASTEXITCODE -ne 0) { Fail 'git add failed.' }
+            & git commit -m "chore(release): $tag [skip release]"
+            if ($LASTEXITCODE -ne 0) { Fail 'git commit failed.' }
+            & git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { Fail 'git push origin HEAD:main failed.' }
+            Write-Host "Committed the $ver version bump and pushed it to main."
+          } else {
+            Write-Host "Sources already carry version $ver; tagging the current commit."
+          }
+          & git tag -a $tag -m "Blake $tag"
+          if ($LASTEXITCODE -ne 0) { Fail "git tag $tag failed." }
+          & git push origin $tag
+          if ($LASTEXITCODE -ne 0) { Fail "git push origin $tag failed." }
+          Write-Host "Pushed tag $tag."
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value 'release=true'
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
