@@ -5652,6 +5652,9 @@ public:
     std::wstring last_sidebar_backdrop_msg_; // last lb-backdrop message posted to the sidebar page
     bool sidebar_backdrop_is_page_ = false;  // snapshot is a full capture of the active page WebView (anchored to its bounds)
     unsigned sidebar_backdrop_gen_ = 0;      // generation of the async page capture, so late results are dropped
+    int sidebar_backdrop_tab_ = 0;           // tab id the snapshot depicts (it is dropped as soon as another tab is active)
+    bool sidebar_over_page_ = false;         // the shown panel currently overlaps the content page (a page snapshot belongs under it)
+    int sidebar_backdrop_attempts_ = 0;      // retries used for the current refresh (a just-resumed tab may need a moment before it can be captured)
     RECT last_sidebar_win_rc_{};
     RECT last_sidebar_ctl_rc_{};
     bool has_last_sidebar_ctl_rc_ = false;
@@ -5978,6 +5981,7 @@ public:
     void PositionSidebarPopup();
     void ClearSidebarBackdrop();
     void ScheduleSidebarBackdropRefresh(int delay_ms);
+    void ArmSidebarBackdropRetry();
     void CaptureSidebarBackdropFromPage();
     void OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url);
     void RevealSidebar();
@@ -9963,7 +9967,7 @@ void App::ApplyCloudMergedData() {
 std::wstring AppVersionString() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
-    cached = L"1.0.2.0";
+    cached = L"1.0.3.0";
     wchar_t path[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return cached;
     DWORD dummy = 0;
@@ -11343,6 +11347,7 @@ void App::PositionSidebarPopup() {
             sidebar_visible_ = false;
         }
         // Hidden (or never shown): drop the page snapshot so the next reveal captures the page fresh.
+        sidebar_over_page_ = false;
         ClearSidebarBackdrop();
         return;
     }
@@ -11399,7 +11404,13 @@ void App::PositionSidebarPopup() {
         RECT ov{};
         bool has_ov = IntersectRect(&ov, &page_screen, &panel) != FALSE &&
                       (ov.right - ov.left) >= 8 && (ov.bottom - ov.top) >= 8;
+        sidebar_over_page_ = has_ov;
         if (has_ov) {
+            // The snapshot must never show a page that is no longer under the panel: the moment
+            // another tab becomes active, forget the picture of the previous one (the sidebar drops
+            // it right away instead of keeping the old page behind the glass while the new page is
+            // captured). The capture trigger re-captures the active page from its own WebView.
+            if (!sidebar_backdrop_url_.empty() && sidebar_backdrop_tab_ != active_id_) ClearSidebarBackdrop();
             // Already covered by the visible popup (re-layout with the panel in the same spot):
             // keep the snapshot taken when the panel opened; it is re-stretched to the new box.
             // A page capture (sidebar_backdrop_is_page_) is anchored to the active page WebView and
@@ -11409,10 +11420,14 @@ void App::PositionSidebarPopup() {
                            last_sidebar_win_rc_.right >= ov.right && last_sidebar_win_rc_.bottom >= ov.bottom;
             if (!covered && !sidebar_backdrop_is_page_ && main_visible && !pending_show_ && !IsIconic(hwnd_)) {
                 std::wstring url = UiCaptureBackdropUrl((int)ov.left, (int)ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
-                if (!url.empty()) sidebar_backdrop_url_ = url;
+                if (!url.empty()) {
+                    sidebar_backdrop_url_ = url;
+                    sidebar_backdrop_tab_ = active_id_;
+                }
             }
         } else {
             sidebar_backdrop_url_.clear();
+            sidebar_backdrop_tab_ = 0;
             sidebar_backdrop_is_page_ = false;
         }
         if (sidebar_backdrop_url_.empty()) {
@@ -11499,30 +11514,53 @@ void App::PositionSidebarPopup() {
 // the new page, and the picture is re-anchored to that WebView's current bounds.
 void App::ScheduleSidebarBackdropRefresh(int delay_ms) {
     if (!hwnd_ || shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_) return;
-    if (sidebar_backdrop_url_.empty()) return;  // nothing under the glass (docked beside the page / hidden)
+    if (!sidebar_over_page_) return;  // nothing under the glass (docked beside the page / hidden)
+    sidebar_backdrop_attempts_ = 0;
     SetTimer(hwnd_, kTimerSidebarBackdrop, (UINT)std::max(1, delay_ms), nullptr);
 }
 
+// A capture taken right after a tab is shown (or while a hibernated tab is still resuming) can come
+// back empty. Try again a few times, backing off, so the glass ends up showing the active page
+// instead of staying on the wallpaper slice. Bounded, and dropped as soon as the panel hides or the
+// active tab changes (the generation guard in OnSidebarBackdropCaptured).
+void App::ArmSidebarBackdropRetry() {
+    if (shutting_down_ || !hwnd_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || !sidebar_over_page_) return;
+    static const int kDelaysMs[] = {120, 200, 320, 480, 700};
+    const int max_attempts = (int)(sizeof(kDelaysMs) / sizeof(kDelaysMs[0]));
+    if (sidebar_backdrop_attempts_ >= max_attempts) return;
+    int d = kDelaysMs[sidebar_backdrop_attempts_];
+    sidebar_backdrop_attempts_++;
+    SetTimer(hwnd_, kTimerSidebarBackdrop, (UINT)std::max(1, d), nullptr);
+}
+
 void App::CaptureSidebarBackdropFromPage() {
-    if (shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_) return;
-    if (sidebar_backdrop_url_.empty()) return;
+    if (shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || !sidebar_over_page_) return;
     Tab* t = ActiveTab();
-    if (!t || !t->webview || !t->controller || !t->visible || t->internal_pending || minimized_) return;
+    if (!t || !t->webview || !t->controller || !t->visible || t->internal_pending || t->suspended || minimized_) {
+        ArmSidebarBackdropRetry();
+        return;
+    }
     IStream* stream = nullptr;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) { ArmSidebarBackdropRetry(); return; }
     unsigned gen = ++sidebar_backdrop_gen_;
     auto* cb = new BackdropCaptureCb(this, gen, stream);
     HRESULT hr = t->webview->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, stream, cb);
     cb->Release();
     stream->Release();
-    if (FAILED(hr)) ++sidebar_backdrop_gen_;  // drop anything that still arrives for this attempt
+    if (FAILED(hr)) {
+        ++sidebar_backdrop_gen_;  // drop anything that still arrives for this attempt
+        ArmSidebarBackdropRetry();
+    }
 }
 
 void App::OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url) {
-    if (shutting_down_ || gen != sidebar_backdrop_gen_ || data_url.empty()) return;
-    if (!sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || sidebar_backdrop_url_.empty()) return;
+    if (shutting_down_ || gen != sidebar_backdrop_gen_) return;  // superseded (tab switched / panel hidden)
+    if (!sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || !sidebar_over_page_) return;
+    if (data_url.empty()) { ArmSidebarBackdropRetry(); return; }
     sidebar_backdrop_url_ = data_url;
+    sidebar_backdrop_tab_ = active_id_;
     sidebar_backdrop_is_page_ = true;
+    sidebar_backdrop_attempts_ = 0;
     PositionSidebarPopup();
 }
 
@@ -13154,6 +13192,7 @@ void App::ClearSidebarBackdrop() {
     // applies when the panel is beside the page / hidden) and forget the cached picture so the
     // next reveal snapshots the page fresh.
     sidebar_backdrop_url_.clear();
+    sidebar_backdrop_tab_ = 0;
     sidebar_backdrop_is_page_ = false;
     ++sidebar_backdrop_gen_;  // a page capture still in flight is now stale
     static const wchar_t kEmpty[] = L"{\"type\":\"lb-backdrop\",\"url\":\"\"}";
@@ -15823,6 +15862,7 @@ void App::NewTabBelow(int id) {
     active_id_ = nid;
     if (env_) CreateTabController(nid);
     Layout();
+    ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
 }
 
@@ -17868,6 +17908,7 @@ void App::NewTab(const std::wstring& initial, int before_id, const std::wstring&
     TouchMruTab(id);
     if (env_) CreateTabController(id);
     Layout();
+    ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
 }
 
@@ -17994,7 +18035,7 @@ void App::CloseTab(int id, bool remember) {
         TouchMruTab(active_id_);
         Layout();
         FocusActiveContent();
-        ScheduleSidebarBackdropRefresh(140);
+        ScheduleSidebarBackdropRefresh(30);
     }
     // Only one tab left: there is no "all tabs" to confirm any more.
     if (close_hwnd_ && IsWindowVisible(close_hwnd_) && tabs_.size() <= 1) {
@@ -18077,9 +18118,10 @@ void App::SwitchTab(int id) {
             zoom_mgr_.SyncFromNative(t->controller);
         }
     }
-    // Switching tabs from the open sidebar leaves the panel hovering over the page: let the glass
-    // snapshot under it follow the newly active page instead of keeping the previous one.
-    ScheduleSidebarBackdropRefresh(140);
+    // Switching tabs from the open sidebar leaves the panel hovering over the page: the snapshot of
+    // the previous page is dropped at once (see PositionSidebarPopup) and the newly active page is
+    // captured right away, so the glass shows the new page as quickly as the capture allows.
+    ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
 }
 

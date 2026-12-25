@@ -150,8 +150,9 @@ Normal use needs no environment variables. For testing:
 - Horizontal tabs, a vertical tab sidebar, split view, tab groups, pinned tabs,
   tab hibernation, muting, duplicating, detaching, and reopen closed tab.
 - Vertical sidebar glass: when the hover-revealed sidebar is open, the glass
-  backdrop always shows the page currently behind it, including after switching
-  tabs from the sidebar.
+  backdrop always shows the page currently behind it. After switching tabs from
+  the sidebar the previous page's picture is dropped at once and the newly
+  active page is captured right away, including tabs that were hibernated.
 - Containers keep cookies and site data separate so several accounts on one site
   can be signed in side by side.
 - Incognito windows use a temporary profile that saves no history.
