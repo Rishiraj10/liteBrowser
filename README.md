@@ -160,7 +160,8 @@ whole release:
 
 Notes on the automatic release:
 
-- Put `[skip release]` in a commit message to push without releasing.
+- Put `[skip release]` in a commit message (title or body) to push without releasing;
+  avoid the marker in normal commit bodies, because the whole message is checked.
 - Pushes made with the workflow's own token do not start other workflows, which
   is why Auto Release calls Release directly; each push still produces at most
   one release.
