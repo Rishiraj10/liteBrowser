@@ -103,6 +103,8 @@ $cxxFlags = @(
     '-fno-exceptions', '-fno-rtti', '-fno-asynchronous-unwind-tables',
     '-ffunction-sections', '-fdata-sections',
     '-DUNICODE', '-D_UNICODE',
+    # Blake targets Windows 10/11; without this the MSYS2 headers hide GetDpiForWindow and friends.
+    '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00',
     '-Wall', '-Wextra', '-Wno-unused-parameter'
 )
 $ldFlags = @('-static', '-Wl,--gc-sections', '-Wl,--nxcompat', '-Wl,--dynamicbase', '-Wl,--high-entropy-va')
