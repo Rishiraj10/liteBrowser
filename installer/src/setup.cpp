@@ -4,8 +4,10 @@
 // HKCU so Blake shows up in Settings > Apps and Control Panel > Programs and Features.
 // Silent mode: BlakeSetup.exe /S [/D=C:\path] [/WAIT=<pid>] [/R] [/U]
 //   /WAIT=<pid>  wait for that process to exit (and for Blake to stop running from the folder)
-//   /R           start Blake again after a successful install
+//   /R           start Blake again after a successful install (also on failure, so nothing is lost)
 //   /U           update mode: only refresh shortcuts that already exist (used by the in-app updater)
+// Silent installs log to %TEMP%\BlakeUpdate\install.log and verify the installed Blake.exe version
+// before reporting success.
 #include "common.h"
 #include <commctrl.h>
 #include <shellapi.h>
@@ -86,14 +88,25 @@ static bool WriteResourceToFile(int resId, const std::wstring& dst, DWORD& bytes
     if (!loaded) return false;
     const void* data = LockResource(loaded);
     if (!data && size > 0) return false;
-    HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = (size == 0) ? TRUE : WriteFile(f, data, size, &written, nullptr);
-    CloseHandle(f);
-    if (!ok || written != size) return false;
-    bytesOut = written;
-    return true;
+    // Retry briefly: antivirus scanners and a just-exited Blake can hold a file locked for a moment.
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            BOOL ok = (size == 0) ? TRUE : WriteFile(f, data, size, &written, nullptr);
+            CloseHandle(f);
+            if (ok && written == size) {
+                WIN32_FILE_ATTRIBUTE_DATA fad = {};
+                if (GetFileAttributesExW(dst.c_str(), GetFileExInfoStandard, &fad) &&
+                    fad.nFileSizeHigh == 0 && fad.nFileSizeLow == size) {
+                    bytesOut = written;
+                    return true;
+                }
+            }
+        }
+        Sleep(200);
+    }
+    return false;
 }
 
 // Copies the embedded payload, creates shortcuts and registers the uninstall entry.
@@ -111,20 +124,40 @@ static bool InstallAll(HWND hwnd, const std::wstring& dir, bool desktop, bool st
     }
     DWORD total = 0;
     const PayloadItem* items = PayloadItems();
-    for (int i = 0; i < PayloadCount(); ++i) {
-        std::wstring dst = dir + L"\\" + items[i].name;
-        if (hwnd) {
-            SetDlgItemTextW(hwnd, IDC_STATUS, (std::wstring(L"Copying ") + items[i].name + L"...").c_str());
-            UpdateWindow(hwnd);
+    // Helpers and data first, Blake.exe last: if anything fails half-way the old running exe is
+    // still paired with its own files, and a failed copy never leaves a new exe with old helpers.
+    int step = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < PayloadCount(); ++i) {
+            bool isExe = items[i].resId == kResBlakeExe;
+            if ((pass == 0 && isExe) || (pass == 1 && !isExe)) continue;
+            std::wstring dst = dir + L"\\" + items[i].name;
+            if (hwnd) {
+                SetDlgItemTextW(hwnd, IDC_STATUS, (std::wstring(L"Copying ") + items[i].name + L"...").c_str());
+                UpdateWindow(hwnd);
+            }
+            DWORD bytes = 0;
+            if (!WriteResourceToFile(items[i].resId, dst, bytes)) {
+                err = L"Could not write:\n" + dst +
+                      L"\n\nIf Blake is running, close it and click Install again.";
+                return false;
+            }
+            total += bytes;
+            ++step;
+            if (progress) SendMessageW(progress, PBM_SETPOS, step, 0);
         }
-        DWORD bytes = 0;
-        if (!WriteResourceToFile(items[i].resId, dst, bytes)) {
-            err = L"Could not write:\n" + dst +
-                  L"\n\nIf Blake is running, close it and click Install again.";
+    }
+
+    // Never report success unless the file on disk really is this build.
+    {
+        std::wstring installedVer = FileVersionString(dir + L"\\Blake.exe");
+        if (!VersionMatches(installedVer, kAppVersion)) {
+            err = L"The installed Blake.exe reports version " +
+                  (installedVer.empty() ? std::wstring(L"(unknown)") : installedVer) + L" instead of " +
+                  kAppVersion +
+                  L".\n\nSecurity software may have blocked the file, or Blake was still running from this folder.";
             return false;
         }
-        total += bytes;
-        if (progress) SendMessageW(progress, PBM_SETPOS, i + 1, 0);
     }
 
     std::wstring target = dir + L"\\Blake.exe";
@@ -188,7 +221,7 @@ static void ShowPage(int page) {
     ShowCtl(IDCANCEL, page == 0);
     SetDlgItemTextW(g_hwnd, IDOK, page == 2 ? L"Finish" : L"Install");
     if (page == 2) {
-        std::wstring body = L"Blake has been installed on your computer.\n\nInstalled in:\n" + g_installDir;
+        std::wstring body = L"Blake " + std::wstring(kAppVersion) + L" has been installed on your computer.\n\nInstalled in:\n" + g_installDir;
         SetDlgItemTextW(g_hwnd, IDC_BODY_DONE, body.c_str());
         SendMessageW(GetDlgItem(g_hwnd, IDOK), BM_SETSTYLE, BS_DEFPUSHBUTTON, TRUE);
         SetFocus(GetDlgItem(g_hwnd, IDOK));
@@ -226,6 +259,20 @@ static void StartInstall() {
         MessageBoxW(g_hwnd, L"Blake is running from this folder.\nClose Blake, then click Install again.",
                     L"Blake Setup", MB_OK | MB_ICONWARNING);
         return;
+    }
+    // A Blake started from another folder owns the single-instance window: launching the new copy
+    // would just hand over to it and exit, leaving the old version on screen. Ask to close it first.
+    {
+        std::wstring targetExe = NormalizePathForCompare(dir + L"\\Blake.exe");
+        std::vector<RunningProc> running;
+        FindBlakeProcesses(running);
+        for (const RunningProc& rp : running) {
+            if (NormalizePathForCompare(rp.path) == targetExe) continue;
+            std::wstring msg = L"Blake is already running from another folder:\n" + rp.path +
+                               L"\n\nClose that Blake first, then click Install again.";
+            MessageBoxW(g_hwnd, msg.c_str(), L"Blake Setup", MB_OK | MB_ICONWARNING);
+            return;
+        }
     }
     bool desktop = IsDlgButtonChecked(g_hwnd, IDC_CHK_DESKTOP) == BST_CHECKED;
     bool start = IsDlgButtonChecked(g_hwnd, IDC_CHK_START) == BST_CHECKED;
@@ -290,7 +337,11 @@ static void CreateControls(HWND hwnd) {
     CheckDlgButton(hwnd, IDC_CHK_DESKTOP, BST_CHECKED);
     CheckDlgButton(hwnd, IDC_CHK_START, BST_CHECKED);
     CheckDlgButton(hwnd, IDC_CHK_LAUNCH, BST_CHECKED);
-    SetDlgItemTextW(hwnd, IDC_DIR_EDIT, DefaultInstallDir().c_str());
+    // Upgrade in place: reuse the folder Blake is already installed in when it is a full path.
+    std::wstring existing = NormalizeDir(RegGetString(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation"));
+    std::wstring initialDir = DefaultInstallDir();
+    if (!existing.empty() && IsAbsolute(existing)) initialDir = existing;
+    SetDlgItemTextW(hwnd, IDC_DIR_EDIT, initialDir.c_str());
 }
 
 static void PaintBanner(HDC dc) {
@@ -442,16 +493,93 @@ static void WaitForUpdateTurn(DWORD pid, const std::wstring& dir) {
             CloseHandle(h);
         }
     }
-    for (int i = 0; i < 150 && BlakeRunningFrom(dir); ++i) Sleep(200);
+    for (int i = 0; i < 50 && BlakeRunningFrom(dir); ++i) Sleep(200);
+}
+
+// Silent installs / updates append what happened to %TEMP%\BlakeUpdate\install.log so a failed
+// in-app update can be diagnosed after the fact. Logging is best effort and never fails the install.
+static std::wstring UpdateLogPath() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"TEMP", buf, MAX_PATH);
+    std::wstring dir = (n > 0 && n < MAX_PATH) ? buf : L"";
+    if (dir.empty()) return L"";
+    dir += L"\\BlakeUpdate";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\install.log";
+}
+
+static void LogLine(const std::wstring& line) {
+    static std::wstring path = UpdateLogPath();
+    if (path.empty()) return;
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t ts[40];
+    swprintf(ts, 40, L"%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring s = std::wstring(ts) + line + L"\r\n";
+    DWORD written = 0;
+    WriteFile(f, s.data(), static_cast<DWORD>(s.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(f);
+}
+
+// A failed update must never leave the user with no browser: restart the installed Blake if asked
+// and, for the in-app update flow (waitPid != 0), say what went wrong.
+static void NotifyUpdateFailure(DWORD waitPid, const std::wstring& dir, bool relaunch, const std::wstring& err) {
+    if (relaunch) {
+        std::wstring target = dir + L"\\Blake.exe";
+        if (FileExists(target)) ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
+    }
+    if (waitPid != 0) {
+        std::wstring log = UpdateLogPath();
+        std::wstring msg = L"Blake could not be updated.\n\n" + err;
+        if (!log.empty()) msg += L"\n\nDetails: " + log;
+        MessageBoxW(nullptr, msg.c_str(), L"Blake Update", MB_OK | MB_ICONERROR);
+    }
 }
 
 static int SilentInstall(const std::wstring& dirArg, DWORD waitPid, bool relaunch, bool updateMode) {
     std::wstring dir = dirArg.empty() ? DefaultInstallDir() : NormalizeDir(dirArg);
-    if (dir.empty() || !IsAbsolute(dir)) return 2;
+    if (dir.empty() || !IsAbsolute(dir)) {
+        LogLine(L"silent install aborted: invalid install folder");
+        NotifyUpdateFailure(waitPid, dir, relaunch, L"The install folder path is invalid.");
+        return 2;
+    }
+    LogLine(L"silent install start: version=" + std::wstring(kAppVersion) + L" dir=" + dir +
+            L" waitPid=" + std::to_wstring(waitPid) + L" relaunch=" + (relaunch ? L"1" : L"0") +
+            L" update=" + (updateMode ? L"1" : L"0"));
     WaitForUpdateTurn(waitPid, dir);
-    if (BlakeRunningFrom(dir)) return 3;
+    if (BlakeRunningFrom(dir)) {
+        // The old process did not exit in time. Stop only Blake.exe instances running from this
+        // exact folder (never any copy elsewhere), then give their WebView2 helpers a moment.
+        LogLine(L"Blake still running from install folder; terminating it");
+        if (!TerminateBlakeFrom(dir)) {
+            LogLine(L"could not stop Blake from install folder; update aborted (exit 3)");
+            NotifyUpdateFailure(waitPid, dir, relaunch,
+                                L"Blake is still running from the install folder, so its files could not be replaced.");
+            return 3;
+        }
+        for (int i = 0; i < 25 && BlakeRunningFrom(dir); ++i) Sleep(200);
+        if (BlakeRunningFrom(dir)) {
+            LogLine(L"Blake restarted from install folder during update; aborted (exit 3)");
+            NotifyUpdateFailure(waitPid, dir, relaunch,
+                                L"Blake is still running from the install folder, so its files could not be replaced.");
+            return 3;
+        }
+    }
     std::wstring err;
-    if (!InstallAll(nullptr, dir, true, true, updateMode, err)) return 4;
+    if (!InstallAll(nullptr, dir, true, true, updateMode, err)) {
+        std::wstring oneLine = err;
+        for (size_t i = 0; i < oneLine.size(); ++i) {
+            if (oneLine[i] == L'\r' || oneLine[i] == L'\n') oneLine[i] = L' ';
+        }
+        LogLine(L"install failed (exit 4): " + oneLine);
+        NotifyUpdateFailure(waitPid, dir, relaunch, err);
+        return 4;
+    }
+    LogLine(L"install ok: Blake.exe reports version " + FileVersionString(dir + L"\\Blake.exe") +
+            L"; uninstall entry " + kAppVersion);
     if (relaunch) {
         std::wstring target = dir + L"\\Blake.exe";
         if (FileExists(target)) ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);

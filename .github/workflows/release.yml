@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      W64DEVKIT_HOME: C:\msys64\mingw64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 GCC (MSYS2)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Put MinGW-w64 on PATH
+        shell: pwsh
+        run: |
+          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\msys64\mingw64\bin\g++.exe" --version | Select-Object -First 1
+
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup run stable-x86_64-pc-windows-gnu rustc --version
+
+      - name: Check version sources agree
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-version.ps1 -SkipBinaries -Tag $env:TAG
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: Build Blake (native host + Rust cores)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build.ps1
+
+      - name: Build installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_setup.ps1
+
+      - name: Check built binaries, embedded payload and tag
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-version.ps1 -Tag $env:TAG
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: Sandboxed install / failure / upgrade test
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\verify-install.ps1
+
+      - name: Validate release
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\release.ps1 -Tag $env:TAG
+        env:
+          TAG: ${{ github.ref_name }}
+
+      - name: Create GitHub Release
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $notesFile = Join-Path 'docs\release-notes' ($tag + '.md')
+          $ghArgs = @('release', 'create', $tag, 'installer\BlakeSetup.exe', '--repo', $env:REPO, '--title', "Blake $tag", '--verify-tag')
+          if (Test-Path -LiteralPath $notesFile) {
+            $sha = (Get-FileHash -LiteralPath 'installer\BlakeSetup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item -LiteralPath 'installer\BlakeSetup.exe').Length.ToString('N0')
+            $body = [IO.File]::ReadAllText($notesFile).Replace('@@SIZE@@', $size).Replace('@@SHA@@', $sha)
+            $tmpNotes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            [IO.File]::WriteAllText($tmpNotes, $body, (New-Object System.Text.UTF8Encoding($false)))
+            $ghArgs += @('--notes-file', $tmpNotes)
+          } else {
+            $ghArgs += '--generate-notes'
+          }
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)." }
+          $asset = gh release view $tag --repo $env:REPO --json url,assets | ConvertFrom-Json
+          $remote = @($asset.assets | Where-Object { $_.name -eq 'BlakeSetup.exe' })
+          if ($remote.Count -ne 1) { throw 'BlakeSetup.exe is not attached to the release.' }
+          Write-Host ("Published {0}: {1}" -f $tag, $asset.url)
+          Write-Host ("Asset size: {0} bytes  digest: {1}" -f $remote[0].size, $remote[0].digest)

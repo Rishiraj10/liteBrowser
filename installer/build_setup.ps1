@@ -56,7 +56,7 @@ Copy-Item (Join-Path $repo 'native\assets\app.ico') (Join-Path $work 'app.ico') 
 $cxx = @('-std=c++17', '-Os', '-municode', '-mwindows', '-fno-exceptions', '-fno-rtti', '-DUNICODE', '-D_UNICODE',
          '-Wall', '-Wextra', '-Wno-unused-parameter', '-s')
 $links = @('-static', '-lole32', '-luuid', '-lshell32', '-lshlwapi', '-ladvapi32', '-luser32',
-           '-lgdi32', '-lcomctl32', '-Wl,--nxcompat', '-Wl,--dynamicbase', '-Wl,--high-entropy-va')
+           '-lgdi32', '-lcomctl32', '-lversion', '-Wl,--nxcompat', '-Wl,--dynamicbase', '-Wl,--high-entropy-va')
 
 Push-Location $work
 try {

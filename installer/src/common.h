@@ -10,13 +10,15 @@
 #include <tlhelp32.h>
 
 #include <string>
+#include <vector>
+#include <cwctype>
 
 #include "../../native/src/browser_reg.h"
 
 namespace blake {
 
 const wchar_t kAppName[] = L"Blake";
-const wchar_t kAppVersion[] = L"1.0.4";
+const wchar_t kAppVersion[] = L"1.0.5";
 const wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Blake";
 const wchar_t kDataFolderName[] = L"LiteBrowser";
 
@@ -156,12 +158,26 @@ inline std::wstring RegGetString(HKEY root, const wchar_t* subkey, const wchar_t
     return result;
 }
 
-// True when any running Blake.exe lives in the given folder.
-inline bool BlakeRunningFrom(const std::wstring& dir) {
-    std::wstring exe = dir + L"\\Blake.exe";
+// Normalises a path for case-insensitive comparison (full path, lower-case, no long-path prefix).
+inline std::wstring NormalizePathForCompare(const std::wstring& p) {
+    wchar_t full[MAX_PATH * 4] = {};
+    DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 4, full, nullptr);
+    std::wstring s = (n > 0 && n < MAX_PATH * 4) ? std::wstring(full) : p;
+    if (s.size() >= 4 && s[0] == L'\\' && s[1] == L'\\' && s[2] == L'?' && s[3] == L'\\') s.erase(0, 4);
+    for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<wchar_t>(towlower(s[i]));
+    return s;
+}
+
+struct RunningProc {
+    DWORD pid;
+    std::wstring path;
+};
+
+// Every running Blake.exe process with its full image path.
+inline void FindBlakeProcesses(std::vector<RunningProc>& out) {
+    out.clear();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    bool found = false;
+    if (snap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W pe = {};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
@@ -171,15 +187,122 @@ inline bool BlakeRunningFrom(const std::wstring& dir) {
             if (!proc) continue;
             wchar_t path[MAX_PATH] = {};
             DWORD len = MAX_PATH;
-            if (QueryFullProcessImageNameW(proc, 0, path, &len) && _wcsicmp(path, exe.c_str()) == 0) {
-                found = true;
+            if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0) {
+                RunningProc rp;
+                rp.pid = pe.th32ProcessID;
+                rp.path = path;
+                out.push_back(rp);
             }
             CloseHandle(proc);
-            if (found) break;
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return found;
+}
+
+// True when any running Blake.exe lives in the given folder.
+inline bool BlakeRunningFrom(const std::wstring& dir) {
+    std::wstring exe = NormalizePathForCompare(dir + L"\\Blake.exe");
+    std::vector<RunningProc> procs;
+    FindBlakeProcesses(procs);
+    for (const RunningProc& p : procs) {
+        if (NormalizePathForCompare(p.path) == exe) return true;
+    }
+    return false;
+}
+
+// Stops every Blake.exe whose image is inside <dir> (only that folder). Waits up to 5 s.
+inline bool TerminateBlakeFrom(const std::wstring& dir) {
+    std::wstring exe = NormalizePathForCompare(dir + L"\\Blake.exe");
+    std::vector<RunningProc> procs;
+    FindBlakeProcesses(procs);
+    std::vector<HANDLE> targets;
+    for (const RunningProc& p : procs) {
+        if (NormalizePathForCompare(p.path) != exe) continue;
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, p.pid);
+        if (h) {
+            TerminateProcess(h, 1);
+            targets.push_back(h);
+        }
+    }
+    if (!targets.empty()) WaitForMultipleObjects(static_cast<DWORD>(targets.size()), targets.data(), TRUE, 5000);
+    for (HANDLE h : targets) CloseHandle(h);
+    return !BlakeRunningFrom(dir);
+}
+
+inline std::wstring TrimWs(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+// Reads a PE file's version: prefers the readable FileVersion string, falls back to the numeric
+// VS_FIXEDFILEINFO fields. Returns an empty string when the file has no version resource.
+inline std::wstring FileVersionString(const std::wstring& path) {
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (!sz) return L"";
+    std::vector<unsigned char> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return L"";
+    const void* trv = nullptr;
+    UINT trlen = 0;
+    if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", const_cast<void**>(&trv), &trlen) && trv) {
+        const WORD* tr = reinterpret_cast<const WORD*>(trv);
+        for (UINT i = 0; i + 4 <= trlen; i += 4) {
+            wchar_t sub[64];
+            swprintf(sub, 64, L"\\StringFileInfo\\%04x%04x\\FileVersion", tr[i / 2], tr[i / 2 + 1]);
+            wchar_t* val = nullptr;
+            UINT vlen = 0;
+            if (VerQueryValueW(buf.data(), sub, reinterpret_cast<void**>(&val), &vlen) && val && vlen > 0) {
+                std::wstring s = TrimWs(std::wstring(val));
+                if (!s.empty()) return s;
+            }
+        }
+    }
+    wchar_t* val = nullptr;
+    UINT vlen = 0;
+    if (VerQueryValueW(buf.data(), L"\\StringFileInfo\\040904b0\\FileVersion", reinterpret_cast<void**>(&val), &vlen) && val && vlen > 0) {
+        std::wstring s = TrimWs(std::wstring(val));
+        if (!s.empty()) return s;
+    }
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT flen = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &flen) || !fi) return L"";
+    return std::to_wstring(HIWORD(fi->dwFileVersionMS)) + L"." + std::to_wstring(LOWORD(fi->dwFileVersionMS)) + L"." +
+           std::to_wstring(HIWORD(fi->dwFileVersionLS)) + L"." + std::to_wstring(LOWORD(fi->dwFileVersionLS));
+}
+
+// Parses up to 4 numeric parts; missing trailing parts stay 0. False on non-numeric input.
+inline bool ParseVersionParts(const std::wstring& s, long out[4]) {
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    if (s.empty()) return false;
+    int n = 0;
+    size_t i = 0;
+    while (i < s.size() && n < 4) {
+        if (s[i] < L'0' || s[i] > L'9') return false;
+        long v = 0;
+        while (i < s.size() && s[i] >= L'0' && s[i] <= L'9') {
+            if (v < 100000) v = v * 10 + (s[i] - L'0');
+            ++i;
+        }
+        out[n++] = v;
+        if (i < s.size()) {
+            if (s[i] != L'.') return false;
+            ++i;
+            if (i >= s.size()) return false;
+        }
+    }
+    return i >= s.size();
+}
+
+// True when two dotted numeric versions are the same ("1.0.5" == "1.0.5.0").
+inline bool VersionMatches(const std::wstring& a, const std::wstring& b) {
+    long pa[4], pb[4];
+    if (!ParseVersionParts(a, pa) || !ParseVersionParts(b, pb)) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (pa[i] != pb[i]) return false;
+    }
+    return true;
 }
 
 }  // namespace blake

@@ -44,8 +44,7 @@ if (-not $m.Success) { throw "Could not find kAppVersion in $common." }
 $installerVer = $m.Groups[1].Value
 if ($installerVer -ne $version) {
     $msg = ("Version mismatch: native\bin\Blake.exe is {0} but installer\src\common.h kAppVersion is {1}. " +
-            "Update native\assets\app.rc (FILEVERSION, PRODUCTVERSION, FileVersion, ProductVersion) and " +
-            "installer\src\common.h, then rebuild Blake.exe and BlakeSetup.exe.") -f $version, $installerVer
+            "Run tools\bump-version.ps1 -Version <x.y.z> so every version site agrees, then rebuild Blake.exe and BlakeSetup.exe.") -f $version, $installerVer
     throw $msg
 }
 
@@ -62,6 +61,14 @@ if ($Tag -notmatch '^v?\d+\.\d+') {
     Write-Host "Warning: tag '$Tag' does not look like a version number; the in-app updater compares the tag with the installed version."
 }
 
+# 3. Full version check: every source site, the built binaries, the payload embedded in
+#    BlakeSetup.exe and (when a tag is known) that the tag matches the built version.
+$checkScript = Join-Path $root 'tools\check-version.ps1'
+if (-not (Test-Path -LiteralPath $checkScript)) { throw "Missing $checkScript." }
+& powershell -NoProfile -ExecutionPolicy Bypass -File $checkScript -RepoRoot $root -Tag $Tag
+if ($LASTEXITCODE -ne 0) { throw "tools\check-version.ps1 failed (exit code $LASTEXITCODE)." }
+Write-Host ''
+
 $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 $size = (Get-Item $setup).Length
 $sig = Get-AuthenticodeSignature $setup
@@ -77,7 +84,7 @@ if ($sig.Status -ne 'Valid') {
 Write-Host ("  update feed   : {0}" -f $feedUrl)
 Write-Host ''
 
-# 3. Repo state (warning only; a release should be cut from committed sources).
+# 4. Repo state (warning only; a release should be cut from committed sources).
 $git = Get-Command git -ErrorAction SilentlyContinue
 $dirty = $false
 if ($git) {
@@ -95,9 +102,12 @@ function Show-ManualSteps {
     Write-Host '       git add -A'
     Write-Host ("       git commit -m ""Release {0}""" -f $Tag)
     Write-Host '       git push'
-    Write-Host '  2. On GitHub open Releases > Draft a new release.'
-    Write-Host ("       Tag: {0}   Title: Blake {0}" -f $Tag)
-    Write-Host '       Attach installer\BlakeSetup.exe and publish. Do not rebuild it afterwards, or the published SHA-256 changes.'
+    Write-Host '  2. Create and push the version tag. The Release workflow (.github\workflows\release.yml)'
+    Write-Host '     builds, verifies and publishes the GitHub release with BlakeSetup.exe attached:'
+    Write-Host ("       git tag -a {0} -m ""Blake {0}""" -f $Tag)
+    Write-Host ("       git push origin {0}" -f $Tag)
+    Write-Host ("     Or on GitHub open Releases > Draft a new release, choose tag {0}," -f $Tag)
+    Write-Host '     attach installer\BlakeSetup.exe and publish. Do not rebuild afterwards, or the published SHA-256 changes.'
     Write-Host '  3. The repository must be public. For a private repository the update feed returns HTTP 404 and people cannot download the asset.'
     Write-Host ''
     Write-Host 'Alternative feed: host a JSON manifest anywhere over HTTPS:'

@@ -107,24 +107,74 @@ The WebView2 SDK headers and loader DLL are vendored in
 
 ### Publishing a release
 
-Before building, bump the version in `native\assets\app.rc` (`FILEVERSION`,
-`PRODUCTVERSION`, `FileVersion`, `ProductVersion`), `native\assets\app.manifest`,
-`kAppVersion` in `installer\src\common.h` and the installer resources
-(`installer\src\setup.rc`, `uninstall.rc`, `setup.manifest`, `uninstall.manifest`)
-so they all match. After `native\build.ps1` and `installer\build_setup.ps1` have
-run:
+Blake's version is written in several places: `kAppVersion` in
+`installer\src\common.h`, the numeric `FILEVERSION` / `PRODUCTVERSION` tuples and
+the text `FileVersion` / `ProductVersion` strings in `native\assets\app.rc`,
+`installer\src\setup.rc` and `installer\src\uninstall.rc`, and the `Blake`
+assembly version in `app.manifest`, `setup.manifest` and `uninstall.manifest`.
+Use the bump script so they cannot drift apart (this is what made 1.0.4 report
+1.0.3.0):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Version 1.0.6
+```
+
+Then build and verify the result:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_setup.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-version.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-install.ps1
+```
+
+- `tools\check-version.ps1` checks every source site, the fixed and string
+  versions of `Blake.exe` and `BlakeSetup.exe`, and the `Blake.exe` and
+  `uninstall.exe` payloads embedded in the installer. Add `-Tag v1.0.6` to also
+  check that a release tag matches the build; `-SkipBinaries` checks sources
+  only.
+- `tools\verify-install.ps1` silent-installs into a throw-away folder, verifies
+  every file, registry value and shortcut, checks that a locked `Blake.exe`
+  makes the installer fail with exit code 4 without touching the old exe, tests
+  an in-place `/U` upgrade, and restores your own Blake registration and
+  shortcuts afterwards.
+
+After the builds:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\release.ps1
 ```
 
-This checks that `BlakeSetup.exe` is newer than every file in `native\bin` and
-that both version numbers agree, prints the installer's SHA-256 and signing
-status, and lists the manual GitHub release steps. With the GitHub CLI (`gh`)
-installed and signed in, add `-Publish` to create the release and attach
-`BlakeSetup.exe` from a clean working tree. Keep the repository public: the
-in-app updater reads the GitHub "latest release" feed and private releases
-return HTTP 404 to it.
+This runs `tools\check-version.ps1` (including the tag check), confirms
+`BlakeSetup.exe` is newer than every file in `native\bin`, and prints the
+installer's SHA-256, size and signing status. To publish, push the release commit
+and then push a version tag:
+
+```powershell
+git tag -a v1.0.6 -m "Blake v1.0.6"
+git push origin v1.0.6
+```
+
+The **Release** workflow (`.github\workflows\release.yml`) runs on `v*` tags. It
+builds Blake and the installer on `windows-latest`, runs
+`check-version.ps1 -Tag`, `verify-install.ps1` and `release.ps1`, and creates the
+GitHub release with `BlakeSetup.exe` attached. If `docs\release-notes\<tag>.md`
+exists it is used as the release body (`@@SIZE@@` and `@@SHA@@` are
+replaced with the installer's size and SHA-256), otherwise GitHub generates the
+notes. A tag that does not match the built version fails before anything is
+published.
+
+The **CI** workflow (`.github\workflows\ci.yml`) runs on every push to `main`, pull
+request and manual dispatch: it installs MinGW-w64 (MSYS2) and the Rust
+`stable-x86_64-pc-windows-gnu` toolchain, builds Blake and the installer, runs both
+verification scripts and uploads `native\bin` and `BlakeSetup.exe` as a build
+artifact. Both workflows can be started from the repository's **Actions** tab.
+
+Alternatively, with the GitHub CLI (`gh`) installed and signed in, run
+`installer\release.ps1 -Publish` from a clean working tree to create the release
+locally. Keep the repository public: the in-app updater reads the GitHub
+"latest release" feed and private releases return HTTP 404 to it. Do not rebuild
+the installer after publishing, or the published SHA-256 changes.
 
 ### Development hooks
 
@@ -295,7 +345,9 @@ and cloud setup continue to work.
 | `native\tools\make_icon.py` | Regenerates `native\assets\app.ico` from an image |
 | `native\bin\` | Built application and runtime files |
 | `installer\` | `BlakeSetup.exe` wizard + uninstaller; sources in `installer\src\`, build script `installer\build_setup.ps1`, release helper `installer\release.ps1` |
-| `docs\` | Cloud sync guide, known limits, architecture notes |
+| `tools\` | `bump-version.ps1` (update every version site), `check-version.ps1` (source / binary / payload version check), `verify-install.ps1` (sandboxed installer test) |
+| `.github\workflows\` | `ci.yml` (build + verify on pushes and pull requests) and `release.yml` (build, verify and publish on `v*` tags) |
+| `docs\` | Cloud sync guide, known limits, architecture notes, `release-notes\` |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit together,
 and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party software and

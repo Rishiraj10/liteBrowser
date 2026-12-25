@@ -9994,11 +9994,26 @@ void App::ApplyCloudMergedData() {
 // In-app updates (Settings > About): check the release feed, download the installer, hand over.
 // ---------------------------------------------------------------------------
 
+// True for dotted all-numeric versions like "1.0.5.0" or "1.0.5".
+static bool IsDottedVersionText(const std::wstring& s) {
+    if (s.empty() || s.size() > 32) return false;
+    int parts = 1;
+    bool digit = false;
+    for (wchar_t c : s) {
+        if (c >= L'0' && c <= L'9') { digit = true; continue; }
+        if (c == L'.' && digit) { ++parts; digit = false; continue; }
+        return false;
+    }
+    return digit && parts >= 2;
+}
+
 // Version of this Blake.exe, read from its own VERSIONINFO resource (app.rc).
+// Prefers the readable FileVersion string (tools\check-version.ps1 keeps it in sync with the
+// numeric FILEVERSION field) and falls back to the numeric VS_FIXEDFILEINFO fields.
 std::wstring AppVersionString() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
-    cached = L"1.0.4.0";
+    cached = L"0.0.0.0";
     wchar_t path[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return cached;
     DWORD dummy = 0;
@@ -10006,6 +10021,32 @@ std::wstring AppVersionString() {
     if (!sz) return cached;
     std::vector<unsigned char> buf(sz);
     if (!GetFileVersionInfoW(path, 0, sz, buf.data())) return cached;
+    // 1) StringFileInfo\<lang><codepage>\FileVersion, using the resource translation table(s).
+    const void* trv = nullptr;
+    UINT trlen = 0;
+    if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", const_cast<void**>(&trv), &trlen) && trv) {
+        const WORD* tr = reinterpret_cast<const WORD*>(trv);
+        for (UINT i = 0; i + 4 <= trlen; i += 4) {
+            wchar_t sub[64];
+            swprintf(sub, 64, L"\\StringFileInfo\\%04x%04x\\FileVersion", tr[i / 2], tr[i / 2 + 1]);
+            wchar_t* val = nullptr;
+            UINT vlen = 0;
+            if (VerQueryValueW(buf.data(), sub, reinterpret_cast<void**>(&val), &vlen) && val && vlen > 0) {
+                std::wstring s = Trim(std::wstring(val));
+                if (IsDottedVersionText(s)) { cached = s; return cached; }
+            }
+        }
+    }
+    // 2) The fixed block app.rc writes, in case the translation table is missing.
+    {
+        wchar_t* val = nullptr;
+        UINT vlen = 0;
+        if (VerQueryValueW(buf.data(), L"\\StringFileInfo\\040904b0\\FileVersion", reinterpret_cast<void**>(&val), &vlen) && val && vlen > 0) {
+            std::wstring s = Trim(std::wstring(val));
+            if (IsDottedVersionText(s)) { cached = s; return cached; }
+        }
+    }
+    // 3) Numeric VS_FIXEDFILEINFO.
     VS_FIXEDFILEINFO* fi = nullptr;
     UINT flen = 0;
     if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &flen) || !fi) return cached;
