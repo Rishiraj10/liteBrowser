@@ -53,7 +53,10 @@ struct Status {
     bool encrypted = false; // the cloud copy is encrypted with this account's key (automatic)
 };
 
-// Reads <dataDir>\sync_config.json. Missing file is not an error here (configured=false, loadError="missing").
+// Reads <dataDir>\sync_config.json on top of the built-in default config (Cloud Service).
+// A missing file is fine: the built-in defaults are used (configured=true). Non-empty fields in
+// the file override the defaults. loadError is "invalid" for a broken file, "incomplete" when
+// keys are still missing after the overlay.
 Config LoadConfig(const std::wstring& dataDir);
 
 // Reads the non-secret parts of <dataDir>\sync_state.json.

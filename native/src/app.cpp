@@ -9923,7 +9923,7 @@ void App::ApplyCloudMergedData() {
 std::wstring AppVersionString() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
-    cached = L"1.0.0.0";
+    cached = L"1.0.1.0";
     wchar_t path[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return cached;
     DWORD dummy = 0;

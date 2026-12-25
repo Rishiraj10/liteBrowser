@@ -1178,21 +1178,47 @@ std::string LoopbackWaitCode(Loopback* l, const std::string& expectedState, int 
 // ---------------------------------------------------------------------------
 // Config + state files
 // ---------------------------------------------------------------------------
+// Built-in Blake Cloud Service app identity, used when <dataDir>\sync_config.json is
+// missing or leaves fields out. The Firebase Web API key is a public project identifier;
+// the Google OAuth "Desktop app" client secret is not treated as confidential by Google
+// (it ships inside every installed copy of a desktop app and is extractable). A
+// sync_config.json in the data folder still overrides any of these (self-hosted projects,
+// mock servers in tests, ...).
+const char kDefaultFirebaseApiKey[] = "AIzaSyB3pXAMSr_-qwYjHFeFxXz_WFITGsF4Loo";
+const char kDefaultGoogleClientId[] = "836945169407-d9cv5q2su8td99g4lam4ib9u142srtvp.apps.googleusercontent.com";
+const char kDefaultGoogleClientSecret[] = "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";
+
 Config LoadConfigFile(const std::wstring& dataDir) {
     Config c;
+    c.firebaseApiKey = kDefaultFirebaseApiKey;
+    c.googleClientId = kDefaultGoogleClientId;
+    c.googleClientSecret = kDefaultGoogleClientSecret;
+    auto finish = [&]() {
+        c.configured = !c.firebaseApiKey.empty() && !c.googleClientId.empty() && !c.googleClientSecret.empty();
+        if (!c.configured) c.loadError = "incomplete";
+        return c;
+    };
     std::string raw;
     if (!lb::ReadFileUtf8(dataDir + L"\\sync_config.json", &raw)) {
-        c.loadError = "missing";
-        return c;
+        // No override file: the built-in identity above is the configuration.
+        return finish();
     }
     js::Value j;
     if (!js::Parse(raw, &j) || j.type != js::Value::Obj) {
+        // A broken override file is reported as before; it is never silently ignored.
+        c.firebaseApiKey.clear();
+        c.googleClientId.clear();
+        c.googleClientSecret.clear();
         c.loadError = "invalid";
         return c;
     }
-    c.firebaseApiKey = TrimA(js::Str(j, "firebaseApiKey"));
-    c.googleClientId = TrimA(js::Str(j, "googleClientId"));
-    c.googleClientSecret = TrimA(js::Str(j, "googleClientSecret"));
+    auto ov = [&](const char* key, std::string* dst) {
+        std::string v = TrimA(js::Str(j, key));
+        if (!v.empty()) *dst = v;
+    };
+    ov("firebaseApiKey", &c.firebaseApiKey);
+    ov("googleClientId", &c.googleClientId);
+    ov("googleClientSecret", &c.googleClientSecret);
     auto ep = [&](const char* key, std::string* dst) {
         std::string v = TrimA(js::Str(j, key));
         if (!v.empty()) *dst = v;
@@ -1209,9 +1235,7 @@ Config LoadConfigFile(const std::wstring& dataDir) {
     while (!c.driveApiBase.empty() && c.driveApiBase.back() == '/') c.driveApiBase.pop_back();
     while (!c.driveUploadBase.empty() && c.driveUploadBase.back() == '/') c.driveUploadBase.pop_back();
     c.simulateBrowser = js::Bool(j, "simulateBrowser", false);
-    c.configured = !c.firebaseApiKey.empty() && !c.googleClientId.empty() && !c.googleClientSecret.empty();
-    if (!c.configured) c.loadError = "incomplete";
-    return c;
+    return finish();
 }
 
 // ---------------------------------------------------------------------------

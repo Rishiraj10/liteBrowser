@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Blake"
             VALUE "FileDescription", "Blake Uninstaller"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.1.0"
             VALUE "InternalName", "uninstall"
             VALUE "LegalCopyright", "Copyright (C) 2026 Blake"
             VALUE "OriginalFilename", "uninstall.exe"
             VALUE "ProductName", "Blake"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.0.1.0"
         END
     END
     BLOCK "VarFileInfo"

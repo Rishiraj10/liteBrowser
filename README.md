@@ -168,12 +168,16 @@ Normal use needs no environment variables. For testing:
   `extensions\` directory. No sample script is preinstalled; the Extensions page
   lists your own scripts plus the built-in Blake Ad Shield card.
 
-**Blake Cloud Service** (optional, bring your own Google / Firebase project)
+**Blake Cloud Service** (Google Sign in works out of the box; syncing is optional)
 - Sign in with Google to sync settings, appearance, history, bookmarks, pinned
   tabs and site permissions across devices. The cloud copy is encrypted
   automatically. Downloads, extensions, wallpapers, open tabs and passwords never
   leave the device.
 - Accounts show the Google name and picture only, never the email address.
+- The Blake Cloud Service app identity is built in, so **Sign in** appears on every
+  fresh install without any setup. To use your own Firebase / Google project
+  instead, drop an optional `sync_config.json` in the data folder; any key in it
+  overrides the built-in value.
 - Setup guide: [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md).
 
 **Built-in tools**
@@ -220,12 +224,13 @@ and cloud setup continue to work.
 | `profiles\` | Saved local profiles of other cloud accounts |
 | `WebView2\` | Chromium profile (cookies, cache, site data) |
 | `engine_cache\`, `raw_lists\`, `catalog.json`, `resources.json` | Shields filter lists and engine cache |
-| `sync_config.json`, `sync_state.json`, `sync_meta.json`, `sync_log.txt` | Blake Cloud Service configuration and state |
+| `sync_config.json` (optional override), `sync_state.json`, `sync_meta.json`, `sync_log.txt` | Blake Cloud Service configuration and state |
 
 ## Privacy and honest limits
 
-- Blake does not collect telemetry or send data anywhere unless you set up
-  Blake Cloud Service with your own Firebase / Google project.
+- Blake does not collect telemetry or send data anywhere unless you choose to
+  sign in to Blake Cloud Service (Google sign-in through the built-in
+  Firebase / Google project, or your own project via `sync_config.json`).
 - Blake Cloud Service encryption is automatic and the cloud files are unreadable
   without the signed-in Google account's key, but it is **not zero-knowledge**:
   someone with full access to your Google account, or Google itself, could recover

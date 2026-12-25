@@ -1,7 +1,10 @@
 # Blake Cloud Service sync setup
 
-Blake can sync a small set of browser data across devices using **your own** Firebase
-project (for the account) and Google Drive (for storage):
+Blake can sync a small set of browser data across devices through **Blake Cloud Service**:
+Firebase for the account and Google Drive for storage. The official Blake Cloud Service
+app identity is built into the app, so **Sign in** works right after installation with no
+setup. Advanced users can point Blake at **their own** Firebase project and Google OAuth
+client with an optional `sync_config.json` (sections 1-3).
 
 | Synced | Not synced (stays on this device) |
 | --- | --- |
@@ -202,6 +205,23 @@ is only readable on the device that still has the passphrase saved; other device
 read it. Once any record file exists, a `blake-sync.json` in the folder is ignored and
 left untouched, so nothing is ever imported twice.
 
+## Built-in configuration (nothing to do for normal use)
+
+The app ships with the official Blake Cloud Service identity compiled in: a Firebase Web
+API key (a public project identifier) and a Google OAuth **Desktop app** client. Google
+does not treat an installed application's client secret as confidential - it is part of
+every copy of the app and can be extracted from any desktop binary - so it is not a
+user secret. With this built-in configuration:
+
+- A fresh install opens in Guest mode with **Sign in** visible under
+  **Settings > Profiles > Blake Cloud Service account**; no `sync_config.json` is needed.
+- Sign-in talks to the `blake-001` Firebase project and Google Drive (`appDataFolder`).
+- A `sync_config.json` in the data folder still overrides the built-in values (see
+  section 3). That is only for running your own project or a test/mock server.
+
+The rest of sections 1-2 is only needed if you want to host your own Firebase / Google
+project instead of using the built-in one.
+
 ## 1. Firebase project (authentication)
 
 1. Open <https://console.firebase.google.com> and create a project (for example `blake-cloud`).
@@ -234,10 +254,14 @@ Use the Google Cloud project that Firebase created for you (project picker at th
    console version; it may also be listed under *Web SDK configuration > Whichever client
    IDs*). Sign-in with the Desktop client normally works without this step.
 
-## 3. `sync_config.json`
+## 3. `sync_config.json` (optional override)
 
-Create a file named `sync_config.json` **in Blake's data folder** (next to `settings.txt`,
-normally `%LOCALAPPDATA%\LiteBrowser\sync_config.json`) and restart Blake:
+`sync_config.json` is **not required**: the built-in configuration above is used when the
+file is missing. It exists to override the built-in values, for example to use your own
+Firebase / Google project (sections 1-2) or a local mock server for testing.
+
+To override, create a file named `sync_config.json` **in Blake's data folder** (next to
+`settings.txt`, normally `%LOCALAPPDATA%\LiteBrowser\sync_config.json`) and restart Blake:
 
 ```json
 {
@@ -247,13 +271,16 @@ normally `%LOCALAPPDATA%\LiteBrowser\sync_config.json`) and restart Blake:
 }
 ```
 
-Then open **Settings > Profiles > Blake Cloud Service account** and click
-**Sign in**.
+Any non-empty key in the file replaces the built-in value; keys left out keep the
+built-in default, so a partial file is fine. A file that is not valid JSON is reported as
+an error ("Cloud sync isn't set up yet ...") instead of being ignored - fix or delete it.
+Then open **Settings > Profiles > Blake Cloud Service account** and click **Sign in**.
 
 Notes:
 
 - `sync_config.json` is read locally only and is never synced or uploaded. Keep it out of
-  version control and do not share it.
+  version control and do not share it. If you use the built-in Blake Cloud Service
+  identity you do not need this file at all.
 - Firebase tokens (and the account encryption key, when signed in) are stored in
   `sync_state.json` in the same folder, sealed with Windows DPAPI for the current Windows
   user. `sync_meta.json` (record store, outbox, applied file ids) and `sync_log.txt`
@@ -281,8 +308,11 @@ exercised against a local mock server:
 
 ## Troubleshooting
 
-- **"Cloud sync is not set up yet"** - `sync_config.json` is missing or lacks one of the
-  three required keys; fix the file and restart Blake.
+- **"Cloud sync is not set up yet"** - normally this cannot happen because the built-in
+  configuration is always present. It means a `sync_config.json` in the data folder is not
+  valid JSON (the message then also says "sync_config.json is not valid JSON") or, in a
+  custom build compiled without built-in credentials, that a key is missing. Fix or delete
+  the file and restart Blake.
 - **"Google sign-in failed: access_denied"** - the Google account is not allowed by the
   OAuth consent screen (add it as a test user or publish the app).
 - **"Google did not return a refresh token"** - remove Blake's access at
