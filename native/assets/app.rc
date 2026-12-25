@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Blake"
             VALUE "FileDescription", "Blake"
-            VALUE "FileVersion", "1.0.3.0"
+            VALUE "FileVersion", "1.0.4.0"
             VALUE "InternalName", "Blake"
             VALUE "LegalCopyright", "Copyright (C) 2026 Blake"
             VALUE "OriginalFilename", "Blake.exe"
             VALUE "ProductName", "Blake"
-            VALUE "ProductVersion", "1.0.3.0"
+            VALUE "ProductVersion", "1.0.4.0"
         END
     END
     BLOCK "VarFileInfo"

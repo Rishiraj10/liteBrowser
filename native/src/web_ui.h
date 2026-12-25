@@ -735,6 +735,30 @@ function lbApplyBack(o){
     }
   }
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -747,7 +771,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';
@@ -1895,6 +1919,30 @@ function lbWallCtx(){
   if(!window.__lbWall) window.__lbWall={ctx:null};
   return window.__lbWall;
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -1907,7 +1955,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';
@@ -3591,6 +3639,30 @@ function lbWallCtx(){
   if(!window.__lbWall) window.__lbWall={ctx:null};
   return window.__lbWall;
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -3603,7 +3675,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';
@@ -5798,6 +5870,30 @@ function lbWallCtx(){
   if(!window.__lbWall) window.__lbWall={ctx:null};
   return window.__lbWall;
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -5810,7 +5906,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';
@@ -6642,6 +6738,30 @@ function lbWallCtx(){
   if(!window.__lbWall) window.__lbWall={ctx:null};
   return window.__lbWall;
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -6654,7 +6774,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';
@@ -7412,6 +7532,30 @@ function lbWallCtx(){
   if(!window.__lbWall) window.__lbWall={ctx:null};
   return window.__lbWall;
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -7424,7 +7568,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';
@@ -8600,6 +8744,30 @@ function lbWallCtx(){
   if(!window.__lbWall) window.__lbWall={ctx:null};
   return window.__lbWall;
 }
+function lbWallStillPoster(url){
+  var m=/^(.*\/)?([^\/]+)\.gif$/i.exec(url||'');
+  if(!m) return '';
+  return (m[1]||'')+'.posters/'+m[2]+'.gif.poster.jpg';
+}
+function lbWallStillPick(kind,url,ctx){
+  // Animated GIF wallpapers: the top bar and sidebar only show narrow strips of the picture, so
+  // they use the still poster frame the host writes next to the GIF instead of animating a second
+  // full-size copy (the New Tab page keeps the real animation). Falls back to the GIF if missing.
+  if(kind!=='chrome'&&kind!=='sidebar') return url;
+  var poster=lbWallStillPoster(url);
+  if(!poster) return url;
+  var st=ctx.still||(ctx.still={});
+  if(st[url]==='ok') return poster;
+  if(st[url]) return url;
+  st[url]='wait';
+  try{
+    var probe=new Image();
+    probe.onload=function(){ st[url]='ok'; try{ var a=window.LB_APPEARANCE; if(a) lbApplySkin(a); }catch(e){} };
+    probe.onerror=function(){ st[url]='no'; };
+    probe.src=poster;
+  }catch(e){ st[url]='no'; }
+  return url;
+}
 function lbApplySkin(o){
   var kind=lbPageKind();
   var ctx=lbWallCtx();
@@ -8612,7 +8780,7 @@ function lbApplySkin(o){
   }else if(st&&st.textContent){st.textContent='';}
   if(o.wallOn&&needWall){
     var wrap=document.getElementById('lbWall');
-    var url=lbWallUrl(o.wall.cur);
+    var url=lbWallStillPick(kind,lbWallUrl(o.wall.cur),ctx);
     var base='position:absolute;left:0;top:0;width:100%;height:100%;'+lbWallFitStyle(o.wall.fit)+'opacity:0;transition:none;';
     if(!wrap){
       wrap=document.createElement('div');wrap.id='lbWall';

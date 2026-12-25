@@ -167,6 +167,14 @@ Normal use needs no environment variables. For testing:
 - Settings live at `lite://settings`; the New Tab page has shortcut tiles and a
   Customize button.
 
+**Performance**
+- Animated GIF wallpapers animate only where the full picture is shown (New Tab); the top
+  bar and sidebar draw a still poster frame that Blake writes next to the GIF, instead of
+  decoding and repainting the same animation three times.
+- On YouTube, when this PC has no hardware AV1 decoder, Blake tells the player that AV1 is
+  unavailable, so 1080p/60 playback uses hardware-decoded VP9 instead of software AV1.
+  Other sites are not affected, and PCs with hardware AV1 keep using AV1.
+
 **Blake Shields** (Rust core `shieldscore.dll`)
 - Ad and tracker blocking with filter lists, regional / language / annoyances
   lists, custom filter list URLs and custom filters, Adblock-Only mode, and a

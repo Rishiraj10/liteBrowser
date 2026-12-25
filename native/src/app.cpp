@@ -7680,6 +7680,37 @@ void App::PushDevSelToTab(int tab_id, const std::wstring& host) {
 // prompt and allows the request, the page's getUserMedia stream is re-opened on the chosen device.
 // It only acts when the host has handed over a selection for this site; any problem falls back to the
 // page's original stream, so sites without a chosen device are untouched.
+// Codec policy (document start, every frame): many GPUs decode VP9/H.264 in hardware but not AV1,
+// so YouTube software-decodes AV1 at 1080p (much higher CPU than hardware VP9, even at 4K). On
+// YouTube hosts, while AV1 is software-decoded on this machine, report AV1 as unavailable to the
+// page's media queries (MediaSource, MediaCapabilities, canPlayType) so the player picks the
+// hardware-decoded formats instead. If AV1 reports powerEfficient (hardware decoder), nothing is
+// hidden. Non-YouTube sites are untouched.
+static const wchar_t kCodecPolicyJs[] = LR"LBJS((function(){
+  try{
+    var h=String(location.hostname||'').toLowerCase();
+    if(!/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(h)) return;
+    var mc=navigator.mediaCapabilities, MS=window.MediaSource;
+    if(!mc||typeof mc.decodingInfo!=='function'||!MS||typeof MS.isTypeSupported!=='function') return;
+    var av1Hw=false;
+    var isAv1=function(t){ return /av01/i.test(String(t||'')); };
+    var origDec=mc.decodingInfo, origIs=MS.isTypeSupported;
+    try{
+      origDec.call(mc,{type:'media-source',video:{contentType:'video/mp4; codecs="av01.0.09M.08"',width:1920,height:1080,bitrate:8000000,framerate:60}}).then(function(r){
+        av1Hw=!!(r&&r.supported&&r.powerEfficient);
+      },function(){});
+    }catch(e){}
+    MS.isTypeSupported=function(mime){ if(!av1Hw&&isAv1(mime)) return false; return origIs.apply(MS,arguments); };
+    mc.decodingInfo=function(cfg){
+      if(!av1Hw&&cfg&&cfg.video&&isAv1(cfg.video.contentType)) return Promise.resolve({supported:false,smooth:false,powerEfficient:false});
+      return origDec.apply(mc,arguments);
+    };
+    try{
+      var origCan=HTMLMediaElement.prototype.canPlayType;
+      HTMLMediaElement.prototype.canPlayType=function(t){ if(!av1Hw&&isAv1(t)) return ''; return origCan.apply(this,arguments); };
+    }catch(e){}
+  }catch(e){}
+})();)LBJS";
 static const wchar_t kDevicePickJs[] = LR"LBJS((function(){
   try{
     var md=navigator.mediaDevices;
@@ -9967,7 +9998,7 @@ void App::ApplyCloudMergedData() {
 std::wstring AppVersionString() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
-    cached = L"1.0.3.0";
+    cached = L"1.0.4.0";
     wchar_t path[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return cached;
     DWORD dummy = 0;
@@ -13075,6 +13106,87 @@ static bool UiSampleImageTint(const std::wstring& path, std::wstring* outHex) {
     return false;
 }
 
+// Still poster frame for an animated GIF wallpaper (ui\wallpapers\.posters\<name>.poster.jpg).
+// The top bar and sidebar pages show this frame instead of animating a second full-size copy of
+// the GIF; the New Tab page keeps the animation. Regenerated whenever the GIF is newer.
+static bool WallEnsurePoster(const std::wstring& dir, const std::wstring& name) {
+    size_t dot = name.find_last_of(L'.');
+    if (dot == std::wstring::npos || lb::ToLowerAscii(name.substr(dot)) != L".gif") return false;
+    if (name.find(L"..") != std::wstring::npos || name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) return false;
+    std::wstring src = dir + L"\\" + name;
+    WIN32_FILE_ATTRIBUTE_DATA sa{};
+    if (!GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &sa)) return false;
+    std::wstring pdir = dir + L"\\.posters";
+    std::wstring poster = pdir + L"\\" + name + L".poster.jpg";
+    WIN32_FILE_ATTRIBUTE_DATA pa{};
+    if (GetFileAttributesExW(poster.c_str(), GetFileExInfoStandard, &pa)) {
+        const bool newer = pa.ftLastWriteTime.dwHighDateTime > sa.ftLastWriteTime.dwHighDateTime ||
+            (pa.ftLastWriteTime.dwHighDateTime == sa.ftLastWriteTime.dwHighDateTime && pa.ftLastWriteTime.dwLowDateTime >= sa.ftLastWriteTime.dwLowDateTime);
+        if (newer && pa.nFileSizeLow > 0) return true;
+    }
+    CreateDirectoryW(pdir.c_str(), nullptr);
+    static const GUID kClsidFactory = {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};
+    static const GUID kIidFactory = {0xec5ec8a9, 0xc395, 0x4314, {0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}};
+    static const GUID kFmt24bppBgr = {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f}};
+    IWICImagingFactory* fac = nullptr;
+    if (FAILED(CoCreateInstance(kClsidFactory, nullptr, CLSCTX_INPROC_SERVER, kIidFactory, (void**)&fac)) || !fac) return false;
+    bool ok = false;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    IWICStream* stm = nullptr;
+    IWICBitmapEncoder* enc = nullptr;
+    IWICBitmapFrameEncode* ef = nullptr;
+    IPropertyBag2* props = nullptr;
+    std::wstring tmp = poster + L".tmp";
+    if (SUCCEEDED(fac->CreateDecoderFromFilename(src.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) && dec &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+        UINT sw = 0, sh = 0;
+        frame->GetSize(&sw, &sh);
+        IWICBitmapSource* srcbmp = frame;
+        const UINT kMax = 2560;  // cap the long edge; the bar/sidebar only show strips of it
+        if (sw > 0 && sh > 0 && (sw > kMax || sh > kMax)) {
+            UINT dw = sw, dh = sh;
+            if (sw >= sh) { dw = kMax; dh = (UINT)UiRound((double)sh * kMax / (double)sw); }
+            else { dh = kMax; dw = (UINT)UiRound((double)sw * kMax / (double)sh); }
+            if (dw < 1) dw = 1;
+            if (dh < 1) dh = 1;
+            if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler && SUCCEEDED(scaler->Initialize(frame, dw, dh, WICBitmapInterpolationModeCubic))) srcbmp = scaler;
+        }
+        if (SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
+            SUCCEEDED(conv->Initialize(srcbmp, kFmt24bppBgr, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            UINT w = 0, h = 0;
+            conv->GetSize(&w, &h);
+            if (w > 0 && h > 0 &&
+                SUCCEEDED(fac->CreateStream(&stm)) && stm &&
+                SUCCEEDED(stm->InitializeFromFilename(tmp.c_str(), GENERIC_WRITE)) &&
+                SUCCEEDED(fac->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc)) && enc &&
+                SUCCEEDED(enc->Initialize(stm, WICBitmapEncoderNoCache)) &&
+                SUCCEEDED(enc->CreateNewFrame(&ef, &props)) && ef) {
+                if (props) {
+                    PROPBAG2 opt{};
+                    opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+                    VARIANT v;
+                    VariantInit(&v);
+                    v.vt = VT_R4;
+                    v.fltVal = 0.85f;
+                    props->Write(1, &opt, &v);
+                }
+                GUID pf = kFmt24bppBgr;
+                if (SUCCEEDED(ef->Initialize(props)) && SUCCEEDED(ef->SetSize(w, h)) && SUCCEEDED(ef->SetPixelFormat(&pf)) &&
+                    SUCCEEDED(ef->WriteSource(conv, nullptr)) && SUCCEEDED(ef->Commit()) && SUCCEEDED(enc->Commit())) ok = true;
+            }
+        }
+    }
+    UiComRelease(props); UiComRelease(ef); UiComRelease(enc); UiComRelease(stm); UiComRelease(conv); UiComRelease(scaler); UiComRelease(frame); UiComRelease(dec); UiComRelease(fac);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), poster.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!CopyFileW(tmp.c_str(), poster.c_str(), FALSE)) { DeleteFileW(tmp.c_str()); return false; }
+        DeleteFileW(tmp.c_str());
+    }
+    return true;
+}
 // --- Sidebar glass-over-the-page backdrop -----------------------------------------------
 // The floating sidebar is a separate layered popup, so its WebView cannot see the page behind it
 // live. When the expanded panel covers the page, the host snapshots the screen area behind it and
@@ -13607,6 +13719,7 @@ static void WallSetTint(const std::wstring& name, const std::wstring& tint, std:
 void App::EnsureWallLum(const std::wstring& token) {
     if (token.rfind(L"img:", 0) != 0) return;
     std::wstring key = token.substr(4);
+    WallEnsurePoster(ui_dir_ + L"\\wallpapers", key);
     std::wstring raw = WallTintRaw(settings_.wallpaper_tints, key);
     if (!raw.empty() && raw.find(L'@') != std::wstring::npos) return;
     std::wstring tint;
@@ -13651,6 +13764,7 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
         }
         // WIC decodes PNG/JPEG/GIF/BMP and the GDI LoadImageW path still covers BMP; the page-side
         // canvas sampler stays only as a fallback for cases the host cannot sample.
+        WallEnsurePoster(dir, name);
         WallSetTint(name, tint, &settings_.wallpaper_tints);
         settings_.wallpaper_list = WallAddToLibrary(settings_.wallpaper_list, token);
         settings_.wallpaper_cur = token;
@@ -13699,6 +13813,7 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
                 std::wstring token, name, tint;
                 if (!WallImportFile(fdir + L"\\" + fd.cFileName, dir, &token, &name, &tint)) { ++failed; continue; }
+                WallEnsurePoster(dir, name);
                 WallSetTint(name, tint, &settings_.wallpaper_tints);
                 library = WallAddToLibrary(library, token);
                 if (std::find(imported.begin(), imported.end(), token) == imported.end()) imported.push_back(token);
@@ -13754,7 +13869,10 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
         if (token.rfind(L"img:", 0) == 0) {
             std::wstring name = token.substr(4);
             if (name.find(L"..") == std::wstring::npos && name.find(L'\\') == std::wstring::npos && name.find(L'/') == std::wstring::npos)
+            {
                 DeleteFileW((ui_dir_ + L"\\wallpapers\\" + name).c_str());
+                DeleteFileW((ui_dir_ + L"\\wallpapers\\.posters\\" + name + L".poster.jpg").c_str());
+            }
         }
         settings_.wallpaper_last = std::to_wstring((long long)time(nullptr));
         if (incognito_) {
@@ -17816,6 +17934,8 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kShieldsBootstrapJs, h); h->Release(); }
     // Camera / microphone picker helper: re-opens getUserMedia on the device picked in Blake's prompt.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kDevicePickJs, h); h->Release(); }
+    // Codec policy: on YouTube, steer playback to hardware-decoded VP9/H.264 when AV1 is software-only.
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kCodecPolicyJs, h); h->Release(); }
     { auto* h = new AccelCb(this, id); c->add_AcceleratorKeyPressed(h, &t->t_key); h->Release(); }
     { auto* h = new FullScreenCb(this, id); wv->add_ContainsFullScreenElementChanged(h, &t->t_fs); h->Release(); }
     // Per-site permission choices (Settings > Site settings): explicit Allow/Block answers the request.
