@@ -1,0 +1,19 @@
+[package]
+name = "wallscore"
+version = "0.1.0"
+edition = "2021"
+description = "Blake background engine: slideshow scheduling, album playlists, shuffle and fit decisions."
+license = "MIT"
+
+[lib]
+# cdylib so the C++ host can load wallscore.dll at runtime and call the FFI API.
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

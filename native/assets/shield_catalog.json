@@ -1,0 +1,875 @@
+[
+    {
+        "uuid":  "easylist",
+        "title":  "EasyList",
+        "default_enabled":  true,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist.to/easylist/easylist.txt",
+                            "title":  "EasyList",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "easyprivacy",
+        "title":  "EasyPrivacy",
+        "default_enabled":  true,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist.to/easylist/easyprivacy.txt",
+                            "title":  "EasyPrivacy",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "AC023D22-AE88-4060-A978-4FEEEC4221693",
+        "title":  "Cookie notice blocker",
+        "default_enabled":  true,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://secure.fanboy.co.nz/fanboy-cookiemonster_ubo.txt",
+                            "title":  "EasyList-Cookie",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt",
+                            "title":  "uBlock filters – Cookie Notices",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-cookie-specific.txt",
+                            "title":  "Blake-specific cookie additions",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "67E792D4-AE03-4D1A-9EDE-80E01C81F9B8",
+        "title":  "Annoying distractions blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://secure.fanboy.co.nz/fanboy-annoyance_ubo.txt",
+                            "title":  "Annoying distractions blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt",
+                            "title":  "uBlock filters – Cookie Notices",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-cookie-specific.txt",
+                            "title":  "Blake-specific cookie additions",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-others.txt",
+                            "title":  "uBO Annoyances list",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "6b91e355-1421-4c03-9a30-911b4d0fb277",
+        "title":  "AI suggestions blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/refs/heads/master/fanboy-addon/fanboy_ai_suggestions.txt",
+                            "title":  "AI suggestions blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "690FF3B4-8B6B-4709-8505-FEC6643D7BD9",
+        "title":  "Newsletter popup blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://secure.fanboy.co.nz/fanboy-newsletter.txt",
+                            "title":  "Newsletter popup blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "2F3DCE16-A19A-493C-A88F-2E110FBD37D6",
+        "title":  "Mobile app promo blocker",
+        "default_enabled":  true,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://secure.fanboy.co.nz/fanboy-mobile-notifications.txt",
+                            "title":  "Mobile app promo blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "7911A1CB-304E-4CDB-ABB3-E2A94A37E4DD",
+        "title":  "Social media blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/fanboy-social.txt",
+                            "title":  "Social media blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "9E8EC586-4E17-4E5E-99D7-35172C4CEA74",
+        "title":  "YouTube Shorts blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/yt-shorts.txt",
+                            "title":  "YouTube Shorts blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "5c6a6c95-b60a-4695-9efb-539359022531",
+        "title":  "YouTube Playables blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/refs/heads/master/custom-lists/youtube-playables.txt",
+                            "title":  "YouTube Playables blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "7f11b964-4f36-4e06-9d75-bd16381b9386",
+        "title":  "YouTube autodubbed videos blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/refs/heads/master/custom-lists/youtube-autodubbed.txt",
+                            "title":  "YouTube autodubbed videos blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "d579f370-6de3-4507-aa9a-cee4227e59f5",
+        "title":  "YouTube end video elements blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/refs/heads/master/custom-lists/youtube-endscreen-elements.txt",
+                            "title":  "YouTube end video elements blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "49958da7-f532-4a84-a765-9501729b8e75",
+        "title":  "YouTube members-only video blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/refs/heads/master/custom-lists/youtube-membersonly.txt",
+                            "title":  "YouTube members-only video blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "3afa9d35-d837-45b5-b742-b3d0fe94e77c",
+        "title":  "YouTube thumbnail image blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/refs/heads/master/custom-lists/youtube-nothumbnails.txt",
+                            "title":  "YouTube thumbnail image blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "E2FA7D98-0BD5-493E-8AF4-950604ADE9CB",
+        "title":  "Tracking URL blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_17_TrackParam/filter.txt",
+                            "title":  "Tracking URL blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "1ED1870B-997C-4BFE-AEBC-B67D679BAF3B",
+        "title":  "Chat app blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/easylist/master/fanboy-addon/fanboy_chatapps_third-party.txt",
+                            "title":  "Chat app blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "F61D6B7B-4110-4EA4-9C81-38FB4CE90AEC",
+        "title":  "Porn blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/nsfw.txt",
+                            "title":  "Porn blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "9FCEECEC-52B4-4487-8E57-8781E82C91D0",
+        "title":  "Arabic website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/Liste_AR.txt",
+                            "title":  "Arabic website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "FD176DD1-F9A0-4469-B43E-B1764893DD5C",
+        "title":  "Bulgarian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://stanev.org/abp/adblock_bg.txt",
+                            "title":  "Bulgarian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "92AA0D3B-34AC-4657-9A5C-DBAD339AF8E2",
+        "title":  "Chinese website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/224.txt",
+                            "title":  "Chinese website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "CC98E4BA-9257-4386-A1BC-1BBF6980324F",
+        "title":  "Chinese website annoyances blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/cjx82630/cjxlist/master/cjx-annoyance.txt",
+                            "title":  "Chinese website annoyances blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "7CCB6921-7FDA-4A9B-B70A-12DD0A8F08EA",
+        "title":  "Czech and Slovak website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/tomasko126/easylistczechandslovak/master/filters.txt",
+                            "title":  "Czech and Slovak website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "9D644676-4784-4982-B94D-C9AB19098D2A",
+        "title":  "Dutch website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/8.txt",
+                            "title":  "Dutch website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "0783DBFD-B5E0-4982-9B4A-711BDDB925B7",
+        "title":  "Estonian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://ubo-et.lepik.io/list.txt",
+                            "title":  "Estonian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "1C6D8556-3400-4358-B9AD-72689D7B2C46",
+        "title":  "Finnish website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/finnish-easylist-addition/finnish-easylist-addition/gh-pages/Finland_adb.txt",
+                            "title":  "Finnish website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "9852EFC4-99E4-4F2D-A915-9C3196C7A1DE",
+        "title":  "French website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/16.txt",
+                            "title":  "French website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "E71426E7-E898-401C-A195-177945415F38",
+        "title":  "German website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/easylistgermany.txt",
+                            "title":  "German website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "6C0F4C7F-969B-48A0-897A-14583015A587",
+        "title":  "Greek website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/kargig/greek-adblockplus-filter/master/void-gr-filters.txt",
+                            "title":  "Greek website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "85F65E06-D7DA-4144-B6A5-E1AA965D1E47",
+        "title":  "Hebrew website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/EasyListHebrew/master/EasyListHebrew.txt",
+                            "title":  "Hebrew website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/EasyListHebrew/refs/heads/master/EasyListHebrew-uBO.txt",
+                            "title":  "Hebrew website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "4C07DB6B-6377-4347-836D-68702CF1494A",
+        "title":  "Hindi website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/indianlist.txt",
+                            "title":  "Hindi website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "EDEEE15A-6FA9-4FAC-8CA8-3565508EAAC3",
+        "title":  "Hungarian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://cdn.jsdelivr.net/gh/hufilter/hufilter@gh-pages/hufilter-ublock.txt",
+                            "title":  "Hungarian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "48796273-E783-431E-B864-44D3DCEA66DC",
+        "title":  "Icelandic website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/custom/is.txt",
+                            "title":  "Icelandic website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "93123971-5AE6-47BA-93EA-BE1E4682E2B6",
+        "title":  "Indonesian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/heradhis/indonesianadblockrules/master/subscriptions/abpindo.txt",
+                            "title":  "Indonesian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "AB1A661D-E946-4F29-B47F-CA3885F6A9F7",
+        "title":  "Italian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/easylistitaly.txt",
+                            "title":  "Italian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "03F91310-9244-40FA-BCF6-DA31B832F34D",
+        "title":  "Japanese website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/7.txt",
+                            "title":  "Japanese website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "45B3ED40-C607-454F-A623-195FDD084637",
+        "title":  "Korean website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://cdn.jsdelivr.net/npm/@filteringdev/filterslists-ko@latest/dist/filterslist-uBlockOrigin-classic.txt",
+                            "title":  "Korean website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "15B64333-BAF9-4B77-ADC8-935433CD6F4C",
+        "title":  "Latvian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/Latvian-List/adblock-latvian/master/lists/latvian-list.txt",
+                            "title":  "Latvian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "4E8B1A63-DEBE-4B8B-AD78-3811C632B353",
+        "title":  "Lithuanian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/EasyList-Lithuania/easylist_lithuania/master/easylistlithuania.txt",
+                            "title":  "Lithuanian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "7BC951C6-B0B8-4223-97FC-3C22605734FC",
+        "title":  "Macedonian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/DeepSpaceHarbor/Macedonian-adBlock-Filters/master/Filters",
+                            "title":  "Macedonian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "8BEDBAA8-4FE2-4FEA-82F2-81B8124A4A74",
+        "title":  "Nordic website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/DandelionSprout/adfilt/master/NorwegianList.txt",
+                            "title":  "Nordic website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "C3C2F394-D7BB-4BC2-9793-E0F13B2B5971",
+        "title":  "Persian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlocker-Deprecated.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerAds.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerTrackers.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerCensor.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerHalfPrice.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerMalware.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerPhishing.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlockerMobile.txt",
+                            "title":  "Persian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "BF9234EB-4CB7-4CED-9FCB-F1FD31B0666C",
+        "title":  "Polish website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/MajkiIT/polish-ads-filter/master/polish-adblock-filters/adblock.txt",
+                            "title":  "Polish website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "AD3E8454-F376-11E8-8EB2-F2801F1B9FD1",
+        "title":  "Romanian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/tcptomato/ROad-Block/master/road-block-filters-light.txt",
+                            "title":  "Romanian website ad blocker",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/tcptomato/ROad-Block/master/road-ubo.txt",
+                            "title":  "Romanian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "1088D292-2369-4D40-9BDF-C7DC03C05966",
+        "title":  "Russian website ad blocker - AdGuard Russian",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/1.txt",
+                            "title":  "Russian website ad blocker - AdGuard Russian",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "80470EEC-970F-4F2C-BF6B-4810520C72E6",
+        "title":  "Russian website ad blocker - RU AdList",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/advblock.txt",
+                            "title":  "Russian website ad blocker - RU AdList",
+                            "format":  "Standard"
+                        },
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist/ruadlist/master/js-fixes-experimental.txt",
+                            "title":  "Russian website ad blocker - RU AdList",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "418D293D-72A8-4A28-8718-A1EE40A45AAF",
+        "title":  "Slovenian website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/betterwebleon/slovenian-list/master/filters.txt",
+                            "title":  "Slovenian website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "AE657374-1851-4DC4-892B-9212B13B15A7",
+        "title":  "Spanish website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://easylist-downloads.adblockplus.org/easylistspanish.txt",
+                            "title":  "Spanish website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "1FEAF960-F377-11E8-8EB2-F2801F1B9FD1",
+        "title":  "Spanish and Portuguese website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/9.txt",
+                            "title":  "Spanish and Portuguese website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "7DC2AC80-5BBC-49B8-B473-A31A1145CAC1",
+        "title":  "Swedish website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/lassekongo83/Frellwits-filter-lists/master/Frellwits-Swedish-Filter.txt",
+                            "title":  "Swedish website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "658F092A-F377-11E8-8EB2-F2801F1B9FD1",
+        "title":  "Thai website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/easylist-thailand/easylist-thailand/master/subscription/easylist-thailand.txt",
+                            "title":  "Thai website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "1BE19EFD-9191-4560-878E-30ECA72B5B3C",
+        "title":  "Turkish website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://filters.adtidy.org/extension/ublock/filters/13.txt",
+                            "title":  "Turkish website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "6A0209AC-9869-4FD6-A9DF-039B4200D52C",
+        "title":  "Vietnamese website ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  0,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/abpvn/abpvn/master/filter/abpvn_ublock.txt",
+                            "title":  "Vietnamese website ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "564C3B75-8731-404C-AD7C-5683258BA0B0",
+        "title":  "Experimental ad blocker",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/experimental.txt",
+                            "title":  "Experimental ad blocker",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "86D0622A-FD1C-44F9-B896-7AC87148A080",
+        "title":  "Cookie notice supplemental resources",
+        "default_enabled":  true,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/refs/heads/master/brave-lists/brave-elc-resources.txt",
+                            "title":  "EasyList Cookie Resource Replacements",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "9683A6F7-009D-46D9-AD66-E9CBCBDF06FB",
+        "title":  "Blake cookie notice blocker exceptions",
+        "default_enabled":  true,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-cookie-notice-blocker-exceptions.txt",
+                            "title":  "Default filters that enable cookie consent screens in limited cases",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "2D57ADED-3531-419A-9DED-7F8868BC1561",
+        "title":  "YouTube recommendations blocker (mobile-only)",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/yt-recommended.txt",
+                            "title":  "YouTube Mobile Recommendations",
+                            "format":  "Standard"
+                        }
+                    ]
+    },
+    {
+        "uuid":  "BD308B90-D3BB-4041-9114-22E096B0BA77",
+        "title":  "YouTube distractions elements blocker (mobile-only)",
+        "default_enabled":  false,
+        "permission_mask":  1,
+        "supports_windows":  true,
+        "sources":  [
+                        {
+                            "url":  "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/yt-distracting.txt",
+                            "title":  "YouTube Mobile Distractions",
+                            "format":  "Standard"
+                        }
+                    ]
+    }
+]

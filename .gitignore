@@ -1,0 +1,21 @@
+# Build output
+native/build/
+shieldscore/target/
+wallscore/target/
+*.old
+*.exe.old
+
+# Local runtime data
+*.pid
+*.log
+*.err
+list_state.json
+sync_config.json
+sync_state.json
+sync_meta.json
+sync_pending.json
+
+# Editor / tool scratch
+.claude/
+.DS_Store
+Thumbs.db
