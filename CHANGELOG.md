@@ -8,6 +8,7 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [v1.0.15](#v1015--2026-12-26) | 2026-12-26 | Downloads settle at 100% and audio keeps playing through hibernation |
 | [v1.0.14](#v1014--2026-12-26) | 2026-12-26 | Redesigned glass UI, chrome motion, Shields crash and protected-media fixes |
 | [v1.0.13](#v1013--2026-12-26) | 2026-12-26 | UI motion plan: timing budget, tokens and which surfaces animate |
 | [v1.0.12](#v1012--2026-12-26) | 2026-12-26 | Frameless auto-hide bar overlays the page instead of moving it |
@@ -22,7 +23,24 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 
 ---
 
-## [v1.0.14] — 2026-12-26
+## [v1.0.15] - 2026-12-26
+
+### Fixed
+- **Downloads could stay stuck at 100% as "In progress" forever.** For downloads started by clicking a link on a page, the WebView2 runtime saves the file but can fail to report that the download finished. Blake now re-checks the download state while a download is active and settles it from the file on disk once the file has reached its expected size and holds there. History, the downloads popup ("Complete"), the "Downloaded: ..." notice and the frameless peek follow the same path as before. Slow downloads still finish only when the server is done.
+
+### Changed
+- **Tabs that are playing audio or video are no longer suspended or hibernated.** Memory Saver (every level), Hibernate and "Hibernate other tabs" leave any tab that is playing sound running in the background with the low memory target instead of freezing it. Forced Hibernate shows "Tabs playing audio are not hibernated" and leaves playback alone. If playback starts while a suspension is in flight, the tab is resumed so the sound is never cut. When playback stops, Memory Saver resumes its normal schedule for that tab after the usual delay.
+- **Pinned tabs keep their existing behaviour.** A pinned tab that is playing audio or video gets the same protection and keeps playing while hidden; a pinned tab with nothing playing suspends and hibernates exactly as before.
+
+### Under the hood
+- `SuspendTab` and the `media_check` result keep a tab active with the low memory target while `playing_audio` is set; `OnTabAudioChanged` cancels or re-arms suspension; `OnTabSuspended` resumes a tab if audio started during the suspend call.
+- A download watchdog timer (`kTimerDlWatch`, 800 ms) re-reads the download state and the file size on disk; `MarkDownloadDone` settles the row once.
+
+Full notes: [v1.0.15 release notes](docs/release-notes/v1.0.15.md)
+
+---
+
+## [v1.0.14] - 2026-12-26
 
 ### Added
 - **Stage 1 motion for the browser chrome**: tab open and close, toolbar press, bookmark star pop, download ring and tick, menu and submenu entrance, sidebar slide and toast slide. All inside the 300 ms budget, following the smooth / fast option, off with reduced motion.
