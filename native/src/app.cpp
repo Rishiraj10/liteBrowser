@@ -91,6 +91,7 @@ const int kTimerCloud = 18;                    // Blake Cloud Service: debounce 
 const int kTimerIdle = 19;                     // Memory Saver: lower memory priority while Blake is minimized, unfocused or idle
 const int kTimerSidebarBackdrop = 20;          // re-capture the sidebar's over-the-page snapshot after the active page changes under it
 const int kTimerToastAnim = 21;                // toast popup slide/fade in and out
+const int kTimerDlWatch = 22;                  // download watchdog: settles downloads whose WebView2 state never changes
 const ULONGLONG kBalancedSuspendDelayMs = 30000; // how long a hidden tab stays alive in Balanced before it may be suspended
 const ULONGLONG kIdleLowDelayMs = 30000;       // how long Blake must be unfocused or idle before Memory Saver lowers priority
 
@@ -5494,6 +5495,8 @@ struct DownloadItem {
     ICoreWebView2DownloadOperation* op = nullptr;
     EventRegistrationToken t_bytes{};
     EventRegistrationToken t_state{};
+    long long disk_size = -1; // last size seen on disk by the download watchdog
+    int watch_ticks = 0;      // watchdog ticks the file has stayed at that size
 };
 
 // ---------------------------------------------------------------------------
@@ -6377,6 +6380,8 @@ public:
     void OnEdgeTimer();
     void OnTabDragGuardTimer();
     void OnDlPeekTimer();
+    void OnDlWatchTimer();
+    void MarkDownloadDone(DownloadItem& d);
     void OnMemDelayTimer();
     void OnIdleMemTimer();
     void ShowToastPopup(const std::wstring& text);
@@ -17134,20 +17139,23 @@ void App::MoveTabToNewWindow(int id) {
 }
 
 void App::HibernateOtherTabs(int id) {
-    int count = 0;
+    int count = 0, audio = 0;
     for (auto& t : tabs_) {
         if (t->id != id && t->id != active_id_ && t->id != split_other_id_ && !t->suspended && !t->is_newtab && !t->is_settings && !t->is_extensions) {
+            // Tabs that are playing audio keep running in the background instead of being frozen.
+            if (t->playing_audio) { audio++; continue; }
             SuspendTab(t.get(), true);
             count++;
         }
     }
-    PostStatus(count > 0 ? (L"Hibernated " + std::to_wstring(count) + L" tab(s)") : L"No other tabs to hibernate");
+    PostStatus(count > 0 ? (L"Hibernated " + std::to_wstring(count) + L" tab(s)") : (audio > 0 ? L"Tabs playing audio are not hibernated" : L"No other tabs to hibernate"));
     ScheduleState();
 }
 
 void App::HibernateTab(int id) {
     Tab* t = FindTab(id);
     if (!t || t->id == active_id_ || t->is_newtab || t->is_settings || t->is_extensions) return;
+    if (t->playing_audio) { PostStatus(L"Tabs playing audio are not hibernated"); return; }
     if (split_other_id_ == id) split_other_id_ = 0;
     SuspendTab(t, true);
     PostStatus(L"Tab hibernated");
@@ -17327,6 +17335,20 @@ void App::OnTabAudioChanged(int id) {
             bool np = (playing != FALSE);
             if (t->playing_audio != np) {
                 t->playing_audio = np;
+                if (np) {
+                    // Playback started: a tab that is playing sound is never frozen, cancel any pending check.
+                    t->hidden_since = 0;
+                    // If the tab was already suspended (or a suspension just completed), wake the page so sound keeps playing.
+                    if (t->suspended) {
+                        ResumeWebView(t->webview);
+                        t->suspended = false;
+                        SetWebViewMemoryLow(t->webview, true);
+                    }
+                } else if (!t->suspended && !t->is_settings && !t->is_extensions) {
+                    // Playback stopped: let Memory Saver run its normal course for this hidden tab again.
+                    bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+                    if (!t->visible && !is_active) SuspendTab(t, false);
+                }
                 ScheduleState();
             }
         }
@@ -18135,7 +18157,7 @@ void App::OnScriptResult(int id, const std::wstring& kind, HRESULT hr, LPCWSTR r
             (split_other_id_ > 0 && t->id == split_other_id_) || t->suspended) return;
         bool is_string = false;
         std::string val = ParseScriptString(result, &is_string);
-        if (val == "1" || !settings_.memory_saver || t->is_settings || t->is_extensions || IsSiteKeptActive(t->url)) {
+        if (val == "1" || t->playing_audio || !settings_.memory_saver || t->is_settings || t->is_extensions || IsSiteKeptActive(t->url)) {
             // Keep background audio/video playing (or user-pinned sites running) but release caches.
             t->hidden_since = 0;
             SetWebViewMemoryLow(t->webview, true);
@@ -18316,7 +18338,6 @@ void App::OnDownloadStateChanged(int dl_id, ICoreWebView2DownloadOperation* op) 
     COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
     op->get_State(&st);
     if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
-        if (d->total > 0 && d->received < d->total) d->received = d->total;
         LPWSTR p = nullptr;
         if (SUCCEEDED(op->get_ResultFilePath(&p)) && p) {
             std::wstring np = p;
@@ -18327,20 +18348,7 @@ void App::OnDownloadStateChanged(int dl_id, ICoreWebView2DownloadOperation* op) 
             }
         }
         FreeString(p);
-        d->state = L"done";
-        std::wstring fn = d->file;
-        ReleaseDownloadOp(*d);
-        SaveDownloads();
-        if (settings_.frameless && !settings_.always_top_bar && hwnd_) {
-            dl_peek_active_ = true;
-            edge_top_revealed_ = true;
-            edge_side_revealed_ = false; // one hover overlay at a time in frameless
-            Layout();
-            SetTimer(hwnd_, kTimerDlPeek, 500, nullptr);
-        }
-        ScheduleState();
-        BroadcastSettingsState();
-        if (settings_.show_dl_done) PostStatus(L"Downloaded: " + fn);
+        MarkDownloadDone(*d);
     } else if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
         if (d->state != L"cancelled") d->state = L"interrupted";
         ReleaseDownloadOp(*d);
@@ -18348,6 +18356,87 @@ void App::OnDownloadStateChanged(int dl_id, ICoreWebView2DownloadOperation* op) 
         ScheduleState();
         BroadcastSettingsState();
     }
+}
+
+void App::MarkDownloadDone(DownloadItem& d) {
+    if (d.state == L"done") return;
+    if (d.total > 0 && d.received < d.total) d.received = d.total;
+    d.state = L"done";
+    d.disk_size = -1;
+    d.watch_ticks = 0;
+    std::wstring fn = d.file;
+    ReleaseDownloadOp(d);
+    SaveDownloads();
+    if (settings_.frameless && !settings_.always_top_bar && hwnd_) {
+        dl_peek_active_ = true;
+        edge_top_revealed_ = true;
+        edge_side_revealed_ = false; // one hover overlay at a time in frameless
+        Layout();
+        SetTimer(hwnd_, kTimerDlPeek, 500, nullptr);
+    }
+    ScheduleState();
+    BroadcastSettingsState();
+    if (settings_.show_dl_done) PostStatus(L"Downloaded: " + fn);
+}
+
+// WebView2 does not always report the end of a download started from a page link: DownloadStarting fires
+// and the file is written, but StateChanged never comes and the operation stays "in progress" at 100%.
+// This timer settles those downloads. While an operation exists it re-reads the operation state, and when
+// that still says in progress it falls back to the file on disk: a file that has reached the expected size
+// and stays there for a couple of ticks is finished.
+void App::OnDlWatchTimer() {
+    for (auto& d : downloads_items_) {
+        if (d.state != L"progress" || !d.op) continue;
+        COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        if (SUCCEEDED(d.op->get_State(&st))) {
+            if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+                INT64 rec = 0, tot = -1;
+                d.op->get_BytesReceived(&rec);
+                d.op->get_TotalBytesToReceive(&tot);
+                if (rec >= 0) d.received = (long long)rec;
+                if (tot > 0) d.total = (long long)tot;
+                MarkDownloadDone(d);
+                continue;
+            }
+            if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+                if (d.state != L"cancelled") d.state = L"interrupted";
+                ReleaseDownloadOp(d);
+                SaveDownloads();
+                ScheduleState();
+                BroadcastSettingsState();
+                continue;
+            }
+        }
+        if (d.path.empty()) continue;
+        long long size = -1;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(d.path.c_str(), GetFileExInfoStandard, &fad) && !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            size = ((long long)fad.nFileSizeHigh << 32) | (long long)fad.nFileSizeLow;
+        }
+        if (size < 0) {
+            // Final file not there yet (WebView2 may still be writing a .crdownload next to it).
+            d.disk_size = -1;
+            d.watch_ticks = 0;
+            continue;
+        }
+        if (size != d.disk_size) {
+            d.disk_size = size;
+            d.watch_ticks = 0;
+            continue;
+        }
+        d.watch_ticks++;
+        bool reached_total = d.total > 0 && size >= d.total;
+        bool idle_unknown = d.total <= 0 && size > 0 && size >= d.received && d.watch_ticks >= 12;
+        if ((reached_total && d.watch_ticks >= 2) || idle_unknown) {
+            d.received = d.total > 0 ? d.total : size;
+            MarkDownloadDone(d);
+        }
+    }
+    bool still = false;
+    for (auto& d : downloads_items_) {
+        if (d.state == L"progress" && d.op) { still = true; break; }
+    }
+    if (!still && hwnd_) KillTimer(hwnd_, kTimerDlWatch);
 }
 
 static bool IsBrowserViewableFile(const std::wstring& path) {
@@ -18543,6 +18632,7 @@ void App::OnDownloadStarting(int id, ICoreWebView2DownloadStartingEventArgs* arg
         downloads_items_.pop_back();
     }
     last_dl_broadcast_tick_ = GetTickCount64();
+    if (hwnd_ && !downloads_items_.empty() && downloads_items_.front().op) SetTimer(hwnd_, kTimerDlWatch, 800, nullptr);
     ScheduleState();
     BroadcastSettingsState();
     if (settings_.show_dl_done) PostStatus(L"Downloading " + file);
@@ -19692,6 +19782,16 @@ void App::Layout() {
 void App::SuspendTab(Tab* t, bool force) {
     if (!t || !t->webview || t->suspended) return;
     if (minimized_ && !force) return;
+    // A tab (normal or pinned) that is playing audio or video keeps running in the background: WebView2
+    // suspension freezes the page and would cut the sound, so Memory Saver and Hibernate both leave it
+    // active with the low memory usage target instead. Once playback stops, OnTabAudioChanged lets Memory
+    // Saver try again. Pinned tabs that are not playing anything follow the normal rules.
+    if (t->playing_audio) {
+        t->hidden_since = 0;
+        t->suspend_check_inflight = false;
+        SetWebViewMemoryLow(t->webview, true);
+        return;
+    }
     if (force) {
         t->hidden_since = 0;
         t->suspend_check_inflight = false;
@@ -19752,6 +19852,13 @@ void App::OnTabSuspended(int id, HRESULT hr, BOOL result) {
         t->visible = true;
         t->hidden_since = 0;
         SetWebViewMemoryLow(t->webview, false);
+    }
+    // Audio started while suspension was in flight: wake the page again so playback is never cut.
+    if (t->playing_audio) {
+        ResumeWebView(t->webview);
+        t->suspended = false;
+        t->hidden_since = 0;
+        SetWebViewMemoryLow(t->webview, true);
     }
     // Let the tab strip update its hibernated (grayscale) look as soon as the tab is actually suspended.
     ScheduleState();
@@ -22058,6 +22165,7 @@ void App::Shutdown() {
         KillTimer(hwnd_, kTimerEdge);
         KillTimer(hwnd_, kTimerExtSize);
         KillTimer(hwnd_, kTimerDlPeek);
+        KillTimer(hwnd_, kTimerDlWatch);
         KillTimer(hwnd_, kTimerToastHide);
         KillTimer(hwnd_, kTimerToastAnim);
         KillTimer(hwnd_, kTimerPopupClean);
@@ -22757,6 +22865,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == kTimerDlPeek) {
                 app->OnDlPeekTimer();
+                return 0;
+            }
+            if (wp == kTimerDlWatch) {
+                app->OnDlWatchTimer();
                 return 0;
             }
             if (wp == kTimerToastHide) {
