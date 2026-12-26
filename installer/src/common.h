@@ -18,7 +18,7 @@
 namespace blake {
 
 const wchar_t kAppName[] = L"Blake";
-const wchar_t kAppVersion[] = L"1.0.11";
+const wchar_t kAppVersion[] = L"1.0.12";
 const wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Blake";
 const wchar_t kDataFolderName[] = L"LiteBrowser";
 
