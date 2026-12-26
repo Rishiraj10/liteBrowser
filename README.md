@@ -294,6 +294,7 @@ Blake keeps your profile in `%LOCALAPPDATA%\LiteBrowser` (override with `LB_DATA
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the Win32 host, chrome layer, page WebViews, Rust cores and installer fit together |
 | [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md) | Blake Cloud Service: Google sign-in, encryption, sync records and setup |
 | [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md) | What the WebView2 engine and updater cannot do, stated plainly |
+| [docs/UX_ANIMATION_PLAN.md](docs/UX_ANIMATION_PLAN.md) | How motion is used: timing budget, tokens, which surfaces animate and which stay still |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Third-party software and licenses |
 
 ---

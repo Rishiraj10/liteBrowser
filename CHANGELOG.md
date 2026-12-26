@@ -8,6 +8,7 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [v1.0.13](#v1013--2026-12-26) | 2026-12-26 | UI motion plan: timing budget, tokens and which surfaces animate |
 | [v1.0.12](#v1012--2026-12-26) | 2026-12-26 | Frameless auto-hide bar overlays the page instead of moving it |
 | [v1.0.11](#v1011--2026-12-26) | 2026-12-26 | Per-workspace profiles and look; saved tabs stop multiplying |
 | [v1.0.10](#v1010--2026-12-26) | 2026-12-26 | In-app updates recreate a missing Start Menu shortcut |
@@ -19,6 +20,11 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 | [v1.0.0 – v1.0.4](#v100--v104--2026-12-25) | 2026-12-25 | First public releases |
 
 ---
+
+## [v1.0.13] — 2026-12-26
+
+### Added
+- **[docs/UX_ANIMATION_PLAN.md](docs/UX_ANIMATION_PLAN.md)**: the motion plan the UI work follows. 300 ms ceiling, 100 ms feedback target, `--dur-fast` / `--ease-out` / `--ease-in` tokens on top of the existing animation option, a `prefers-reduced-motion` block for every page, each principle mapped to a surface, four of the ten high-craft transitions picked (theme wipe, download odometer, download tick, tab close collapse), and the parts that stay still. No app behaviour changed in this release; Stage 1 (browser chrome) is next.
 
 ## [v1.0.12] — 2026-12-26
 
