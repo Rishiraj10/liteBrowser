@@ -11404,9 +11404,9 @@ int App::CalcSidebarFullWidth() const {
     return MulDiv(184, dpi, 96);
 }
 
-// Height the top bar occupies whenever it is shown (independent of the auto-hide state), so the
-// page / sidebar can keep the bar's strip reserved while the bar is hidden and nothing jumps when
-// the bar reveals or hides.
+// Height the top bar occupies whenever it is shown (independent of the auto-hide state). Pinned
+// bars reserve this strip above the page; the auto-hide bar overlays the page and only uses this
+// as the height of the strip it paints over the top of the page while revealed (see PageTopPx).
 int App::NominalChromeHeight() const {
     int base = 38;
     if (settings_.layout == L"classic" || settings_.layout == L"double") base = 76;
@@ -11438,9 +11438,10 @@ int App::CalcChromeHeight() const {
     return NominalChromeHeight();
 }
 
-// True when the top bar is an auto-hide bar (frameless, bar not pinned, not fullscreen). While it is
-// hidden the page fills the window up to the top; while it is revealed (hover) it reserves the top
-// strip for itself and the page container is pushed down below it (see PageTopPx).
+// True when the top bar is an auto-hide bar (frameless, bar not pinned, not fullscreen). The bar
+// overlays the page container: while hidden the page fills the window up to the top; while it is
+// revealed (hover) the toolbar is painted over the top strip of the page without moving or resizing
+// the page (see PageTopPx and FrameHoleRect).
 bool App::TopBarOverlay() const {
     return settings_.frameless && !fullscreen_ && !settings_.always_top_bar;
 }
@@ -11448,9 +11449,10 @@ bool App::TopBarOverlay() const {
 // Top edge of the page container in window client pixels. Shared with any overlay panel that has to
 // line up with the page (see SidebarInset) so the two can never drift apart. With the rounded frame
 // the page keeps the same small margin on every side while the auto-hide bar is hidden (uniform
-// rounded container); while the bar is revealed it takes its own strip at the top of
-// the window and the page container starts below it (it shrinks by the bar height), so the toolbar
-// never covers the top of the page.
+// rounded container). The auto-hide bar is an overlay: revealing or hiding it never moves or resizes
+// the page container (the chrome layer paints the toolbar over the top strip of the page instead),
+// so the page top stays put and the page WebView is not resized mid-hover. Only a pinned bar
+// (always-top-bar / non-frameless) still reserves its strip.
 int App::PageTopPx() const {
     RECT rc{};
     if (hwnd_ && !GetClientRect(hwnd_, &rc)) return 0;
@@ -11461,15 +11463,14 @@ int App::PageTopPx() const {
     bool rf = settings_.rounded_frame && !fullscreen_;
     bool overlay_top = TopBarOverlay();
     int top_pad = (rf && (top == 0 || overlay_top)) ? MulDiv(5, dpi, 96) : 0;
-    // Auto-hide bar: hidden -> the page fills up to the top; revealed -> the page yields the strip.
-    bool bar_shown = !overlay_top || edge_top_revealed_;
-    return top_pad + (bar_shown ? top : 0);
+    // Auto-hide bar overlays the page: the page top is identical whether the bar is hidden or shown.
+    return top_pad + (overlay_top ? 0 : top);
 }
 
 // Vertical sidebar with the rounded page frame (docked, rail / auto-expand, or hover-revealed): drawn
 // as a rounded panel inset from the window edges and lined up with the page container (same margins
 // and corner radius). A square popup at the window edges used to slice the
-// page's rounded corner and the reserved top strip, leaving a jagged wedge at the junction.
+// page's rounded corner, leaving a jagged wedge at the junction.
 bool App::SidebarInset() const {
     if (fullscreen_ || !settings_.rounded_frame) return false;
     return settings_.layout == L"vertical";
@@ -11485,13 +11486,11 @@ int App::SidebarGapPx() const {
 }
 
 // Top of the vertical sidebar popup (physical px, window client coordinates): aligned with the page
-// container in the inset (rounded frame) mode. When the revealed auto-hide bar overlays the page it
-// also covers the top of the panel, so the panel drops below the bar (same gap as under the page's
-// top edge) and returns to the top margin once the bar hides again. Non-inset panels simply sit
-// below the visible bar.
+// container in the inset (rounded frame) mode, so it keeps the same top margin whether the auto-hide
+// bar is hidden or hovering over the page. Non-inset panels simply sit below the bar.
 int App::SidebarTopPx() const {
     if (!hwnd_) return 0;
-    // The page top already includes the revealed auto-hide bar (see PageTopPx).
+    // Inset panels line up with the page container, whose top no longer moves on bar reveal.
     if (SidebarInset()) return PageTopPx();
     return chrome_h_;
 }
@@ -15072,9 +15071,10 @@ std::wstring App::CssPx(int px) const {
 // the rounded page corners instead of a dark outline. tint_* is the strip where the docked sidebar's
 // frosted tint continues around the page corners (same surface as the sidebar itself).
 // Effective rounded hole of the page inside the full-window chrome layer. In auto-hide top bar mode
-// the revealed toolbar reserves its own strip at the top of the window and the page container moves
-// down below it (see PageTopPx), so the hole follows the page rect; the backdrop ring paints the
-// toolbar strip (and the pad gap) above the page instead of the page showing through there.
+// the revealed toolbar is painted over the top strip of the page: the hole is cut from the bar's
+// lower edge (chrome_h_) down, so the chrome layer carries the toolbar and its backdrop there while
+// the page container underneath stays where it is (see PageTopPx). When the bar is hidden chrome_h_
+// is 0 and the hole starts at the page's own top margin.
 RECT App::FrameHoleRect() const {
     RECT hr = last_content_rc_;
     if (hr.bottom > hr.top) {
@@ -15091,7 +15091,17 @@ std::wstring App::FrameHoleJson() const {
     if (!hwnd_) return kOff;
     RECT cl{};
     if (!GetClientRect(hwnd_, &cl)) return kOff;
-    RECT hr = FrameHoleRect();
+    const RECT hr_actual = FrameHoleRect();
+    RECT hr = hr_actual;
+    // Auto-hide top bar: the chrome page backdrop (#lbBack, the same wallpaper/tint the page sits
+    // on) must keep covering the toolbar strip even while the bar is hidden, so revealing the bar
+    // never exposes the chrome layer bare background for the few frames it takes the toolbar to
+    // paint. Only the CSS clip hole is raised here; the native region hole still uses
+    // FrameHoleRect() (ApplyUiHoleRegion) and cuts the page out at chrome_h_.
+    if (TopBarOverlay() && hr.bottom > hr.top) {
+        int nom = std::min(NominalChromeHeight(), (int)cl.bottom);
+        if ((int)hr.top < nom) hr.top = std::min(nom, (int)hr.bottom - 1);
+    }
     bool on = settings_.rounded_frame && !fullscreen_ && ui_child_ != nullptr &&
         hr.right > hr.left && hr.bottom > hr.top && cl.right > 0 && cl.bottom > 0;
     if (!on) return kOff;
@@ -15113,7 +15123,7 @@ std::wstring App::FrameHoleJson() const {
             tx = 0;
             tw = std::min((int)cl.right, (int)hr.left + rad);
         }
-        int ty = (int)hr.top, th = (int)cl.bottom - ty;
+        int ty = (int)hr_actual.top, th = (int)cl.bottom - ty;
         s += L",\"tint_x\":" + CssPx(tx) + L",\"tint_y\":" + CssPx(ty) + L",\"tint_w\":" + CssPx(tw) + L",\"tint_h\":" + CssPx(th);
     } else {
         s += L",\"tint_x\":0,\"tint_y\":0,\"tint_w\":0,\"tint_h\":0";
@@ -15414,8 +15424,9 @@ void App::BroadcastExtensionsState() {
 }
 
 // Auto-hide top bar overlay: the revealed toolbar paints over the top of the page WebView (the page is
-// never resized, so no uncovered WebView surface can flash). Internal pages (Settings, Extensions) are
-// top-aligned documents, so push their content down by the bar height for as long as it is shown.
+// never moved or resized, so no uncovered WebView surface can flash). Internal pages (Settings,
+// Extensions) therefore never get a top inset pushed into them (top_inset_css_ stays 0); this only
+// clears any legacy inset.
 void App::BroadcastTopInset() {
     std::wstring j = L"{\"type\":\"topinset\",\"px\":" + std::to_wstring(top_inset_css_) + L"}";
     for (auto& t : tabs_) {
@@ -19377,12 +19388,11 @@ void App::Layout() {
     int w = std::max(1, (int)(rc.right - rc.left));
     int h = std::max(1, (int)(rc.bottom - rc.top));
     int top = std::min(chrome_h_, h);
-    // Auto-hide top bar: at idle the page container fills the window up to the top (with the rounded
-    // frame it keeps the same uniform margins, no empty reserved strip above it). While the bar is
-    // revealed the page container starts below the toolbar (see PageTopPx) and shrinks by the bar
-    // height, so the toolbar never covers the top of the page; the chrome layer paints the toolbar
-    // in its own strip and, with the rounded frame, the frame backdrop around the page (see
-    // FrameHoleRect).
+    // Auto-hide top bar: the page container fills the window up to the top (with the rounded frame it
+    // keeps the same uniform margins, no empty reserved strip above it) and never moves or resizes
+    // when the bar reveals or hides. The chrome layer paints the toolbar over the top strip of the
+    // page and, with the rounded frame, the frame backdrop around the page (see FrameHoleRect), so
+    // there is no page resize/repaint race on hover.
     bool overlay_top = TopBarOverlay();
     // With the rounded frame on, the chrome layer spans the whole window: toolbar at the top, plus a
     // clipped backdrop (one window-sized wallpaper picture, or the theme gradient) around the rounded
@@ -19418,9 +19428,8 @@ void App::Layout() {
     int top_pad = (rf && (top == 0 || overlay_top)) ? MulDiv(5, dpi, 96) : 0;
     int bot_pad = rf ? MulDiv(5, dpi, 96) : 0;
     {
-        // The revealed auto-hide bar reserves its own strip at the top of the window and the page
-        // container starts below it (see PageTopPx), so the bar never overlaps the page and internal
-        // pages need no extra top padding.
+        // The auto-hide bar overlays the page container (see PageTopPx) and internal pages never get
+        // a top inset pushed into them; top_inset_css_ only exists to clear any legacy value.
         if (top_inset_css_ != 0) {
             top_inset_css_ = 0;
             BroadcastTopInset();
