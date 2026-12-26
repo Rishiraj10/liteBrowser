@@ -5,8 +5,8 @@ IDI_APP_ICON ICON "app.ico"
 1 24 "app.manifest"
 
 ID_VERSION VERSIONINFO
-FILEVERSION 1,0,7,0
-PRODUCTVERSION 1,0,7,0
+FILEVERSION 1,0,8,0
+PRODUCTVERSION 1,0,8,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Blake"
             VALUE "FileDescription", "Blake"
-            VALUE "FileVersion", "1.0.7.0"
+            VALUE "FileVersion", "1.0.8.0"
             VALUE "InternalName", "Blake"
             VALUE "LegalCopyright", "Copyright (C) 2026 Blake"
             VALUE "OriginalFilename", "Blake.exe"
             VALUE "ProductName", "Blake"
-            VALUE "ProductVersion", "1.0.7.0"
+            VALUE "ProductVersion", "1.0.8.0"
         END
     END
     BLOCK "VarFileInfo"
