@@ -1258,7 +1258,7 @@ struct WsInfo {
 };
 struct WsTab {
     std::string ws, u, t; // workspace id, URL, title
-    std::string cid;      // content id: hash of "<ws>|<url>" (tab records are keyed by it)
+    std::string cid;      // content id: hash of "<ws>|<canonical url key>" (tab records are keyed by it)
     long long w = 0;      // added time (unix ms)
     bool operator==(const WsTab& o) const { return ws == o.ws && u == o.u && t == o.t && cid == o.cid && w == o.w; }
 };
@@ -1288,12 +1288,58 @@ std::string SanitizeField(const std::string& s) {
     return out;
 }
 
-// Stable workspace-tab id: first 16 hex digits of sha256("<workspaceId>|<url>"). It depends only
-// on what the tab is, so the same tab saved on two devices maps to the one record id and the
-// union of both devices can never hold it twice.
+// Canonical identity key of a workspace-tab URL (same rules as WsUrlKey in app.cpp): drops
+// "#fragment", lowercases scheme and host, treats http and https as the same page, strips default
+// ports (:80/:443), a leading "www." and trailing slashes on non-root paths, and turns an empty
+// path into "/". The query string is kept exactly. The record id is derived from this key, so URL
+// variants of one page (http vs https, www, trailing slash, fragment) can never become separate
+// records and the union of two devices can never hold the same page twice.
+std::string WsUrlKeyA(const std::string& url) {
+    std::string s = TrimA(url);
+    size_t hash = s.find('#');
+    if (hash != std::string::npos) s.resize(hash);
+    size_t scheme = s.find("://");
+    if (scheme == std::string::npos) return s;
+    std::string sch = LowerA(s.substr(0, scheme));
+    if (sch != "http" && sch != "https") return s;
+    size_t auth = scheme + 3;
+    size_t end = s.find_first_of("/?", auth);
+    std::string hostport = LowerA(s.substr(auth, end == std::string::npos ? std::string::npos : end - auth));
+    if (hostport.empty()) return s;
+    if (hostport.size() > 4 && hostport.compare(0, 4, "www.") == 0) hostport.erase(0, 4);
+    if (hostport.size() > 3 && hostport.compare(hostport.size() - 3, 3, ":80") == 0) hostport.resize(hostport.size() - 3);
+    else if (hostport.size() > 4 && hostport.compare(hostport.size() - 4, 4, ":443") == 0) hostport.resize(hostport.size() - 4);
+    std::string rest = end == std::string::npos ? std::string("/") : s.substr(end);
+    std::string path = rest, query;
+    size_t q = rest.find('?');
+    if (q != std::string::npos) { path = rest.substr(0, q); query = rest.substr(q); }
+    if (path.empty()) path = "/";
+    else if (path != "/") { while (path.size() > 1 && path.back() == '/') path.pop_back(); }
+    return "https://" + hostport + path + query;
+}
+
+bool WsHttpsA(const std::string& url) {
+    std::string s = TrimA(url);
+    return s.size() >= 8 && LowerA(s.substr(0, 8)) == "https://";
+}
+
+// Preferred URL for one canonical key (same rules as WsBetterUrl in app.cpp): https beats http,
+// then the case-insensitively smaller string wins (a clean lowercase URL beats an uppercase host
+// or an explicit :443), then the raw compare, so every device picks the same variant for a page.
+bool WsBetterUrlA(const std::string& a, const std::string& b) {
+    bool ah = WsHttpsA(a), bh = WsHttpsA(b);
+    if (ah != bh) return ah;
+    std::string al = LowerA(a), bl = LowerA(b);
+    if (al != bl) return al < bl;
+    return a < b;
+}
+
+// Stable workspace-tab id: first 16 hex digits of sha256("<workspaceId>|<canonical URL key>").
+// It depends only on what the tab is, so the same page saved on two devices (even under URL
+// variants) maps to the one record id and the union of both devices can never hold it twice.
 std::string WsTabId(const std::string& ws, const std::string& url) {
     std::string dig;
-    if (!Sha256(ws + "|" + url, &dig) || dig.size() < 8) return std::string();
+    if (!Sha256(ws + "|" + WsUrlKeyA(url), &dig) || dig.size() < 8) return std::string();
     static const char digits[] = "0123456789abcdef";
     std::string out;
     for (unsigned char c : dig.substr(0, 8)) { out.push_back(digits[c >> 4]); out.push_back(digits[c & 15]); }
@@ -1304,6 +1350,26 @@ std::string WsTabId(const std::string& ws, const std::string& url) {
 bool WsTitleUseful(const std::string& t, const std::string& url) {
     if (t.empty() || t == url) return false;
     if (t == "New Tab") return false;
+    return true;
+}
+
+// Folds one workspace tab into a list, collapsing records that share a content id: the preferred
+// URL variant is kept (WsBetterUrlA), a useful title fills an empty one (or replaces the title
+// when preferNewTitle is set) and the earliest added time survives. Returns true only when a new
+// record was appended.
+bool WsFoldTab(std::vector<WsTab>* list, const WsTab& e, bool preferNewTitle) {
+    for (auto& x : *list) {
+        if (x.cid != e.cid) continue;
+        if (x.u != e.u && WsBetterUrlA(e.u, x.u)) {
+            x.u = e.u;
+            if (!WsTitleUseful(x.t, x.u) && WsTitleUseful(e.t, e.u)) x.t = e.t;
+        }
+        if (preferNewTitle) { if (WsTitleUseful(e.t, e.u)) x.t = e.t; }
+        else if (!WsTitleUseful(x.t, x.u) && WsTitleUseful(e.t, e.u)) x.t = e.t;
+        if (e.w > 0 && (x.w <= 0 || e.w < x.w)) x.w = e.w;
+        return false;
+    }
+    list->push_back(e);
     return true;
 }
 
@@ -1444,9 +1510,7 @@ bool SnapshotFromJson(const js::Value& v, Snapshot* out) {
                 if (!IsHexId16(e.ws) || !IsHttpUrlA(e.u) || e.w <= 0) continue;
                 e.cid = WsTabId(e.ws, e.u);
                 if (e.cid.empty()) continue;
-                bool dup = false;
-                for (const auto& y : out->wstabs) if (y.cid == e.cid) { dup = true; break; }
-                if (!dup) out->wstabs.push_back(std::move(e));
+                WsFoldTab(&out->wstabs, e, false); // one record per (workspace, page)
             }
         }
     }
@@ -1454,9 +1518,14 @@ bool SnapshotFromJson(const js::Value& v, Snapshot* out) {
 }
 
 bool IsSyncedSettingKey(const std::string& key) {
-    if (key.rfind("wallpaper_", 0) == 0) return false; // wallpapers are files on this device
-    if (key == "dl_dir") return false;                 // local folder path
-    if (key == "pinned_exts") return false;            // refers to extensions installed on this device
+    // Per-workspace settings are stored in the settings column as "ws.<16 hex workspace id>.<key>"
+    // (theme, colours, layout, ... of that workspace's window) and follow the same per-device
+    // exclusions as the global keys.
+    std::string k = key;
+    if (k.size() > 20 && k.compare(0, 3, "ws.") == 0 && k[19] == '.' && IsHexId16(k.substr(3, 16))) k = k.substr(20);
+    if (k.rfind("wallpaper_", 0) == 0) return false; // wallpapers are files on this device
+    if (k == "dl_dir") return false;                 // local folder path
+    if (k == "pinned_exts") return false;            // refers to extensions installed on this device
     return true;
 }
 
@@ -1564,7 +1633,6 @@ Snapshot ReadLocalSnapshot(const std::wstring& dataDir, long long pendingCleared
             if (a.created != b.created) return a.created < b.created;
             return a.id < b.id;
         });
-        std::set<std::string> seen;
         for (const auto& line : tabLines) {
             size_t a = line.find('\t', 2);
             size_t b = a == std::string::npos ? std::string::npos : line.find('\t', a + 1);
@@ -1577,8 +1645,8 @@ Snapshot ReadLocalSnapshot(const std::wstring& dataDir, long long pendingCleared
             e.t = line.substr(c + 1);
             if (!wsIds.count(e.ws) || !IsHttpUrlA(e.u) || e.w <= 0) continue;
             e.cid = WsTabId(e.ws, e.u);
-            if (e.cid.empty() || !seen.insert(e.cid).second) continue; // exact duplicates collapse
-            s.wstabs.push_back(std::move(e));
+            if (e.cid.empty()) continue;
+            WsFoldTab(&s.wstabs, e, false); // duplicates, including URL variants, collapse to one record
         }
         std::sort(s.wstabs.begin(), s.wstabs.end(), [](const WsTab& x, const WsTab& y) {
             if (x.w != y.w) return x.w < y.w;
@@ -1699,8 +1767,11 @@ Snapshot MergeSnapshots(const Snapshot& local, const Snapshot* base, const Snaps
     out.bookmarks = MergeBookmarks(local.bookmarks, hasBase ? base->bookmarks : std::vector<BmEntry>(), remote.bookmarks, hasBase);
     out.pinned = MergePinned(local.pinned, hasBase ? base->pinned : std::vector<std::string>(), remote.pinned, hasBase);
     out.siteperms = MergeMap(local.siteperms, hasBase ? base->siteperms : kEmpty, remote.siteperms, hasBase);
-    // Workspaces: union of both sides. Workspace metadata and tabs are merged by set union so no
-    // distinct workspace or tab from either side is lost; identical ids are kept once.
+    // Workspaces: union of both sides (helper used for plain snapshot merges, not the record
+    // store sync): workspace metadata and tabs are merged by set union so no distinct workspace
+    // or tab from either side is lost; identical ids are kept once. Deletions are represented by
+    // tombstones in the record store (StampLocal), not in a Snapshot, so this helper cannot
+    // express a removal.
     {
         std::set<std::string> ids;
         for (const auto& e : local.workspaces) if (ids.insert(e.id).second) out.workspaces.push_back(e);
@@ -1709,9 +1780,11 @@ Snapshot MergeSnapshots(const Snapshot& local, const Snapshot* base, const Snaps
             if (a.created != b.created) return a.created < b.created;
             return a.id < b.id;
         });
-        std::set<std::string> cids;
-        for (const auto& e : local.wstabs) if (cids.insert(e.cid).second) out.wstabs.push_back(e);
-        for (const auto& e : remote.wstabs) if (cids.insert(e.cid).second) out.wstabs.push_back(e);
+        // Tabs are a set keyed by content id: both sides fold into one record per
+        // (workspace, canonical page); the preferred URL variant wins and the remote title is
+        // taken when it is a real one, so repeated merges always settle on the same result.
+        for (const auto& e : local.wstabs) if (WsTabId(e.ws, e.u) == e.cid) WsFoldTab(&out.wstabs, e, false);
+        for (const auto& e : remote.wstabs) if (WsTabId(e.ws, e.u) == e.cid) WsFoldTab(&out.wstabs, e, true);
         std::sort(out.wstabs.begin(), out.wstabs.end(), [](const WsTab& a, const WsTab& b) {
             if (a.w != b.w) return a.w < b.w;
             if (a.cid != b.cid) return a.cid < b.cid;
@@ -2198,11 +2271,15 @@ js::Value RecToJson(const Rec& r, int col, bool cloud) {
         if (r.d) js::Set(o, "d", js::MakeBool(true));
         else { js::Set(o, "n", js::MakeStr(r.n)); js::Set(o, "w", js::MakeNum(r.w)); }
     } else if (col == kColWsTabs) {
-        // Grow-only set: workspace tabs are never tombstoned, so no "d" is ever written for them.
-        js::Set(o, "ws", js::MakeStr(r.ws));
-        js::Set(o, "u", js::MakeStr(r.u));
-        js::Set(o, "t", js::MakeStr(r.t));
-        js::Set(o, "w", js::MakeNum(r.w));
+        // A page closed (or navigated away from) in its workspace window becomes a tombstone, so
+        // the removal reaches every device instead of the tab reappearing on the next sync.
+        if (r.d) js::Set(o, "d", js::MakeBool(true));
+        else {
+            js::Set(o, "ws", js::MakeStr(r.ws));
+            js::Set(o, "u", js::MakeStr(r.u));
+            js::Set(o, "t", js::MakeStr(r.t));
+            js::Set(o, "w", js::MakeNum(r.w));
+        }
     } else {
         js::Set(o, "target", js::MakeStr(r.target));
         if (r.target.empty()) {
@@ -2643,8 +2720,9 @@ void StampLocal(Meta* m, const Snapshot& local, long long pending, long long now
     }
 
     // Workspaces (id -> name, created ms). Metadata is LWW by HLC. The local file is the full
-    // list, so a workspace that disappeared locally becomes a tombstone; its tab records stay in
-    // the store (hidden while the workspace is not live) because the tab set only ever grows.
+    // list, so a workspace that disappeared locally becomes a tombstone. Its tab records are
+    // left as they are: they are hidden while the workspace is not live (Materialize), and a
+    // workspace window stamps its own tabs' update/delete changes anyway.
     {
         auto& col = store.col[kColWorkspaces];
         std::set<std::string> src;
@@ -2670,23 +2748,51 @@ void StampLocal(Meta* m, const Snapshot& local, long long pending, long long now
         }
     }
 
-    // Workspace tabs (workspace id + url -> title, added ms): a grow-only union set. Records are
-    // keyed by the content hash of (workspace, url), so a tab saved on two devices is one record
-    // and exact duplicates collapse on their own. New tabs are inserted and a real title may be
-    // refreshed (LWW by HLC), but a tab missing locally is never treated as deleted: closing a tab
-    // or its workspace window leaves the record in the set, and it comes back on the next open.
+    // Workspace tabs (workspace id + url -> title, added ms): the local file holds the full set of
+    // pages open in each workspace window, so it is reconciled like bookmarks. Records are keyed
+    // by the content hash of (workspace, url), so a page open on two devices is one record and
+    // exact duplicates collapse on their own. A page that is no longer open locally becomes a
+    // tombstone (closing a tab removes it everywhere); opening the page again resurrects the
+    // record with a fresh HLC, so the newest action always wins.
     {
         auto& col = store.col[kColWsTabs];
+        std::set<std::string> src;
         for (const auto& e : local.wstabs) {
             std::string cid = WsTabId(e.ws, e.u);
             if (cid.empty()) continue;
+            if (!src.insert(cid).second) continue;
             auto it = col.find(cid);
             if (it == col.end()) {
                 Rec r; r.h = NextHlc(m); r.ws = e.ws; r.u = e.u; r.t = e.t; r.w = e.w; r.x = true; col[cid] = r;
-            } else if (!it->second.d && it->second.t != e.t) {
-                if (it->second.m && !it->second.x) continue; // merged title has not reached the local file yet
-                if (!WsTitleUseful(e.t, e.u)) continue;      // placeholder titles never replace a saved one
-                Rec& r = it->second; r.h = NextHlc(m); r.ws = e.ws; r.u = e.u; r.t = e.t; r.x = true; r.m = false;
+            } else if (it->second.d) {
+                // The record is a tombstone: either the page was opened again after a local
+                // removal (resurrect it), or a removal from another device has not reached the
+                // local file yet (flag m, see UpdatePendingApply). In the second case keep the
+                // tombstone so the next apply removes the line instead of the page coming back.
+                if (it->second.m) continue;
+                Rec& r = it->second; r.h = NextHlc(m); r.d = false; r.ws = e.ws; r.u = e.u; r.t = e.t; r.w = e.w; r.x = true; r.m = false;
+            } else {
+                Rec& r = it->second;
+                if (r.u != e.u && WsBetterUrlA(e.u, r.u)) {
+                    // Same page saved under another URL variant (e.g. http vs https): move the
+                    // record to the preferred variant so both devices converge on one URL.
+                    r.h = NextHlc(m); r.ws = e.ws; r.u = e.u; r.x = true; r.m = false;
+                    if (WsTitleUseful(e.t, e.u)) r.t = e.t;
+                } else if (r.t != e.t) {
+                    if (r.m && !r.x) continue;                    // merged title has not reached the local file yet
+                    if (!WsTitleUseful(e.t, e.u)) continue;       // placeholder titles never replace a saved one
+                    r.h = NextHlc(m); r.ws = e.ws; r.u = e.u; r.t = e.t; r.x = true; r.m = false;
+                }
+            }
+        }
+        // Pages that were closed locally: tombstone their records (a merged record that never
+        // reached the local file yet is re-offered instead, see bookmarks above).
+        for (auto& kv : col) {
+            Rec& r = kv.second;
+            if (r.d) continue;
+            if (src.find(kv.first) == src.end()) {
+                if (r.m && !r.x) continue;
+                r.h = NextHlc(m); r.d = true; r.ws.clear(); r.u.clear(); r.t.clear(); r.w = 0; r.x = true; r.m = false;
             }
         }
     }
@@ -2727,7 +2833,20 @@ void UpdatePendingApply(Meta* m, const Snapshot& local) {
         if (!IsFullListCol(c)) continue;
         for (auto& kv : m->recs.col[c]) {
             Rec& r = kv.second;
-            if (r.d) { r.m = false; continue; }
+            if (r.d) {
+                // Tombstones are not "pending" for most collections. A workspace-tab tombstone
+                // that is still listed in the local file (a removal from another device that has
+                // not been applied yet) is flagged m so StampLocal re-offers the removal instead
+                // of mistaking the stale line for the page being opened again.
+                if (c == kColWsTabs) {
+                    bool present = false;
+                    for (const auto& e : local.wstabs) if (e.cid == kv.first) { present = true; break; }
+                    r.m = present;
+                } else {
+                    r.m = false;
+                }
+                continue;
+            }
             r.m = !LocalMatches(local, c, kv.first, r);
         }
     }
@@ -2838,21 +2957,31 @@ Snapshot Materialize(const Meta& m, long long histCleared) {
         if (a.created != b.created) return a.created < b.created;
         return a.id < b.id;
     });
-    // Workspace tabs: live records under a live workspace, one per (workspace, url) content id
-    // (newest HLC wins only if a malformed cloud record reused a tab), ordered by (added, id).
+    // Workspace tabs: live records under a live workspace, one per (workspace, canonical page)
+    // content id — records are regrouped by the id recomputed from their URL, so legacy records
+    // saved under an older URL variant merge into the same tab. The newest HLC supplies the
+    // title and added time; the preferred URL variant (https, then smaller string) is used.
+    // Ordered by (added, id).
     {
         std::set<std::string> liveWs;
         for (const auto& w : s.workspaces) liveWs.insert(w.id);
         std::map<std::string, const Rec*> best;
+        std::map<std::string, std::string> bestUrl;
         for (const auto& kv : m.recs.col[kColWsTabs]) {
             const Rec& r = kv.second;
             if (r.d || !liveWs.count(r.ws) || !IsHttpUrlA(r.u) || r.w <= 0) continue;
             std::string cid = WsTabId(r.ws, r.u);
             if (cid.empty()) continue;
             auto it = best.find(cid);
-            if (it == best.end() || r.h > it->second->h) best[cid] = &r;
+            if (it == best.end()) {
+                best[cid] = &r;
+                bestUrl[cid] = r.u;
+                continue;
+            }
+            if (r.h > it->second->h) best[cid] = &r;
+            if (WsBetterUrlA(r.u, bestUrl[cid])) bestUrl[cid] = r.u;
         }
-        for (const auto& kv : best) s.wstabs.push_back({kv.second->ws, kv.second->u, kv.second->t, kv.first, kv.second->w});
+        for (const auto& kv : best) s.wstabs.push_back({kv.second->ws, bestUrl[kv.first], kv.second->t, kv.first, kv.second->w});
         std::sort(s.wstabs.begin(), s.wstabs.end(), [](const WsTab& a, const WsTab& b) {
             if (a.w != b.w) return a.w < b.w;
             if (a.cid != b.cid) return a.cid < b.cid;

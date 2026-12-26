@@ -31,6 +31,7 @@
 #include <thread>
 #include <chrono>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "WebView2.h"
@@ -4570,6 +4571,23 @@ struct AppSettings {
     std::wstring wallpaper_last = L"0";   // unix seconds of the last slideshow advance (shared across windows)
 };
 
+// Default look of a workspace window: the Forest preset in the Dark theme with Clear glass and
+// Smooth motion, in the Dynamic layout with a centered address bar, minimal URL and loading
+// progress. A workspace keeps its own profile look, separate from normal and incognito windows.
+static void WsApplyDefaultLook(AppSettings* s) {
+    if (!s) return;
+    s->theme_mode = L"dark";
+    s->ui_c1 = L"#0C140B";
+    s->ui_c2 = L"#23391B";
+    s->ui_accent = L"#A3E635";
+    s->ui_glass = L"clear";
+    s->ui_anim = L"smooth";
+    s->layout = L"dynamic";
+    s->centered_addr = true;
+    s->minimal_url = true;
+    s->addr_progress = true;
+}
+
 // ---------------------------------------------------------------------------
 // Appearance palette — C++ mirror of the shared JS engine (appearance_engine.js).
 // Keeps the native frame, popup underlays and toast painting in step with the
@@ -5440,10 +5458,12 @@ struct DownloadItem {
 };
 
 // ---------------------------------------------------------------------------
-// Workspaces: named sets of tabs that live in their own window. The saved tabs form a grow-only
-// union set (workspace id + URL): closing a tab or the workspace window never removes a saved
-// tab, and cloud sync reconciles the set across devices by union. Stored in data\workspaces.txt
-// as "W<TAB>id<TAB>createdMs<TAB>name" and "T<TAB>wsid<TAB>addedMs<TAB>url<TAB>title".
+// Workspaces: named sets of tabs that live in their own window. A workspace's saved tabs mirror
+// the web pages open in its window: closing a tab (or navigating it elsewhere) removes its page
+// from the set, and cloud sync propagates that removal to other devices as a tombstone. Reopening
+// the workspace restores exactly the pages that were open when it closed. Stored in
+// data\workspaces.txt as "W<TAB>id<TAB>createdMs<TAB>name" and
+// "T<TAB>wsid<TAB>addedMs<TAB>url<TAB>title".
 // ---------------------------------------------------------------------------
 struct WorkspaceInfo {
     std::wstring id, name;
@@ -5468,11 +5488,44 @@ std::wstring ResolveAppDataDir() {
     return base + L"\\LiteBrowser";
 }
 
+static bool DeleteDirRecursive(const std::wstring& dir);
+
+// Every workspace keeps its whole profile (settings, history, bookmarks, pinned tabs, site
+// permissions, downloads list, extensions, wallpapers, WebView2 data) in its own folder
+// <data>\workspaces\<16 hex id>, completely apart from the normal profile's files. Only the
+// workspace registry (workspaces.txt) and Blake Cloud Service state stay in the shared root folder.
+std::wstring WsDataRootFor(const std::wstring& root) {
+    return root + L"\\workspaces";
+}
+
+std::wstring WsDataDirFor(const std::wstring& root, const std::wstring& id) {
+    return WsDataRootFor(root) + L"\\" + id;
+}
+
 bool IsWsHexId(const std::wstring& s) {
     if (s.size() != 16) return false;
     for (wchar_t c : s) if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
     return true;
 }
+// Removes workspace data folders whose workspace no longer exists in workspaces.txt (left behind
+// when a workspace was deleted while its window was still closing). The current window's own
+// folder is never touched here.
+void WsRemoveOrphanDataDirs(const std::wstring& root, const std::vector<WorkspaceInfo>& live, const std::wstring& keep_id) {
+    const std::wstring base = WsDataRootFor(root);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((base + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        const std::wstring n = fd.cFileName;
+        if (!IsWsHexId(n) || n == keep_id) continue;
+        bool alive = false;
+        for (const auto& w : live) if (w.id == n) { alive = true; break; }
+        if (!alive) DeleteDirRecursive(base + L"\\" + n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 
 std::wstring WsCleanField(std::wstring s) {
     for (auto& c : s) if (c == L'\t' || c == L'\r' || c == L'\n' || c == L'\0') c = L' ';
@@ -5501,6 +5554,52 @@ std::wstring WsNewId() { // 16 lowercase hex characters
     return buf;
 }
 
+// Canonical identity key of a workspace tab URL. Two URLs with the same key are the same saved
+// tab: the key drops "#fragment", lowercases scheme and host, treats http and https as one page,
+// strips default ports (:80/:443), a leading "www." and trailing slashes on non-root paths, and
+// turns an empty path into "/". The query string is kept exactly as written. Cloud sync uses the
+// same rules (cloud_sync.cpp WsUrlKeyA) so a tab can never be stored twice under URL variants.
+std::wstring WsUrlKey(const std::wstring& url) {
+    std::wstring s = Trim(url);
+    size_t hash = s.find(L'#');
+    if (hash != std::wstring::npos) s.resize(hash);
+    size_t scheme = s.find(L"://");
+    if (scheme == std::wstring::npos) return s;
+    std::wstring sch = lb::ToLowerAscii(s.substr(0, scheme));
+    if (sch != L"http" && sch != L"https") return s;
+    size_t auth = scheme + 3;
+    size_t end = s.find_first_of(L"/?", auth);
+    std::wstring hostport = lb::ToLowerAscii(s.substr(auth, end == std::wstring::npos ? std::wstring::npos : end - auth));
+    if (hostport.empty()) return s;
+    if (hostport.size() > 4 && hostport.compare(0, 4, L"www.") == 0) hostport.erase(0, 4);
+    if (hostport.size() > 3 && hostport.compare(hostport.size() - 3, 3, L":80") == 0) hostport.resize(hostport.size() - 3);
+    else if (hostport.size() > 4 && hostport.compare(hostport.size() - 4, 4, L":443") == 0) hostport.resize(hostport.size() - 4);
+    std::wstring rest = end == std::wstring::npos ? std::wstring(L"/") : s.substr(end);
+    std::wstring path = rest, query;
+    size_t q = rest.find(L'?');
+    if (q != std::wstring::npos) { path = rest.substr(0, q); query = rest.substr(q); }
+    if (path.empty()) path = L"/";
+    else if (path != L"/") { while (path.size() > 1 && path.back() == L'/') path.pop_back(); }
+    return L"https://" + hostport + path + query;
+}
+
+bool WsHttpsUrl(const std::wstring& url) {
+    std::wstring s = Trim(url);
+    return s.size() >= 8 && lb::ToLowerAscii(s.substr(0, 8)) == L"https://";
+}
+
+// True when a is the URL to keep for one canonical key: https beats http, then the
+// case-insensitively smaller string wins (so a clean lowercase URL beats odd variants that only
+// sort first by raw byte order, like an uppercase host or an explicit :443), and the raw compare
+// settles the rest, so every device picks the same variant.
+bool WsBetterUrl(const std::wstring& a, const std::wstring& b) {
+    bool ah = WsHttpsUrl(a), bh = WsHttpsUrl(b);
+    if (ah != bh) return ah;
+    std::wstring al = lb::ToLowerAscii(a), bl = lb::ToLowerAscii(b);
+    if (al != bl) return al < bl;
+    return a < b;
+}
+
 // Cross-process lock held around every read-modify-write of workspaces.txt (main window, workspace
 // windows, and the sync worker's apply step), so concurrent saves can never drop a tab.
 struct WsFileLock {
@@ -5524,11 +5623,18 @@ struct WsFileLock {
     WsFileLock& operator=(const WsFileLock&) = delete;
 };
 
-// Reads workspaces.txt in file order. Exact duplicates (same workspace id; same workspace + URL)
-// collapse to the first entry, and tabs of unknown workspaces or non-http(s) URLs are ignored.
-void ReadWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>* workspaces, std::vector<WorkspaceTabRec>* tabs) {
+// Reads workspaces.txt in file order. Duplicate workspaces (same id) collapse to the first entry;
+// tabs of one workspace that share a canonical URL key collapse to one record (the preferred URL
+// variant and any non-empty title are kept). Tabs of unknown workspaces or non-http(s) URLs are
+// ignored.
+// Reads workspaces.txt folded to one record per workspace and one tab per (workspace, canonical
+// URL key). When `folded` is given it is set to true if the raw file held anything the folded
+// result no longer has (duplicate/variant tab lines, duplicate or invalid records), meaning the
+// caller may rewrite the file to clean it up.
+void ReadWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>* workspaces, std::vector<WorkspaceTabRec>* tabs, bool* folded = nullptr) {
     workspaces->clear();
     tabs->clear();
+    if (folded) *folded = false;
     std::string raw;
     if (!lb::ReadFileUtf8(dataDir + L"\\workspaces.txt", &raw)) return;
     std::wstring text = lb::Utf8ToWide(raw);
@@ -5548,10 +5654,11 @@ void ReadWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>*
             w.id = line.substr(2, a - 2);
             w.created = _wtoi64(line.substr(a + 1, b - a - 1).c_str());
             w.name = line.substr(b + 1);
-            if (!IsWsHexId(w.id) || w.created <= 0) continue;
+            if (!IsWsHexId(w.id) || w.created <= 0) { if (folded) *folded = true; continue; }
             bool dup = false;
             for (const auto& x : *workspaces) if (x.id == w.id) { dup = true; break; }
-            if (!dup) workspaces->push_back(std::move(w));
+            if (dup) { if (folded) *folded = true; }
+            else workspaces->push_back(std::move(w));
         } else if (line[0] == L'T') {
             tabLines.push_back(line);
         }
@@ -5560,18 +5667,26 @@ void ReadWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>*
         size_t a = line.find(L'\t', 2);
         size_t b = a == std::wstring::npos ? std::wstring::npos : line.find(L'\t', a + 1);
         size_t c = b == std::wstring::npos ? std::wstring::npos : line.find(L'\t', b + 1);
-        if (c == std::wstring::npos) continue;
+        if (c == std::wstring::npos) { if (folded) *folded = true; continue; }
         WorkspaceTabRec t;
         t.ws = line.substr(2, a - 2);
         t.added = _wtoi64(line.substr(a + 1, b - a - 1).c_str());
         t.url = line.substr(b + 1, c - b - 1);
         t.title = line.substr(c + 1);
-        if (t.added <= 0 || !IsHttpUrlText(t.url)) continue;
+        if (t.added <= 0 || !IsHttpUrlText(t.url)) { if (folded) *folded = true; continue; }
         bool known = false;
         for (const auto& w : *workspaces) if (w.id == t.ws) { known = true; break; }
-        if (!known) continue;
+        if (!known) { if (folded) *folded = true; continue; }
+        const std::wstring key = WsUrlKey(t.url);
         bool dup = false;
-        for (const auto& x : *tabs) if (x.ws == t.ws && x.url == t.url) { dup = true; break; }
+        for (auto& x : *tabs) {
+            if (x.ws != t.ws || WsUrlKey(x.url) != key) continue;
+            dup = true;
+            if (folded) *folded = true;
+            if (x.url != t.url && WsBetterUrl(t.url, x.url)) x.url = t.url;
+            if (x.title.empty() && !t.title.empty()) x.title = t.title;
+            break;
+        }
         if (!dup) tabs->push_back(std::move(t));
     }
 }
@@ -5579,6 +5694,27 @@ void ReadWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>*
 // Canonical file order: workspaces by (created, id), tabs by (added, workspace, url). Callers hold
 // WsFileLock.
 void WriteWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo> workspaces, std::vector<WorkspaceTabRec> tabs) {
+    // One record per (workspace, canonical URL key): variants of the same page merge into the
+    // preferred URL, keeping the earliest added time and any non-empty title.
+    {
+        std::vector<WorkspaceTabRec> uniq;
+        uniq.reserve(tabs.size());
+        for (auto& t : tabs) {
+            if (!IsHttpUrlText(t.url)) continue;
+            const std::wstring key = WsUrlKey(t.url);
+            bool merged = false;
+            for (auto& x : uniq) {
+                if (x.ws != t.ws || WsUrlKey(x.url) != key) continue;
+                merged = true;
+                if (x.url != t.url && WsBetterUrl(t.url, x.url)) x.url = t.url;
+                if (x.title.empty() && !t.title.empty()) x.title = t.title;
+                if (t.added > 0 && (x.added <= 0 || t.added < x.added)) x.added = t.added;
+                break;
+            }
+            if (!merged) uniq.push_back(t);
+        }
+        tabs.swap(uniq);
+    }
     std::sort(workspaces.begin(), workspaces.end(), [](const WorkspaceInfo& a, const WorkspaceInfo& b) {
         if (a.created != b.created) return a.created < b.created;
         return a.id < b.id;
@@ -5586,7 +5722,7 @@ void WriteWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>
     std::sort(tabs.begin(), tabs.end(), [](const WorkspaceTabRec& a, const WorkspaceTabRec& b) {
         if (a.added != b.added) return a.added < b.added;
         if (a.ws != b.ws) return a.ws < b.ws;
-        return a.url < b.url;
+        return WsUrlKey(a.url) < WsUrlKey(b.url);
     });
     std::string out;
     for (const auto& w : workspaces) {
@@ -5630,6 +5766,7 @@ public:
     HWND hwnd_ = nullptr;
     HBRUSH bg_brush_ = nullptr;
     std::wstring data_dir_, ui_dir_, chrome_path_, newtab_path_, settings_path_, extensions_path_, menu_path_, submenu_path_, sidebar_path_, view_source_path_, chrome_url_, newtab_url_, settings_url_, extensions_url_, menu_url_, submenu_url_, sidebar_url_;
+    std::wstring root_data_dir_; // shared root data folder: workspace registry + Blake Cloud Service state (data_dir_ is the workspace's own folder in a workspace window)
     std::wstring incognito_udf_;
     std::wstring initial_raw_;
     bool incognito_ = false;
@@ -5692,6 +5829,17 @@ public:
     std::wstring workspace_id_, workspace_name_;
     std::vector<WorkspaceInfo> workspaces_;
     std::vector<WorkspaceTabRec> workspace_tabs_;
+    // Last error text from creating or deleting a workspace in Settings > Workspaces (shown inline).
+    std::wstring settings_ws_error_;
+    // Canonical URL keys (WsUrlKey) of saved tabs already handled in this workspace window: opened
+    // at startup, opened by a sync, still open, or closed by the user. They never re-open.
+    std::set<std::wstring> ws_opened_keys_;
+    // Current page URL of every normal tab in this workspace window (tab id -> URL). Tabs showing
+    // New Tab / Settings / Extensions have no entry. WorkspaceSyncTabs() mirrors this against the
+    // saved set; ws_tabs_ready_ turns on once startup restore is done, so restoring the saved tabs
+    // never removes them before they have been opened.
+    std::map<int, std::wstring> ws_tab_urls_;
+    bool ws_tabs_ready_ = false;
     bool wspop_mode_ = false;
     int wspop_right_off_ = 190;
     ULONGLONG last_wspop_hide_tick_ = 0;
@@ -6045,6 +6193,8 @@ public:
     void LoadSettings();
     bool SetSetting(const std::wstring& key, const std::wstring& value, bool save);
     void SaveSettings() const;
+    std::string SettingsFileText() const;
+    void PersistWorkspaceSettings() const;
     std::wstring AppearanceValueOf(const std::wstring& key) const;
     void PersistAppearanceKey(const std::wstring& key) const;
     void ReloadAppearanceFromDisk();
@@ -6098,8 +6248,10 @@ public:
     void LoadWorkspaces();
     WorkspaceInfo* FindWorkspace(const std::wstring& id);
     bool CreateWorkspace(const std::wstring& raw_name, std::wstring* error);
-    void WorkspaceNoteTab(const std::wstring& url, const std::wstring& title);
-    void WorkspaceSaveTabs();
+    bool RenameWorkspace(const std::wstring& id, const std::wstring& raw_name, std::wstring* error);
+    bool DeleteWorkspace(const std::wstring& id, std::wstring* error);
+    std::wstring WorkspacesSettingsJson() const;
+    void WorkspaceSyncTabs();
     void WorkspaceOpenMissingTabs();
     int WorkspaceTabCount(const std::wstring& id) const;
 
@@ -9948,8 +10100,10 @@ void App::ApplyCloudStatus(const cloud::Status& st) {
 }
 
 void App::InitCloud() {
-    cloud_cfg_ = cloud::LoadConfig(data_dir_);
-    ApplyCloudStatus(cloud::ReadStatus(data_dir_));
+    // Blake Cloud Service account and sync state are shared by every window and always live in
+    // the root data folder (a workspace window's data_dir_ is its own isolated folder).
+    cloud_cfg_ = cloud::LoadConfig(root_data_dir_);
+    ApplyCloudStatus(cloud::ReadStatus(root_data_dir_));
     if (incognito_ || !cloud_cfg_.configured) return;
     // Already signed in from a previous session: pull/push changes right away.
     if (cloud_signed_in_) StartCloudJob(cloud::kJobSync);
@@ -9972,7 +10126,7 @@ void App::CancelCloudSignIn() {
     cloud_choice_new_name_.clear();
     cloud_choice_new_photo_.clear();
     cloud_choice_prev_name_.clear();
-    cloud::ClearPendingSignIn(data_dir_);
+    cloud::ClearPendingSignIn(root_data_dir_);
     cloud_status_.clear();
     cloud_last_error_.clear();
     BroadcastSettingsState();
@@ -9980,7 +10134,7 @@ void App::CancelCloudSignIn() {
 
 void App::StartCloudJob(int kind, int choice) {
     if (incognito_ || cloud_busy_ || !hwnd_ || shutting_down_) return;
-    cloud::Config cfg = cloud::LoadConfig(data_dir_);
+    cloud::Config cfg = cloud::LoadConfig(root_data_dir_);
     cloud_cfg_ = cfg;
     if (kind != cloud::kJobSignOut && !cfg.configured) {
         cloud_last_error_ = cfg.loadError == "missing"
@@ -10010,7 +10164,7 @@ void App::StartCloudJob(int kind, int choice) {
     BroadcastSettingsState();
     auto* job = new cloud::Job();
     job->hwnd = hwnd_;
-    job->dataDir = data_dir_;
+    job->dataDir = root_data_dir_; // the sync job always reads/writes the shared root profile + workspace registry
     job->kind = kind;
     job->choice = choice;
     HANDLE th = CreateThread(nullptr, 0, CloudThreadProc, job, 0, nullptr);
@@ -10049,7 +10203,7 @@ void App::ArmCloudTimer(unsigned delayMs) const {
 void App::OnCloudTimer() {
     if (incognito_ || shutting_down_ || cloud_busy_ || !cloud_cfg_.configured) return;
     // Read the shared state file so an edit in any Blake window triggers a sync once signed in.
-    cloud::Status st = cloud::ReadStatus(data_dir_);
+    cloud::Status st = cloud::ReadStatus(root_data_dir_);
     ApplyCloudStatus(st);
     if (!cloud_signed_in_) return;
     StartCloudJob(cloud::kJobSync);
@@ -10094,7 +10248,7 @@ void App::OnCloudJobDone(cloud::Job* job) {
     cloud_busy_ = false;
     cloud_job_kind_ = -1;
     cloud_signin_stage_ = 0;
-    cloud::Status st = cloud::ReadStatus(data_dir_);
+    cloud::Status st = cloud::ReadStatus(root_data_dir_);
     ApplyCloudStatus(st);
     std::wstring msg = lb::Utf8ToWide(job->message);
     if (job->needsChoice) {
@@ -10124,7 +10278,7 @@ void App::OnCloudJobDone(cloud::Job* job) {
     unsigned mask = 0;
     if (job->dataChanged && !incognito_) {
         // Writes only the collections that are unchanged since the job read them.
-        mask = cloud::ApplyMerged(data_dir_, job->localSnapshot, job->mergedSnapshot, &skipped);
+        mask = cloud::ApplyMerged(root_data_dir_, job->localSnapshot, job->mergedSnapshot, &skipped);
     }
     // Signing in replaced the local data (cleared, merged or swapped for the account's own saved
     // profile, then the cloud copy pulled), so the window reloads everything from disk even when
@@ -10978,7 +11132,15 @@ std::wstring App::BuildUpdateJson() const {
 }
 
 bool App::OnCreate() {
-    data_dir_ = ResolveAppDataDir();
+    root_data_dir_ = ResolveAppDataDir();
+    data_dir_ = root_data_dir_;
+    if (!workspace_id_.empty()) {
+        // Workspace window: every file below (settings, history, bookmarks, pinned tabs, site
+        // permissions, downloads list, extensions, wallpapers, WebView2 profile folder) lives in
+        // the workspace's own folder, so nothing mixes with the normal profile or other workspaces.
+        CreateDirectoryW(WsDataRootFor(root_data_dir_).c_str(), nullptr);
+        data_dir_ = WsDataDirFor(root_data_dir_, workspace_id_);
+    }
     ui_dir_ = data_dir_ + L"\\ui";
     CreateDirectoryW(data_dir_.c_str(), nullptr);
     CreateDirectoryW(ui_dir_.c_str(), nullptr);
@@ -11023,6 +11185,7 @@ bool App::OnCreate() {
     LoadSitePerms();
     LoadPermDevices();
     LoadWorkspaces();
+    if (!incognito_) WsRemoveOrphanDataDirs(root_data_dir_, workspaces_, workspace_id_);
     // Workspace windows keep their tabs in the workspace's saved set, not in sessions or crash
     // snapshots, so the normal-window recovery bookkeeping is skipped for them.
     if (workspace_id_.empty() && !incognito_ && hwnd_) {
@@ -11089,24 +11252,78 @@ void App::WriteUiFiles() {
 // Settings, bookmarks, history persistence (plain UTF-8 files in data dir)
 // ---------------------------------------------------------------------------
 void App::LoadSettings() {
-    std::string raw;
-    if (lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) {
-        std::wstring text = lb::Utf8ToWide(raw);
-        size_t pos = 0;
-        while (pos < text.size()) {
-            size_t nl = text.find(L'\n', pos);
-            std::wstring line = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
-            pos = nl == std::wstring::npos ? text.size() : nl + 1;
-            line = Trim(line);
-            size_t eq = line.find(L'=');
-            if (eq == std::wstring::npos) continue;
-            SetSetting(line.substr(0, eq), line.substr(eq + 1), false);
+    if (!workspace_id_.empty()) {
+        // Workspace window: its complete profile settings live in its own settings.txt inside the
+        // workspace data folder (workspaces\<id>); the normal profile's settings.txt is never
+        // read. The only thing taken from the shared root settings.txt are this workspace's
+        // cloud-synced overlay lines ("ws.<16 hex id>.<key>=value"), applied over the local copy
+        // so look and settings pulled from Blake Cloud Service arrive on the next start.
+        settings_ = AppSettings{};
+        WsApplyDefaultLook(&settings_);
+        bool had_own = false;
+        std::string own;
+        if (lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &own)) {
+            had_own = true;
+            std::wstring text = lb::Utf8ToWide(own);
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t nl = text.find(L'\n', pos);
+                std::wstring line = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+                pos = nl == std::wstring::npos ? text.size() : nl + 1;
+                line = Trim(line);
+                size_t eq = line.find(L'=');
+                if (eq == std::wstring::npos) continue;
+                std::wstring k = Trim(line.substr(0, eq));
+                std::wstring kl = lb::ToLowerAscii(k);
+                if (kl.size() > 3 && kl.compare(0, 3, L"ws.") == 0) continue;
+                SetSetting(k, line.substr(eq + 1), false);
+            }
         }
-        // One-time upgrade from the old default: settings written before "maximum" became the
-        // recommended level carry no settings_rev, so a saved "balanced" (the old default) moves to
-        // "maximum" once. SaveSettings writes settings_rev=2, after which the user's choice sticks.
-        if (raw.find("settings_rev=") == std::string::npos && settings_.memory_level == L"balanced") {
-            settings_.memory_level = L"maximum";
+        std::string root_raw;
+        if (lb::ReadFileUtf8(root_data_dir_ + L"\\settings.txt", &root_raw)) {
+            std::wstring text = lb::Utf8ToWide(root_raw);
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t nl = text.find(L'\n', pos);
+                std::wstring line = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+                pos = nl == std::wstring::npos ? text.size() : nl + 1;
+                line = Trim(line);
+                size_t eq = line.find(L'=');
+                if (eq == std::wstring::npos) continue;
+                std::wstring k = Trim(line.substr(0, eq));
+                std::wstring kl = lb::ToLowerAscii(k);
+                if (kl.size() > 20 && kl.compare(0, 3, L"ws.") == 0 && kl[19] == L'.' && kl.substr(3, 16) == workspace_id_) {
+                    SetSetting(kl.substr(20), line.substr(eq + 1), false);
+                }
+            }
+        }
+        // First open of a workspace (no settings.txt in its own folder yet): store the defaults
+        // there and as its synced overlay, so the look is saved and syncs to the account right away.
+        if (!had_own) SaveSettings();
+    } else {
+        std::string raw;
+        if (lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) {
+            std::wstring text = lb::Utf8ToWide(raw);
+            size_t pos = 0;
+            while (pos < text.size()) {
+                size_t nl = text.find(L'\n', pos);
+                std::wstring line = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+                pos = nl == std::wstring::npos ? text.size() : nl + 1;
+                line = Trim(line);
+                size_t eq = line.find(L'=');
+                if (eq == std::wstring::npos) continue;
+                std::wstring k = Trim(line.substr(0, eq));
+                std::wstring kl = lb::ToLowerAscii(k);
+                // Workspace overlays (ws.<id>.<key>) belong to workspace windows only.
+                if (kl.size() > 3 && kl.compare(0, 3, L"ws.") == 0) continue;
+                SetSetting(k, line.substr(eq + 1), false);
+            }
+            // One-time upgrade from the old default: settings written before "maximum" became the
+            // recommended level carry no settings_rev, so a saved "balanced" (the old default) moves to
+            // "maximum" once. SaveSettings writes settings_rev=2, after which the user's choice sticks.
+            if (raw.find("settings_rev=") == std::string::npos && settings_.memory_level == L"balanced") {
+                settings_.memory_level = L"maximum";
+            }
         }
     }
     zoom_mgr_.LoadState();
@@ -12566,6 +12783,8 @@ void App::PersistAppearanceKey(const std::wstring& key) const {
 
 // Re-read appearance keys from settings.txt (after another window changed them) and re-apply.
 void App::ReloadAppearanceFromDisk() {
+    // Workspace windows own their look (ws.<id>.<key> overlay) and never follow global settings.
+    if (!workspace_id_.empty()) return;
     std::string raw;
     if (!lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) return;
     bool changed = false;
@@ -12631,7 +12850,7 @@ void App::ReloadAppearanceFromDisk() {
 // and re-apply them so every open normal window shows the same shell (incognito windows keep their
 // own in-memory chrome settings).
 void App::ReloadWindowChromeFromDisk() {
-    if (incognito_ || !hwnd_) return;
+    if (incognito_ || !hwnd_ || !workspace_id_.empty()) return;
     std::string raw;
     if (!lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) return;
     bool chan = false, c_frameless = false, c_top = false, c_side = false, c_auto = false, c_layout = false;
@@ -13189,22 +13408,28 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     if (ok && wall_reset) settings_.wallpaper_last = std::to_wstring((long long)time(nullptr));
     if (ok) chrome_h_ = CalcChromeHeight();
     if (ok && save) {
-        if (incognito_ && IsAppearanceSettingKey(k)) {
-            PersistAppearanceKey(k);
-            if (wall_reset && k != L"wallpaper_last") PersistAppearanceKey(L"wallpaper_last");
-        }
-        SaveSettings();
-        if (IsAppearanceSettingKey(k)) {
-            if (UINT am = AppearanceChangedMessage()) PostMessageW(HWND_BROADCAST, am, 0, 0);
-        } else if (!incognito_ && IsWindowChromeSettingKey(k)) {
-            // Other Blake windows (separate processes) re-read the shared shell settings.
-            if (UINT wm = WindowChromeChangedMessage()) PostMessageW(HWND_BROADCAST, wm, 0, 0);
+        if (!workspace_id_.empty()) {
+            // Workspace window: every change goes into this workspace's own overlay
+            // (ws.<id>.<key> in settings.txt) and never reaches other windows or the global keys.
+            SaveSettings();
+        } else {
+            if (incognito_ && IsAppearanceSettingKey(k)) {
+                PersistAppearanceKey(k);
+                if (wall_reset && k != L"wallpaper_last") PersistAppearanceKey(L"wallpaper_last");
+            }
+            SaveSettings();
+            if (IsAppearanceSettingKey(k)) {
+                if (UINT am = AppearanceChangedMessage()) PostMessageW(HWND_BROADCAST, am, 0, 0);
+            } else if (!incognito_ && IsWindowChromeSettingKey(k)) {
+                // Other Blake windows (separate processes) re-read the shared shell settings.
+                if (UINT wm = WindowChromeChangedMessage()) PostMessageW(HWND_BROADCAST, wm, 0, 0);
+            }
         }
     }
     return ok;
 }
 
-void App::SaveSettings() const {
+std::string App::SettingsFileText() const {
     std::string data;
     auto wb = [&](const char* k, bool val) { data += std::string(k) + "=" + (val ? "1" : "0") + "\r\n"; };
     auto ws = [&](const char* k, const std::wstring& val) { data += std::string(k) + "=" + lb::WideToUtf8(val) + "\r\n"; };
@@ -13276,10 +13501,75 @@ void App::SaveSettings() const {
     ws("wallpaper_shuffle", settings_.wallpaper_shuffle);
     ws("wallpaper_tints", settings_.wallpaper_tints.empty() ? L"-" : settings_.wallpaper_tints);
     ws("wallpaper_last", settings_.wallpaper_last);
+    return data;
+}
+
+void App::SaveSettings() const {
+    if (!workspace_id_.empty()) {
+        // Workspace window: its full settings go into its own isolated settings.txt; the
+        // cloud-synced overlay lines in the shared root settings.txt are refreshed as well so
+        // the workspace's look and settings still sync through Blake Cloud Service.
+        std::string wsdata = SettingsFileText();
+        wsdata += "settings_rev=2\r\n";
+        zoom_mgr_.SaveState(wsdata);
+        lb::WriteFileUtf8Atomic(data_dir_ + L"\\settings.txt", wsdata);
+        PersistWorkspaceSettings();
+        return;
+    }
+    std::string data = SettingsFileText();
     data += "settings_rev=2\r\n";
     zoom_mgr_.SaveState(data);
     if (incognito_) return;
+    // Keep every workspace's per-workspace lines (ws.<id>.<key>) written by workspace windows:
+    // this window only owns the global keys.
+    std::string raw;
+    if (lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) {
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nl = raw.find('\n', pos);
+            std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.compare(0, 3, "ws.") == 0) data += line + "\r\n";
+        }
+    }
     lb::WriteFileUtf8Atomic(data_dir_ + L"\\settings.txt", data);
+    NoteCloudChange();
+}
+
+// Per-workspace cloud overlay: this workspace window's whole effective settings set is mirrored
+// into the shared root settings.txt (and synced) as "ws.<workspaceId>.<key>=value" lines; the
+// workspace's own settings.txt stays the authoritative local copy. Lines of other workspaces and
+// all global settings are kept untouched; stale lines of this workspace are dropped.
+void App::PersistWorkspaceSettings() const {
+    if (workspace_id_.empty()) return;
+    const std::string prefix = "ws." + lb::WideToUtf8(workspace_id_) + ".";
+    std::string raw;
+    std::string out;
+    if (lb::ReadFileUtf8(root_data_dir_ + L"\\settings.txt", &raw)) {
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nl = raw.find('\n', pos);
+            std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (line.compare(0, prefix.size(), prefix) == 0) continue; // rewritten below
+            out += line;
+            out += "\r\n";
+        }
+    }
+    const std::string body = SettingsFileText();
+    size_t p2 = 0;
+    while (p2 < body.size()) {
+        size_t nl = body.find('\n', p2);
+        std::string line = body.substr(p2, nl == std::string::npos ? std::string::npos : nl - p2);
+        p2 = (nl == std::string::npos) ? body.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+        out += prefix + line + "\r\n";
+    }
+    lb::WriteFileUtf8Atomic(root_data_dir_ + L"\\settings.txt", out);
     NoteCloudChange();
 }
 
@@ -14682,7 +14972,8 @@ void App::RecordHistory(Tab* t) {
 }
 
 void App::ClearHistory() {
-    if (!incognito_) cloud::NoteHistoryCleared(data_dir_);
+    // A workspace's history is local-only now, so only the normal profile tells the cloud copy.
+    if (!incognito_ && workspace_id_.empty()) cloud::NoteHistoryCleared(root_data_dir_);
     history_.clear();
     SaveHistory();
     ScheduleState();
@@ -14924,6 +15215,27 @@ std::wstring App::BuildNewTabStateJson() const {
            L",\"settings\":" + SettingsJson() + L"}";
 }
 
+// Workspaces shown in Settings > Workspaces: one entry per workspace in workspaces.txt (canonical
+// order) with its saved tab count and whether it is the workspace this window belongs to. Incognito
+// windows get an empty list: workspace mode has no presence there.
+std::wstring App::WorkspacesSettingsJson() const {
+    if (incognito_) return L"[]";
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> tabs;
+    ReadWorkspacesFile(root_data_dir_, &ws, &tabs);
+    std::wstring s = L"[";
+    for (size_t i = 0; i < ws.size(); ++i) {
+        if (i) s += L",";
+        int n = 0;
+        for (const auto& t : tabs) if (t.ws == ws[i].id) ++n;
+        s += L"{\"id\":\"" + JsonEscape(ws[i].id) + L"\",\"name\":\"" + JsonEscape(ws[i].name) +
+             L"\",\"tabs\":" + std::to_wstring(n) +
+             L",\"current\":" + std::wstring(ws[i].id == workspace_id_ ? L"true" : L"false") + L"}";
+    }
+    s += L"]";
+    return s;
+}
+
 std::wstring App::BuildSettingsPageJson() {
     std::wstring dl = DownloadsFolderPath();
     if (dl.empty()) dl = data_dir_;
@@ -14933,6 +15245,9 @@ std::wstring App::BuildSettingsPageJson() {
                      L",\"zoom\":" + std::to_wstring(zoom_mgr_.GetZoom()) +
                      L",\"adblock\":" + std::wstring(blocker_.enabled() ? L"true" : L"false") +
                      L",\"incognito\":" + std::wstring(incognito_ ? L"true" : L"false") +
+                     L",\"workspaceId\":\"" + JsonEscape(workspace_id_) + L"\",\"workspaceName\":\"" + JsonEscape(workspace_name_) + L"\"" +
+                     L",\"workspaces\":" + WorkspacesSettingsJson() +
+                     L",\"wsError\":\"" + JsonEscape(settings_ws_error_) + L"\"" +
                      L",\"sysLight\":" + std::wstring(sys_light_ ? L"true" : L"false") +
                      L",\"downloadsDir\":\"" + JsonEscape(dl) +
                      L"\",\"dataDir\":\"" + JsonEscape(data_dir_) +
@@ -15136,8 +15451,11 @@ void App::OpenSettingsTab(const std::wstring& section) {
 }
 
 void App::ResetAllSettings() {
-    DeleteFileW((data_dir_ + L"\\shortcuts.txt").c_str());
+    // A workspace window resets only its own overlay to the workspace default look; the global
+    // settings, shortcuts and other workspaces stay as they are.
+    if (workspace_id_.empty()) DeleteFileW((data_dir_ + L"\\shortcuts.txt").c_str());
     settings_ = AppSettings{};
+    if (!workspace_id_.empty()) WsApplyDefaultLook(&settings_);
     vertical_collapsed_ = false;
     UpdateFramelessTimer();
     zoom_mgr_.Clear();
@@ -15547,7 +15865,7 @@ void App::ToggleDownloadsPopup(int right_off) {
 // workspaces with their saved tab counts, offers "+" to create one, and opens a workspace's
 // dedicated window when its row is selected.
 void App::ShowWorkspacesPopup(int right_off) {
-    if (!env_ || shutting_down_ || !workspace_id_.empty()) return;
+    if (!env_ || shutting_down_ || incognito_) return; // the workspaces button is hidden in incognito windows
     HideMenu();
     EnsurePopupWindows();
     wspop_mode_ = true;
@@ -15568,7 +15886,7 @@ void App::ShowWorkspacesPopup(int right_off) {
 }
 
 void App::ToggleWorkspacesPopup(int right_off) {
-    if (!workspace_id_.empty()) return;
+    if (incognito_) return;
     if (wspop_mode_ && submenu_visible_) {
         HideMenu();
         return;
@@ -16127,17 +16445,24 @@ void App::LaunchWindow(bool incognito) {
 
 void App::LaunchWorkspaceWindow(const std::wstring& id) {
     if (!IsWsHexId(id)) return;
-    std::wstring title = WorkspaceTitleForId(data_dir_, id);
+    std::wstring title = WorkspaceTitleForId(root_data_dir_, id);
     if (title.empty()) {
         LoadWorkspaces();
         if (WorkspaceInfo* w = FindWorkspace(id)) title = std::wstring(kWsWindowTitlePrefix) + w->name;
     }
     if (title.empty()) return;
     // One dedicated window per workspace: when it is already open, bring it to the front instead.
+    // Opening a workspace from a normal window tucks the normal window away (minimized, never
+    // closed) — its tabs and session stay exactly as they were. A workspace window switching to
+    // another workspace is left alone; workspace windows never minimize or close each other.
+    auto tuck_normal = [this]() {
+        if (workspace_id_.empty() && hwnd_ && IsWindow(hwnd_)) ShowWindow(hwnd_, SW_MINIMIZE);
+    };
     HWND existing = FindWindowW(kMainClass, title.c_str());
     if (existing && IsWindow(existing)) {
         if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
         SetForegroundWindow(existing);
+        tuck_normal();
         return;
     }
     wchar_t exe[MAX_PATH] = {};
@@ -16151,13 +16476,16 @@ void App::LaunchWorkspaceWindow(const std::wstring& id) {
     if (CreateProcessW(exe, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        tuck_normal();
     } else {
         PostStatus(L"Could not open the workspace window");
     }
 }
 
 void App::LoadWorkspaces() {
-    ReadWorkspacesFile(data_dir_, &workspaces_, &workspace_tabs_);
+    // The workspace registry stays in the shared root folder (a workspace window's data_dir_ is its
+    // own isolated profile folder).
+    ReadWorkspacesFile(root_data_dir_, &workspaces_, &workspace_tabs_);
 }
 
 WorkspaceInfo* App::FindWorkspace(const std::wstring& id) {
@@ -16187,7 +16515,7 @@ bool App::CreateWorkspace(const std::wstring& raw_name, std::wstring* error) {
     }
     std::vector<WorkspaceInfo> ws;
     std::vector<WorkspaceTabRec> tabs;
-    ReadWorkspacesFile(data_dir_, &ws, &tabs);
+    ReadWorkspacesFile(root_data_dir_, &ws, &tabs);
     for (const auto& w : ws) {
         if (CompareStringOrdinal(w.name.c_str(), (int)w.name.size(), name.c_str(), (int)name.size(), TRUE) == CSTR_EQUAL) {
             if (error) *error = L"A workspace with that name already exists.";
@@ -16199,10 +16527,150 @@ bool App::CreateWorkspace(const std::wstring& raw_name, std::wstring* error) {
     nw.name = name;
     nw.created = WsNowMs();
     ws.push_back(nw);
-    WriteWorkspacesFile(data_dir_, ws, tabs);
+    WriteWorkspacesFile(root_data_dir_, ws, tabs);
     workspaces_ = std::move(ws);
     workspace_tabs_ = std::move(tabs);
     NoteCloudChange();
+    return true;
+}
+
+// Renames a workspace (names are unique compared case-insensitively, max 48 characters). When this
+// window is that workspace (Settings > Profiles > rename), its title, name and pages update too.
+bool App::RenameWorkspace(const std::wstring& id, const std::wstring& raw_name, std::wstring* error) {
+    if (!IsWsHexId(id)) {
+        if (error) *error = L"Workspace not found.";
+        return false;
+    }
+    std::wstring name = WsCleanField(raw_name);
+    if (name.size() > 48) name = WsCleanField(name.substr(0, 48));
+    if (name.empty()) {
+        if (error) *error = L"Give the workspace a name.";
+        return false;
+    }
+    WsFileLock lock;
+    if (!lock.ok()) {
+        if (error) *error = L"Could not save the workspace. Try again.";
+        return false;
+    }
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> tabs;
+    ReadWorkspacesFile(root_data_dir_, &ws, &tabs);
+    WorkspaceInfo* target = nullptr;
+    for (auto& w : ws) {
+        if (w.id == id) { target = &w; continue; }
+        if (CompareStringOrdinal(w.name.c_str(), (int)w.name.size(), name.c_str(), (int)name.size(), TRUE) == CSTR_EQUAL) {
+            if (error) *error = L"A workspace with that name already exists.";
+            return false;
+        }
+    }
+    if (!target) {
+        if (error) *error = L"Workspace not found.";
+        return false;
+    }
+    const bool changed = target->name != name;
+    target->name = name;
+    if (changed) WriteWorkspacesFile(root_data_dir_, ws, tabs);
+    workspaces_ = std::move(ws);
+    workspace_tabs_ = std::move(tabs);
+    if (workspace_id_ == id) {
+        workspace_name_ = name;
+        if (hwnd_) SetWindowTextW(hwnd_, (std::wstring(kWsWindowTitlePrefix) + name).c_str());
+    }
+    if (changed) {
+        NoteCloudChange();
+        BroadcastSettingsState();
+        ScheduleState();
+    }
+    return true;
+}
+
+// Deletes a workspace: its record and saved tab lines are removed from workspaces.txt (cloud sync
+// tombstones it on the next sync) and its per-workspace settings lines (ws.<id>.*) are dropped
+// from the shared settings.txt. Any open window of that workspace is closed; deleting the
+// workspace this very window belongs to closes this window too (Shutdown then finds the workspace
+// gone and does not save its tabs back).
+bool App::DeleteWorkspace(const std::wstring& id, std::wstring* error) {
+    if (!IsWsHexId(id)) {
+        if (error) *error = L"Workspace not found.";
+        return false;
+    }
+    std::wstring name;
+    bool self = false;
+    {
+        WsFileLock lock;
+        if (!lock.ok()) {
+            if (error) *error = L"Could not delete the workspace. Try again.";
+            return false;
+        }
+        std::vector<WorkspaceInfo> ws;
+        std::vector<WorkspaceTabRec> tabs;
+        ReadWorkspacesFile(root_data_dir_, &ws, &tabs);
+        bool found = false;
+        std::vector<WorkspaceInfo> keep_ws;
+        for (auto& w : ws) {
+            if (w.id == id) { found = true; name = w.name; continue; }
+            keep_ws.push_back(std::move(w));
+        }
+        if (!found) {
+            if (error) *error = L"Workspace not found.";
+            return false;
+        }
+        std::vector<WorkspaceTabRec> keep_tabs;
+        for (auto& t : tabs) if (t.ws != id) keep_tabs.push_back(std::move(t));
+        WriteWorkspacesFile(root_data_dir_, keep_ws, keep_tabs);
+        workspaces_ = std::move(keep_ws);
+        workspace_tabs_ = std::move(keep_tabs);
+        self = (workspace_id_ == id);
+    }
+    {
+        // Drop this workspace's per-workspace appearance/settings overlay from the shared root
+        // settings.txt (its isolated data folder is removed below).
+        const std::string prefix = "ws." + lb::WideToUtf8(id) + ".";
+        std::string raw;
+        if (lb::ReadFileUtf8(root_data_dir_ + L"\\settings.txt", &raw)) {
+            std::string out;
+            bool dropped = false;
+            size_t pos = 0;
+            while (pos < raw.size()) {
+                size_t nl = raw.find('\n', pos);
+                std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty()) continue;
+                if (line.compare(0, prefix.size(), prefix) == 0) { dropped = true; continue; }
+                out += line;
+                out += "\r\n";
+            }
+            if (dropped) lb::WriteFileUtf8Atomic(root_data_dir_ + L"\\settings.txt", out);
+        }
+    }
+    NoteCloudChange();
+    // The workspace's isolated data folder (history, bookmarks, extensions, wallpapers, WebView2
+    // profile, ...) is deleted with it. A folder still locked by the closing workspace window is
+    // removed at the end of that process or by the orphan sweep on the next start.
+    const std::wstring ws_data_dir = WsDataDirFor(root_data_dir_, id);
+    if (self) {
+        if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return true;
+    }
+    // Close a window that has this workspace open (workspace windows are separate processes).
+    if (!name.empty()) {
+        std::wstring title = std::wstring(kWsWindowTitlePrefix) + name;
+        HWND existing = FindWindowW(kMainClass, title.c_str());
+        if (existing && IsWindow(existing) && existing != hwnd_) {
+            PostMessageW(existing, WM_CLOSE, 0, 0);
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                if (DeleteDirRecursive(ws_data_dir)) break;
+                Sleep(150);
+            }
+        } else {
+            DeleteDirRecursive(ws_data_dir);
+        }
+    } else {
+        DeleteDirRecursive(ws_data_dir);
+    }
+    BroadcastSettingsState();
+    ScheduleState();
     return true;
 }
 
@@ -16210,93 +16678,91 @@ static bool WsTitleUsefulApp(const std::wstring& title, const std::wstring& url)
     return !title.empty() && title != url && title != L"New Tab";
 }
 
-// Saves one tab (URL + real title) into this workspace window's saved set: new tabs are added and
-// stored titles refreshed, nothing is ever removed. Only a real title is stored, so a placeholder
-// never replaces a title that is already saved.
-void App::WorkspaceNoteTab(const std::wstring& url, const std::wstring& title) {
-    if (workspace_id_.empty() || !IsHttpUrlText(url)) return;
-    std::wstring clean = WsCleanField(title);
-    if (!WsTitleUsefulApp(clean, url)) return;
+// Makes the saved tab set of this workspace mirror the normal web pages open in its window:
+// - a saved page whose tab is no longer open is removed;
+// - a saved page still open keeps its entry (title refreshed once a real one is known, URL moved
+//   to the preferred variant);
+// - an open page not saved yet is appended in tab order.
+// Runs after every tab open, navigation, title change, close and on window shutdown, so reopening
+// the workspace restores exactly what was open when it closed. A removal rewrites workspaces.txt
+// without the page and queues a cloud sync, which propagates the deletion to other devices.
+void App::WorkspaceSyncTabs() {
+    if (workspace_id_.empty() || !ws_tabs_ready_) return;
+    // What is open right now: one entry per canonical page (WsUrlKey), in tab order.
+    struct Live { std::wstring url, title, key; };
+    std::vector<Live> live;
+    std::map<std::wstring, size_t> liveIdx;
+    for (const auto& tp : tabs_) {
+        Tab* t = tp.get();
+        if (!t || !t->container.empty()) continue;
+        auto it = ws_tab_urls_.find(t->id);
+        if (it == ws_tab_urls_.end()) continue;
+        const std::wstring& url = it->second;
+        if (!IsHttpUrlText(url)) continue;
+        const std::wstring key = WsUrlKey(url);
+        std::wstring title;
+        if (!t->loading) {
+            title = WsCleanField(t->title);
+            if (!WsTitleUsefulApp(title, url)) title.clear();
+        }
+        auto seen = liveIdx.find(key);
+        if (seen == liveIdx.end()) {
+            liveIdx[key] = live.size();
+            live.push_back({url, title, key});
+            continue;
+        }
+        Live& l = live[seen->second];
+        if (l.url != url && WsBetterUrl(url, l.url)) l.url = url;
+        if (!title.empty() && l.title != title) l.title = title;
+    }
     WsFileLock lock;
     if (!lock.ok()) return;
     std::vector<WorkspaceInfo> ws;
     std::vector<WorkspaceTabRec> tabs;
-    ReadWorkspacesFile(data_dir_, &ws, &tabs);
+    ReadWorkspacesFile(root_data_dir_, &ws, &tabs);
     bool known = false;
     for (const auto& w : ws) if (w.id == workspace_id_) { known = true; break; }
     if (!known) return;
     bool changed = false;
-    bool found = false;
-    for (auto& t : tabs) {
-        if (t.ws != workspace_id_ || t.url != url) continue;
-        found = true;
-        if (t.title != clean) { t.title = clean; changed = true; }
-        break;
+    // Remove saved pages that are no longer open and refresh the ones that are still open.
+    std::set<std::wstring> present;
+    for (size_t i = tabs.size(); i-- > 0;) {
+        if (tabs[i].ws != workspace_id_) continue;
+        const std::wstring key = WsUrlKey(tabs[i].url);
+        auto seen = liveIdx.find(key);
+        if (seen == liveIdx.end()) {
+            tabs.erase(tabs.begin() + (std::ptrdiff_t)i);
+            changed = true;
+            continue;
+        }
+        if (!present.insert(key).second) continue; // duplicate line for one page: drop it
+        const Live& l = live[seen->second];
+        if (tabs[i].url != l.url && WsBetterUrl(l.url, tabs[i].url)) { tabs[i].url = l.url; changed = true; }
+        if (!l.title.empty() && tabs[i].title != l.title) { tabs[i].title = l.title; changed = true; }
     }
-    if (!found) {
+    // Append pages opened since the last sync, in tab order.
+    const long long now = WsNowMs();
+    for (const auto& l : live) {
+        if (present.count(l.key)) continue;
         WorkspaceTabRec nt;
         nt.ws = workspace_id_;
-        nt.url = url;
-        nt.title = clean;
-        nt.added = WsNowMs();
+        nt.url = l.url;
+        nt.title = l.title;
+        nt.added = now;
         tabs.push_back(std::move(nt));
         changed = true;
     }
     if (!changed) return;
-    WriteWorkspacesFile(data_dir_, ws, tabs);
-    workspaces_ = std::move(ws);
-    workspace_tabs_ = std::move(tabs);
-    NoteCloudChange();
-}
-
-// Union of the saved set on disk and the tabs open in this workspace window: missing tabs are
-// appended (with their current title when it is a real one) and titles refreshed; nothing is
-// removed, so closing a tab or this window never loses a saved tab.
-void App::WorkspaceSaveTabs() {
-    if (workspace_id_.empty()) return;
-    WsFileLock lock;
-    if (!lock.ok()) return;
-    std::vector<WorkspaceInfo> ws;
-    std::vector<WorkspaceTabRec> tabs;
-    ReadWorkspacesFile(data_dir_, &ws, &tabs);
-    bool known = false;
-    for (const auto& w : ws) if (w.id == workspace_id_) { known = true; break; }
-    if (!known) return;
-    bool changed = false;
-    const long long now = WsNowMs();
-    for (const auto& tp : tabs_) {
-        Tab* t = tp.get();
-        if (!t) continue;
-        if (!t->container.empty()) continue; // container tabs never move into the default profile's saved set
-        if (t->is_newtab || t->is_settings || t->is_extensions) continue;
-        const std::wstring& url = t->url;
-        if (!IsHttpUrlText(url)) continue;
-        std::wstring title = t->loading ? std::wstring() : WsCleanField(t->title);
-        bool useful = WsTitleUsefulApp(title, url);
-        WorkspaceTabRec* rec = nullptr;
-        for (auto& x : tabs) if (x.ws == workspace_id_ && x.url == url) { rec = &x; break; }
-        if (!rec) {
-            WorkspaceTabRec nt;
-            nt.ws = workspace_id_;
-            nt.url = url;
-            nt.title = useful ? title : std::wstring();
-            nt.added = now;
-            tabs.push_back(std::move(nt));
-            changed = true;
-        } else if (useful && rec->title != title) {
-            rec->title = title;
-            changed = true;
-        }
-    }
-    if (!changed) return;
-    WriteWorkspacesFile(data_dir_, ws, tabs);
+    WriteWorkspacesFile(root_data_dir_, ws, tabs);
     workspaces_ = std::move(ws);
     workspace_tabs_ = std::move(tabs);
     NoteCloudChange();
 }
 
 // Reloads the saved set and opens every saved tab of this workspace that is not already open in
-// this window (in saved order). Used at startup and after a sync merged tabs from other devices.
+// this window (in saved order). Used after a sync merged tabs from other devices. A saved page
+// closed by the user here is already gone from the saved set, and ws_opened_keys_ keeps a merge
+// that is still in flight from bringing it back before the deletion finishes syncing.
 void App::WorkspaceOpenMissingTabs() {
     if (workspace_id_.empty() || shutting_down_) return;
     LoadWorkspaces();
@@ -16306,14 +16772,26 @@ void App::WorkspaceOpenMissingTabs() {
             if (hwnd_) SetWindowTextW(hwnd_, (std::wstring(kWsWindowTitlePrefix) + w.name).c_str());
         }
     }
+    // Tabs are matched by canonical URL key. A saved key is opened at most once per window
+    // session: keys already handled (open now, opened before, or closed by the user) never
+    // re-open, so a closed or redirected tab stays closed while new tabs from other devices
+    // still open once.
+    std::set<std::wstring> openKeys;
+    for (const auto& tp : tabs_) {
+        if (!tp || !tp->container.empty()) continue;
+        const std::wstring& u = !tp->pending_url.empty() ? tp->pending_url : tp->url;
+        if (IsHttpUrlText(u)) openKeys.insert(WsUrlKey(u));
+    }
+    for (const auto& k : openKeys) ws_opened_keys_.insert(k);
     std::vector<std::wstring> toOpen;
+    std::set<std::wstring> queued;
     for (const auto& t : workspace_tabs_) {
         if (t.ws != workspace_id_ || !IsHttpUrlText(t.url)) continue;
-        bool open = false;
-        for (const auto& tp : tabs_) {
-            if (tp && tp->container.empty() && tp->url == t.url) { open = true; break; }
-        }
-        if (!open && std::find(toOpen.begin(), toOpen.end(), t.url) == toOpen.end()) toOpen.push_back(t.url);
+        const std::wstring key = WsUrlKey(t.url);
+        if (!queued.insert(key).second) continue; // one saved page stored under several URL variants
+        if (openKeys.count(key) || ws_opened_keys_.count(key)) continue;
+        ws_opened_keys_.insert(key);
+        toOpen.push_back(t.url);
     }
     for (const auto& u : toOpen) NewTab(u);
 }
@@ -17913,7 +18391,7 @@ void App::OnDownloadStarting(int id, ICoreWebView2DownloadStartingEventArgs* arg
 void App::ClearBrowsingDataMask(int mask, bool quiet) {
     if (mask <= 0) mask = 15;
     // A manual clear propagates to the cloud; "delete on exit" during shutdown must not erase cloud history.
-    if ((mask & 1) && !incognito_ && !cloud_clearing_on_exit_) cloud::NoteHistoryCleared(data_dir_);
+    if ((mask & 1) && !incognito_ && !cloud_clearing_on_exit_ && workspace_id_.empty()) cloud::NoteHistoryCleared(root_data_dir_);
     if (mask & 1) { history_.clear(); SaveHistory(); }
     if (mask & 8) { ClearDownloads(); }
     if (ui_webview_) {
@@ -18067,7 +18545,15 @@ void App::StartEnvironment() {
     if (GetEnvironmentVariableW(L"LB_WV2_ARGS", ebuf, 4096) > 0) args = ebuf;
     wchar_t pbuf[32] = {};
     if (GetEnvironmentVariableW(L"LB_WV2_DEBUG_PORT", pbuf, 32) > 0) {
-        args += std::wstring(L" --remote-debugging-port=") + pbuf + L" --remote-allow-origins=*";
+        // Test hook only: a workspace window has its own WebView2 user data folder (and therefore its
+        // own browser process), so it gets its own debugging port derived from the workspace id
+        // (base + 2 .. base + 401) instead of sharing the base window's port.
+        std::wstring port = pbuf;
+        if (!workspace_id_.empty()) {
+            unsigned long v = wcstoul(workspace_id_.substr(workspace_id_.size() - 4).c_str(), nullptr, 16);
+            port = std::to_wstring(_wtoi(pbuf) + 2 + (int)(v % 400));
+        }
+        args += std::wstring(L" --remote-debugging-port=") + port + L" --remote-allow-origins=*";
     }
     SetEnvironmentVariableW(L"WEBVIEW2_DEFAULT_BACKGROUND_COLOR", incognito_ ? L"FF080F0A" : L"FF1D1D1F");
     SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args.c_str());
@@ -18293,9 +18779,33 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
         // Workspace window: open this workspace's whole saved set (the union of all sessions and
         // of tabs merged from other devices) in saved order. An empty workspace gets one New Tab.
         for (const auto& wt : workspace_tabs_) {
-            if (wt.ws == workspace_id_ && IsHttpUrlText(wt.url)) NewTab(wt.url);
+            if (wt.ws != workspace_id_ || !IsHttpUrlText(wt.url)) continue;
+            const std::wstring key = WsUrlKey(wt.url);
+            if (!ws_opened_keys_.insert(key).second) continue; // one page even when stored under URL variants
+            NewTab(wt.url);
+        }
+        // Older builds could leave duplicate or URL-variant tab lines behind. Now that this
+        // workspace has been opened from the folded set, rewrite the file in canonical form once so
+        // the duplicates are gone for good (no-op when the file is already clean).
+        {
+            WsFileLock wsLock;
+            if (wsLock.ok()) {
+                std::vector<WorkspaceInfo> wsNow;
+                std::vector<WorkspaceTabRec> wtNow;
+                bool folded = false;
+                ReadWorkspacesFile(root_data_dir_, &wsNow, &wtNow, &folded);
+                if (folded) {
+                    WriteWorkspacesFile(root_data_dir_, wsNow, wtNow);
+                    workspaces_ = std::move(wsNow);
+                    workspace_tabs_ = std::move(wtNow);
+                }
+            }
         }
         if (tabs_.empty()) NewTab(CurrentNewTabUrl());
+        // Startup restore is done: from now on the saved tab set mirrors the tabs open in this
+        // window (a closed tab removes its page, so reopening the workspace does not bring it back).
+        ws_tabs_ready_ = true;
+        WorkspaceSyncTabs();
     } else if (!first.empty()) {
         NewTab(first);
     } else if (settings_.startup_mode == L"continue" && !incognito_) {
@@ -18500,6 +19010,13 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     // Internal file:// pages (New Tab, Settings, Extensions) share Chromium's file://
     // origin with the browser shell UI, so keep them at 100% zoom so shell UI never scales.
     ApplyTabZoom(t);
+    // A fresh WebView2 controller is visible by default. When several tabs are opened at once
+    // (workspace restore, session restore) an earlier tab's controller can finish creating after
+    // it is no longer the active tab; without this it would stay on screen beneath the active
+    // page and cover later tabs such as Settings. Start hidden and let Layout() show the tab only
+    // when it really is the active page.
+    t->controller->put_IsVisible(FALSE);
+    t->visible = false;
     ui_raise_pending_ = true; // the new page WebView must not cover the full-window chrome layer
     Layout();
     std::wstring target = t->pending_url.empty() ? CurrentNewTabUrl() : t->pending_url;
@@ -18517,6 +19034,7 @@ void App::NewTab(const std::wstring& initial, int before_id, const std::wstring&
     t->id = next_id_++;
     t->container = container;
     t->pending_url = initial.empty() ? CurrentNewTabUrl() : initial;
+    const std::wstring start_url = t->pending_url;
     t->is_extensions = IsExtensionsUrl(t->pending_url);
     t->is_settings = !t->is_extensions && IsSettingsUrl(t->pending_url);
     t->is_newtab = !t->is_settings && !t->is_extensions && (initial.empty() || IsNewTabUrl(initial));
@@ -18533,6 +19051,9 @@ void App::NewTab(const std::wstring& initial, int before_id, const std::wstring&
             if (tabs_[i]->id == active_id_) { insert_at = i + 1; break; }
         }
     }
+    // Workspace windows: remember the page this tab starts on so the saved tab set can mirror
+    // the tabs that are open (restored tabs are tracked before ws_tabs_ready_ turns on).
+    const bool ws_track = !workspace_id_.empty() && container.empty() && IsHttpUrlText(start_url);
     tabs_.insert(tabs_.begin() + insert_at, std::move(t));
     active_id_ = id;
     TouchMruTab(id);
@@ -18540,6 +19061,10 @@ void App::NewTab(const std::wstring& initial, int before_id, const std::wstring&
     Layout();
     ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
+    if (ws_track) {
+        ws_tab_urls_[id] = start_url;
+        if (ws_tabs_ready_) WorkspaceSyncTabs();
+    }
 }
 
 // Move an existing tab so it sits just before `before_id` (0 = move to the end).
@@ -18571,6 +19096,9 @@ void App::CloseTab(int id, bool remember) {
     }
     if (idx == tabs_.size()) return;
     Tab* t = tabs_[idx].get();
+    // Workspace windows: remember this page was open here, so a sync never re-opens a tab that
+    // the user closed on purpose.
+    if (!workspace_id_.empty() && t->container.empty() && !t->is_newtab && IsHttpUrlText(t->url)) ws_opened_keys_.insert(WsUrlKey(t->url));
     if (remember && !t->is_newtab && IsHttpUrlText(t->url)) {
         recent_closed_.push_back(t->url);
         if (recent_closed_.size() > 12) recent_closed_.erase(recent_closed_.begin());
@@ -18632,6 +19160,12 @@ void App::CloseTab(int id, bool remember) {
     }
     t->ext_scripts.clear();
     tabs_.erase(tabs_.begin() + idx);
+    // Workspace windows: a closed tab's page leaves the saved tab set right away, so reopening
+    // the workspace does not restore it and cloud sync removes it on the other devices too.
+    if (!workspace_id_.empty()) {
+        ws_tab_urls_.erase(id);
+        if (ws_tabs_ready_) WorkspaceSyncTabs();
+    }
     RemoveMruTab(id);
     if (split_other_id_ == id) split_other_id_ = 0;
     if (shortcut_capture_tab_ == id) shortcut_capture_tab_ = 0;
@@ -19215,9 +19749,11 @@ std::wstring App::BuildStateJson() {
             show_stats = ShieldsExtractJsonBool(rw, L"show_stats_blocked", true);
         }
     }
-    // Workspaces for the popup list: newest first, with the saved tab count of each.
+    // Workspaces for the popup list: newest first, with the saved tab count of each. Incognito
+    // windows get none: workspace mode does not exist there.
     std::wstring ws_json;
     for (size_t i = workspaces_.size(); i-- > 0;) {
+        if (incognito_) break;
         const auto& w = workspaces_[i];
         if (!ws_json.empty()) ws_json += L",";
         ws_json += L"{\"id\":\"" + JsonEscape(w.id) + L"\",\"name\":\"" + JsonEscape(w.name) + L"\",\"tabs\":" +
@@ -19239,7 +19775,7 @@ std::wstring App::BuildStateJson() {
                      L",\"sitepopOpen\":" + std::wstring((sitepop_mode_ && submenu_visible_) ? L"true" : L"false") +
                      L",\"sitepop\":" + SitePopJson(ActiveTab()) +
                      L",\"wsPopOpen\":" + std::wstring((wspop_mode_ && submenu_visible_) ? L"true" : L"false") +
-                     L",\"workspacesEnabled\":" + std::wstring((!incognito_ && workspace_id_.empty()) ? L"true" : L"false") +
+                     L",\"workspacesEnabled\":" + std::wstring(!incognito_ ? L"true" : L"false") +
                      L",\"workspaceId\":\"" + JsonEscape(workspace_id_) + L"\",\"workspaceName\":\"" + JsonEscape(workspace_name_) + L"\"" +
                      L",\"wsError\":\"" + JsonEscape(wspop_error_) + L"\"" +
                      L",\"workspaces\":[" + ws_json + L"]" +
@@ -19564,10 +20100,16 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         (void)est;
         if (ok && !t->is_newtab && !t->is_settings && !t->is_extensions) {
             RecordHistory(t);
-            WorkspaceNoteTab(t->url, t->title);
             // Apply the single global zoom value universally on every page load.
             ApplyTabZoom(t);
             ApplyFontSizeToTab(t);
+        }
+        // Workspace windows: the load finished, so the tab's real title is known now. Refresh the
+        // saved tab set (title and page URL) to match what is open.
+        if (!workspace_id_.empty() && t->container.empty() && !nav_url.empty()) {
+            const bool page = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
+            if (page) ws_tab_urls_[t->id] = t->url; else ws_tab_urls_.erase(t->id);
+            if (ws_tabs_ready_) WorkspaceSyncTabs();
         }
         if (t->muted || IsSiteMuted(t->url)) {
             t->muted = true;
@@ -19636,7 +20178,7 @@ void App::OnTitle(int id, ICoreWebView2* sender) {
         FreeString(title);
     }
     RecordHistory(t);
-    WorkspaceNoteTab(t->url, t->title);
+    if (!workspace_id_.empty() && t->container.empty() && ws_tabs_ready_) WorkspaceSyncTabs();
     ScheduleState();
 }
 
@@ -19680,6 +20222,16 @@ void App::OnSource(int id, ICoreWebView2* sender) {
             if (t->title.empty()) t->title = HostLabel(url);
             RecordHistory(t);
             ScheduleState();
+        }
+        // Workspace windows: the tab now shows a different page (or an internal page), so update
+        // the saved tab set to match. Internal pages (New Tab / Settings / Extensions) keep no
+        // entry while they are shown.
+        if (!workspace_id_.empty() && t->container.empty()) {
+            const bool page = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
+            auto prev = ws_tab_urls_.find(t->id);
+            const bool had = prev != ws_tab_urls_.end();
+            if (page) ws_tab_urls_[t->id] = t->url; else ws_tab_urls_.erase(t->id);
+            if (ws_tabs_ready_ && (page ? (!had || prev->second != t->url) : had)) WorkspaceSyncTabs();
         }
         FreeString(src);
     } else {
@@ -20983,6 +21535,39 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
                     AfterSettingsChanged();
                 }
             }
+        } else if (cmd == L"wscreate") {
+            // Settings > Workspaces: create a named workspace. Nothing opens here; the new entry
+            // appears in the list (and in the workspaces popup) for the user to open.
+            if (!incognito_) {
+                std::wstring err;
+                if (CreateWorkspace(arg, &err)) settings_ws_error_.clear();
+                else settings_ws_error_ = err;
+                BroadcastSettingsState();
+                ScheduleState();
+            }
+        } else if (cmd == L"wsdelete") {
+            // Settings > Workspaces: delete a workspace (its saved tabs and per-workspace settings
+            // go with it; an open window for it is closed).
+            if (!incognito_) {
+                std::wstring err;
+                if (DeleteWorkspace(arg, &err)) settings_ws_error_.clear();
+                else settings_ws_error_ = err;
+                BroadcastSettingsState();
+                ScheduleState();
+            }
+        } else if (cmd == L"wsopen") {
+            // Settings > Workspaces: open (or bring forward) that workspace's window.
+            if (!incognito_ && IsWsHexId(arg)) LaunchWorkspaceWindow(arg);
+        } else if (cmd == L"wsrename") {
+            // Rename from the workspace window's own Settings > Profiles (workspace profile). This is a
+            // settings-tab message, so it lands here rather than in ExecuteMenuAction; the window
+            // renames itself and every other window picks the new name up from workspaces.txt.
+            if (!workspace_id_.empty()) {
+                std::wstring err;
+                if (!RenameWorkspace(workspace_id_, arg, &err) && !err.empty()) PostStatus(err);
+                BroadcastSettingsState();
+                ScheduleState();
+            }
         } else if (cmd == L"importbm") {
             ImportBookmarksDialog();
         } else if (cmd == L"dldir") {
@@ -21298,7 +21883,7 @@ void App::Shutdown() {
         ClearBrowsingDataMask(settings_.delete_exit_mask, true);
     }
     if (workspace_id_.empty()) SaveSession();
-    else WorkspaceSaveTabs();
+    else WorkspaceSyncTabs();
     shutting_down_ = true;
     if (incognito_) {
         history_.clear();
@@ -22375,11 +22960,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         DispatchMessageW(&msg);
     }
     std::wstring inc_udf = app->incognito_ ? app->incognito_udf_ : std::wstring();
+    // Workspace window: if its workspace was deleted while this window was still open (the
+    // deletion closed the window), remove its isolated data folder now that the engine is gone;
+    // anything left over is cleaned up by the orphan sweep on the next start.
+    std::wstring ws_data_dir = !app->workspace_id_.empty() ? app->data_dir_ : std::wstring();
+    bool ws_gone = false;
+    if (!ws_data_dir.empty()) {
+        std::vector<WorkspaceInfo> ws_now;
+        std::vector<WorkspaceTabRec> tabs_now;
+        ReadWorkspacesFile(ResolveAppDataDir(), &ws_now, &tabs_now);
+        ws_gone = true;
+        for (const auto& w : ws_now) if (w.id == app->workspace_id_) { ws_gone = false; break; }
+    }
     delete app;
     if (!inc_udf.empty()) {
         for (int attempt = 0; attempt < 6; ++attempt) {
             if (DeleteDirRecursive(inc_udf)) break;
             Sleep(120);
+        }
+    }
+    if (ws_gone) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (DeleteDirRecursive(ws_data_dir)) break;
+            Sleep(150);
         }
     }
     if (mutex) CloseHandle(mutex);

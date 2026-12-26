@@ -154,15 +154,51 @@ stable id and a hybrid logical clock (HLC, roughly `timestamp-counter-device`, e
 - **Still last-writer-wins**: if two devices edit the same setting (or rename the same
   bookmark) while offline, the edit with the newer HLC is kept; changes to different items
   always merge. History is a union minus cleared ranges.
-- **Workspaces (set union, no deletions)**: a workspace is a record keyed by its 16-hex id
-  (`name`, `createdMs`); a workspace tab is a record keyed by a content id, the first 8 bytes
-  of SHA-256 of `<workspaceId>|<url>` (16 hex). Tab records store `ws`, `u` (URL), `t` (title)
-  and `w` (added ms). Merging is a plain set union over both sides: every distinct tab id from
-  either side is kept, an exact duplicate collapses to one record (its id is the same), and no
-  base snapshot or tombstone is consulted, so a tab saved on any device or in any earlier
-  session is never dropped by a sync. App-side saves are also a union of the file on disk and
-  the window's open tabs, and closing a tab or a workspace window removes nothing. Workspace
-  tabs under a workspace id that is not live are ignored when a snapshot is materialised.
+- **Workspaces and workspace tabs**: a workspace is a record keyed by its 16-hex id
+  (`name`, `createdMs`, tombstoned when the workspace is deleted); a workspace tab is a record
+  keyed by a content id, the first 8 bytes of SHA-256 of `<workspaceId>|<canonical URL key>`
+  (16 hex). Tab records store `ws`, `u` (URL), `t` (title) and `w` (added ms). The canonical
+  URL key trims the URL, drops `#fragment`, lowercases scheme and host, treats `http` and
+  `https` as the same page, strips default `:80`/`:443` ports and a leading `www.`, turns an
+  empty path into `/` and drops a trailing `/` from non-root paths; the query string is kept
+  exactly. URL variants of one page therefore get the same id and fold into one record, so
+  saved tabs no longer multiply on every sync: when both sides hold the same key the cleaner
+  URL wins (https over http, then the case-insensitively smaller string), the newer real title
+  is kept (an empty, `New Tab` or bare-URL placeholder never replaces a real one) and the
+  earliest added time survives.
+  **Removing a tab is a tombstone, like a removed bookmark.** A workspace's saved tab set
+  mirrors the pages open in its window: the window saves a page when its tab opens or
+  navigates to it, and when a tab is closed (or navigates to another page) the page leaves
+  `workspaces.txt` at once and its record becomes a tombstone on the next sync (`d: true`,
+  page fields cleared, fresh HLC). Other devices apply the tombstone by HLC (newest action
+  wins) and drop the line from their `workspaces.txt`; opening the same page again on any
+  device resurrects the record with a fresh HLC, title and added time. A tombstone whose
+  removal has not reached a device's local file yet is flagged pending (`m`) and re-offered on
+  the next sync instead of being mistaken for the page being opened again. If a page is still
+  open in a workspace window on another device, that window's next save (a tab change or
+  closing the window) stamps the live record again, so the open window wins and the page
+  returns on the next sync. Workspace tabs under a workspace id that is not live are ignored
+  when a snapshot is materialised, and an older live record uploaded by an offline device
+  loses to a newer tombstone. When a workspace window starts from a `workspaces.txt` that still
+  holds duplicate or URL-variant tab lines, it rewrites the file in folded canonical form.
+- **Per-workspace settings** are ordinary settings-column entries named
+  `ws.<16 hex workspace id>.<key>` (for example `ws.1111222233334444.ui_accent`). They sync
+  with the rest of the settings column under the same device-only rules: keys that never sync
+  (`wallpaper_*`, `dl_dir`, `pinned_exts`) stay local even with a `ws.<id>.` prefix. In a
+  workspace window the authoritative local copy is the workspace's own `settings.txt` inside
+  its isolated data folder (`workspaces\<id>`); the root `settings.txt` carries only the
+  `ws.<id>.*` mirror that sync reads and writes. On start the workspace loads its own file and
+  then lays its `ws.<id>.*` lines from the root file on top, so a look or settings change
+  merged from another device arrives on the next start; `SaveSettings` writes the workspace's
+  own file and refreshes the overlay. The normal window never reads `ws.*` lines, so it keeps
+  its own look and settings. A workspace with no settings yet starts from the workspace
+  default look (dark, Forest colours `#0C140B`/`#23391B`/`#A3E635`, clear glass, smooth
+  motion, dynamic layout, centred address bar, minimal URL, address progress) and persists
+  it. Only the workspace's saved tabs and its look/settings (through this overlay) sync; the
+  rest of a workspace's profile — history, bookmarks, pinned tabs, site permissions,
+  downloads list, extensions, wallpapers and the WebView2 profile (cookies, logins, storage,
+  cache) — is local to the workspace folder, and local workspace files are not encrypted at
+  rest (the cloud copy is, like every other cloud file).
   Because `workspaces.txt` can be changed by a workspace window while a sync runs,
   `ApplyMerged` re-reads the file under `Local\Blake.WorkspacesFile.v1`; if it differs from
   the sync-start snapshot the merged write is skipped (the outbox keeps the flags) and the

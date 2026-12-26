@@ -222,15 +222,53 @@ Normal use needs no environment variables. For testing:
 - Multiple windows share the same profile; session restore on startup.
 
 **Workspaces**
-- The round briefcase button beside the profile icon opens the Workspaces popup.
-  Create named workspaces with `+`, then pick one to open its own window. A
-  workspace window keeps its own tab set in `workspaces.txt`: every page opened
-  there is added to the set, closing a tab or the window never removes a saved
-  page, and reopening the workspace restores the whole set in order. Workspace
-  windows leave the normal session alone and close without a prompt.
-- With Blake Cloud Service, workspace tabs are reconciled across devices as a set
-  union: every distinct page from every device and session is kept once, exact
-  duplicates collapse, and reopening a workspace shows the combined set. See
+- The small borderless workspace icon beside the profile icon opens the Workspaces
+  popup. Create named workspaces with `+`, then pick one to open its own window. Opening
+  a workspace from a normal window minimizes that window (it stays open);
+  opening another workspace from a workspace window leaves the current one open.
+  Workspace windows leave the normal session alone and close without a prompt.
+- A workspace window shows a `WORKSPACE` pill in the address bar (the incognito
+  pill never appears there) and has the Workspaces popup too, with its own
+  workspace marked `Current` and `Switch to …` on the others.
+- A workspace window keeps its own tab set in `workspaces.txt`, and that set
+  mirrors the pages open in the window: every page opened there is saved, and
+  closing a tab (or navigating it to another page) removes its page from the set
+  right away, so the popup and Settings > Workspaces counts drop and reopening the
+  workspace restores only the tabs that were still open when it closed. Pages are
+  matched by a canonical URL (case of scheme and host, `http`/`https`, `www.`,
+  default ports, trailing slash and `#fragment` do not matter), so one page is
+  stored once and older duplicate lines fold into a single tab.
+- Each workspace is fully isolated from the normal profile and from every other
+  workspace. Its settings, appearance, history, bookmarks, pinned tabs, site
+  permissions, downloads list, extensions, wallpapers, saved tabs and WebView2 data
+  (cookies, logins, localStorage, cache) all live in the workspace's own folder
+  `workspaces\<id>` inside the data folder. Only the workspace list
+  (`workspaces.txt`), Blake Cloud Service state and the synced `ws.<id>.*` look and
+  settings lines stay in the shared data folder. Local workspace files are not
+  encrypted at rest; the cloud copy of workspace tabs and look/settings is
+  encrypted like the rest of Blake Cloud Service.
+- Each workspace has its own profile and look: the first time it opens it starts
+  with the workspace default look (dark, Forest green accent, clear glass, smooth
+  motion, dynamic layout, centred address bar, minimal URL, address progress), and
+  any appearance or settings change made inside the workspace — including the
+  theme on Settings > Profiles — stays in that workspace only. The normal window
+  keeps its own look and settings. The workspace's Settings > Profiles page also
+  lets you rename it; the new name shows in the window title and the popup.
+- Settings > Workspaces (shown in the normal window and in workspace windows) lists
+  every workspace with its saved-tab count, creates new ones from the name box, opens
+  or switches to one with Open, and deletes one with Delete (click again to confirm).
+  Deleting a workspace removes it and its saved tabs from `workspaces.txt`, drops its
+  per-workspace settings, deletes its `workspaces\<id>` data folder, and closes that
+  workspace's window if it is open. Incognito
+  windows have no workspace features at all: no Workspaces button, no pill, no popup
+  and no Workspaces page in Settings.
+- With Blake Cloud Service, workspace tabs and per-workspace settings are
+  reconciled across devices: a page opened in a workspace is added once (URL
+  variants and exact duplicates collapse to one record, the cleaner URL wins),
+  and a tab closed in the workspace is removed from the saved set on the other
+  devices too on the next sync. If a page is still open in a workspace window on
+  one device while another device closes it, the open window wins when it closes:
+  the page is saved again and comes back on the next sync. See
   [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md).
 
 **Appearance**
@@ -323,7 +361,8 @@ and cloud setup continue to work.
 
 | Path | Contents |
 | --- | --- |
-| `settings.txt`, `bookmarks.txt`, `shortcuts.txt`, `history.txt`, `session.txt`, `pinned.txt`, `siteperms.txt`, `downloads.txt`, `workspaces.txt` | Profile data (`workspaces.txt` holds named workspaces and their saved tabs) |
+| `settings.txt`, `bookmarks.txt`, `shortcuts.txt`, `history.txt`, `session.txt`, `pinned.txt`, `siteperms.txt`, `downloads.txt`, `workspaces.txt` | Normal profile data (`settings.txt` also carries the synced `ws.<id>.<key>` workspace look/settings lines; `workspaces.txt` holds named workspaces and their saved tabs) |
+| `workspaces\<id>\` | Isolated profile of one workspace: its own `settings.txt`, `history.txt`, `bookmarks.txt`, `pinned.txt`, `siteperms.txt`, `downloads.txt`, `extensions\`, `chrome_extensions\`, `ui\wallpapers\` and `WebView2\` (cookies, logins, storage, cache). Workspace tabs and look/settings sync through the encrypted Blake Cloud Service copy; the local folder is not encrypted and is deleted with the workspace |
 | `ui\`, `themes\`, `wallpapers` files, `view-source.html` | Generated UI pages and wallpapers |
 | `extensions\` | Userscripts (`*.user.js`) and their state |
 | `chrome_extensions\` | Installed Chrome extensions |
@@ -340,8 +379,10 @@ and cloud setup continue to work.
 - Blake Cloud Service encryption is automatic and the cloud files are unreadable
   without the signed-in Google account's key, but it is **not zero-knowledge**:
   someone with full access to your Google account, or Google itself, could recover
-  the key. Local files are not encrypted; the key and tokens on disk are sealed
-  with Windows DPAPI. Details are in [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md).
+  the key. Local files are not encrypted (including each workspace's own folder;
+  only the cloud copy of workspace tabs and look/settings is encrypted); the key
+  and tokens on disk are sealed with Windows DPAPI. Details are in
+  [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md).
 - Shields run inside the WebView2 engine, which has gaps compared with a browser
   that ships its own network stack. Every gap is listed in
   [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md); no control silently does nothing.

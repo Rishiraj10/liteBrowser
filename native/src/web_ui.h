@@ -36,6 +36,9 @@ body.layout-vertical.sb-docked #chrome{backdrop-filter:none;-webkit-backdrop-fil
 .inc-pill::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--accent);box-shadow:0 0 6px var(--accent);animation:incBlink 1.35s ease-in-out infinite}
 @keyframes incBlink{0%,100%{opacity:1;box-shadow:0 0 7px var(--accent)}50%{opacity:.22;box-shadow:0 0 1px var(--accent)}}
 body.incognito .inc-pill{display:inline-flex}
+.ws-pill{display:none;flex:0 0 auto;align-items:center;gap:5px;height:18px;padding:0 7px;border-radius:999px;background:rgba(var(--accent-hi-rgb),.13);border:1px solid rgba(var(--accent-hi-rgb),.32);color:var(--accent);font-size:9.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;line-height:1}
+.ws-pill::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--accent);box-shadow:0 0 6px var(--accent)}
+body.ws-window .ws-pill{display:inline-flex}
 button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
 button:focus-visible,input:focus-visible{outline:none}
 input{font:inherit;color:inherit}
@@ -60,11 +63,11 @@ body.layout-classic #bar,body.fullscreen #bar{padding-right:6px}
 .ic svg{width:15px;height:15px;display:block}
 .ic.on{background:rgba(var(--accent-rgb),.18);color:var(--ring)}
 #btnProfile.has-avatar{padding:0}
-#btnWorkspaces{width:26px;height:26px;border-radius:50%;border:1px solid rgba(var(--line-rgb),.7);padding:0}
-#btnWorkspaces:hover{border-color:rgba(var(--line-rgb),.95);color:var(--text)}
-#btnWorkspaces.active{background:rgba(var(--accent-rgb),.18);border-color:rgba(var(--accent2-rgb),.75);color:var(--ring)}
-#btnWorkspaces svg{width:15px;height:15px}
-body.incognito #btnWorkspaces,body.ws-window #btnWorkspaces{display:none!important}
+#btnWorkspaces{border:0;border-radius:7px;padding:0;background:transparent}
+#btnWorkspaces:hover{background:var(--hover);color:var(--text)}
+#btnWorkspaces.active{background:rgba(var(--accent-rgb),.18);color:var(--ring)}
+#btnWorkspaces svg{width:16px;height:16px}
+body.incognito #btnWorkspaces{display:none!important}
 .pavatar{position:relative;width:21px;height:21px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent2));color:var(--ink);font-size:10.5px;font-weight:700;line-height:1;overflow:hidden;flex:0 0 auto}
 .pavatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 #btnHome,#btnCollapseTabs,.extra-btn{display:none}
@@ -219,7 +222,7 @@ body.loading:not(.addr-progress) #progressBar{animation:slide 1.05s linear infin
   .wbtn{width:32px}
 }
 
-.ic,.tab,.x,#addrWrap,#btnAddrStar,.wbtn,.tb-right button,.tab .x,.inc-pill,.lcard .radio,.rrow .radio{transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease),transform var(--dur) var(--ease),opacity var(--dur-med) var(--ease),filter var(--dur-med) var(--ease)}
+.ic,.tab,.x,#addrWrap,#btnAddrStar,.wbtn,.tb-right button,.tab .x,.inc-pill,.ws-pill,.lcard .radio,.rrow .radio{transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease),transform var(--dur) var(--ease),opacity var(--dur-med) var(--ease),filter var(--dur-med) var(--ease)}
 </style></head>
 <body class="layout-compact">
 <div id="chrome">
@@ -242,6 +245,7 @@ body.loading:not(.addr-progress) #progressBar{animation:slide 1.05s linear infin
       <span class="addr-ic" id="addrIcon"></span>
       <input id="addr" spellcheck="false" autocomplete="off" placeholder="Search or type a URL">
       <span class="inc-pill" title="Incognito mode">Incognito</span>
+      <span class="ws-pill" title="Workspace mode">Workspace</span>
       <button id="addrZoom" class="addr-zoom" title="Reset zoom (Ctrl+0)">100%</button>
       <button id="btnAddrStar" title="Bookmark this page (Ctrl+D)" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><path d="m12 3.6 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.6 9.7l5.8-.8L12 3.6Z"/></svg></button>
       <div id="addrProg"><div id="addrProgBar"></div></div>
@@ -261,7 +265,7 @@ body.loading:not(.addr-progress) #progressBar{animation:slide 1.05s linear infin
       <div id="pinnedExts"></div>
       <button id="btnExt" class="ic" title="Extensions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path transform="translate(-1 2.5)" d="M19.5 11.5h-2a2 2 0 1 1 0-4h2v-2a1.5 1.5 0 0 0-1.5-1.5h-3a2 2 0 1 0-4 0h-3A1.5 1.5 0 0 0 6.5 5.5v3a2 2 0 1 1 0 4v3A1.5 1.5 0 0 0 8 17h3a2 2 0 1 1 4 0h3a1.5 1.5 0 0 0 1.5-1.5v-4Z"/></svg></button>
       <button id="btnProfile" class="ic" title="Profile &amp; Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9.5" r="3"/><path d="M6.6 18.4c1.2-2.2 3.1-3.4 5.4-3.4s4.2 1.2 5.4 3.4"/></svg></button>
-      <button id="btnWorkspaces" class="ic" title="Workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.9 15.2h8.4V5.7A1.7 1.7 0 0 0 19.6 4h-5a1.7 1.7 0 0 0-1.7 1.7z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path fill-rule="evenodd" fill="currentColor" d="M3.9 17.9h16.2c.9 0 1.6.7 1.6 1.6 0 1.4-1.1 2.5-2.5 2.5H4.8c-1.4 0-2.5-1.1-2.5-2.5 0-.9.7-1.6 1.6-1.6zM10.2 17.9h3.6v1a1 1 0 0 1-1 1h-1.6a1 1 0 0 1-1-1z"/><path d="M4.9 6.6V5.3A1.9 1.9 0 0 1 6.8 3.4h.9a1.9 1.9 0 0 1 1.9 1.9v1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path fill-rule="evenodd" fill="currentColor" d="M3.8 6.6h6.9a2 2 0 0 1 2 2v4.3a2 2 0 0 1-2 2H3.8a2 2 0 0 1-2-2V8.6a2 2 0 0 1 2-2zM4.3 9.5h1.6v2.2H4.3zM8.8 9.5h1.6v2.2H8.8z"/></svg></button>
+      <button id="btnWorkspaces" class="ic" title="Workspaces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg></button>
       <button id="btnDl" class="ic" title="Downloads (Ctrl+J)"><svg class="dl-ring" viewBox="0 0 24 24"><circle class="dl-track" cx="12" cy="12" r="9.5"/><circle id="dlProgArc" class="dl-prog" cx="12" cy="12" r="9.5"/></svg><svg class="dl-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 11.5 4.5 4.5 4.5-4.5"/><path d="M5 19.5h14"/></svg><svg class="dl-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5 9.5-9.5"/></svg></button>
       <button id="btnMenu" class="ic" title="Customize and control Blake"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5.5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="18.5" r="1.5"/></svg></button>
     </div>
@@ -962,6 +966,18 @@ function setAvaPhoto(box,img,letterEl,url,key){
 }
 function updateProfileAvatar(c){
   const btn=$('#btnProfile');if(!btn)return;
+  if(state.workspaceId){
+    // Workspace windows show the workspace's own profile (its initial), never the cloud photo.
+    const wn=String(state.workspaceName||'Workspace');
+    const key='ws|'+state.workspaceId+'|'+wn;
+    if(key===profAvaKey)return;
+    profAvaKey=key;
+    btn.classList.add('has-avatar');
+    btn.title=wn+' \u2014 Workspace profile & Settings';
+    btn.innerHTML='';
+    const av=document.createElement('span');av.className='pavatar';av.textContent=accInitial(wn);btn.appendChild(av);
+    return;
+  }
   const on=!!(c&&c.signedIn);
   const name=on?String(c.name||'Google user'):'';
   const photo=on?String(c.photo||''):'';
@@ -2283,6 +2299,19 @@ select.sel:focus{border-color:var(--ring)}
 .prof-txt{min-width:0;display:flex;flex-direction:column;gap:1px}
 .prof-name{font-size:13.5px;font-weight:600;line-height:1.2;color:var(--text);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .prof-sub{font-size:11.5px;line-height:1.25;color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-ren{display:flex;align-items:center;gap:8px;flex:0 0 auto;width:min(300px,46%)}
+.ws-ren .inp{flex:1;min-width:0}
+body.ws-profile [data-wshide]{display:none!important}
+body.incognito [data-noinc]{display:none!important}
+.wss-new{display:flex;align-items:center;gap:8px;flex:0 0 auto;width:min(340px,52%)}
+.wss-new .inp{flex:1;min-width:0}
+.wss-err{padding:0 18px 12px;font-size:12px;color:var(--danger)}
+.wss-ico{flex:0 0 auto;width:32px;height:32px;border-radius:8px;display:grid;place-items:center;background:rgba(var(--accent-rgb),.12);color:var(--accent)}
+.wss-ico svg{width:16px;height:16px;display:block}
+.wss-row{gap:12px}
+.wss-acts{display:flex;gap:8px;flex:0 0 auto}
+.wss-acts .btn{height:30px;padding:0 13px;font-size:12px}
+.wss-empty{padding:14px 18px;color:var(--muted);font-size:12.5px}
 .enc-pill{display:inline-flex;align-items:center;gap:7px;height:26px;padding:0 11px;border-radius:999px;border:1px solid rgba(var(--line-rgb),.55);background:rgba(var(--line-rgb),.2);font-size:12px;font-weight:500;color:var(--text);flex:0 0 auto}
 .enc-dot{width:8px;height:8px;border-radius:50%;background:var(--danger);flex:0 0 auto}
 .enc-pill.on{border-color:rgba(var(--ok-rgb),.5)}
@@ -2495,6 +2524,9 @@ body.subview .scroll{padding-top:22px}
 .seg button{height:28px;padding:0 13px;border-radius:7px;font-size:12px;font-weight:500;color:var(--muted);white-space:nowrap;transition:background-color var(--dur-med) var(--ease),color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
 .seg button:hover{color:var(--text)}
 .seg button.on{background:var(--accent);color:var(--ink);box-shadow:0 1px 6px rgba(0,0,0,.22)}
+#thTargetWs{display:none}
+body.ws-profile #thTarget button{display:none}
+body.ws-profile #thTarget #thTargetWs{display:inline-block}
 .th-card{overflow:visible}
 .th-row-top{flex-wrap:wrap}
 .th-body{padding:4px 18px 16px;display:flex;flex-direction:column;gap:14px}
@@ -2588,6 +2620,7 @@ body.density-compact .sc-row{min-height:42px;padding-top:8px;padding-bottom:8px}
   <aside class="side">
     <h1>Settings</h1>
     <button class="nav-it" data-sec="profiles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c1.5-3.4 4.1-5 7-5s5.5 1.6 7 5"/></svg>Profiles</button>
+    <button class="nav-it" data-sec="workspaces" data-noinc><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg>Workspaces</button>
     <button class="nav-it active" data-sec="appearance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="16" rx="1.5"/><path d="M11 8l6-2.5 3 12.5-6 2.5"/></svg>Appearance and behavior</button>
     <button class="nav-it" data-sec="shields"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8 7 9 4-1 7-4.5 7-9V6l-7-3z"/><path d="m9 12 2 2 4-4"/></svg>Shields</button>
     <button class="nav-it" data-sec="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8 7 9 4-1 7-4.5 7-9V6l-7-3z"/></svg>Privacy and security</button>
@@ -2625,24 +2658,35 @@ body.density-compact .sc-row{min-height:42px;padding-top:8px;padding-bottom:8px}
               <div class="prof-sub" id="profSub">Not signed in to Blake Cloud Service</div>
             </div>
           </div>
+          <div class="srow" id="wsRenameRow" style="display:none"><div class="lbl"><div class="t">Workspace name</div><div class="d">Shown on this window and in the workspaces list.</div></div><div class="ws-ren"><input id="wsNameInp" class="inp" maxlength="48" spellcheck="false" autocomplete="off" placeholder="Workspace name" aria-label="Workspace name"><button class="btn" id="wsRenameBtn">Rename</button></div></div>
           <div class="srow"><div class="lbl"><div class="t">This profile</div><div class="d" id="profMode">Local profile</div></div><button class="btn" data-sact="dataopen">Open data folder</button></div>
-          <div class="srow"><div class="lbl"><div class="t">Bookmarks &amp; history</div><div class="d" id="profCounts">0 bookmarks · 0 history entries</div></div><button class="btn" data-sact="extopen">Userscripts folder</button></div>
-        <div class="srow"><div class="lbl"><div class="t">Import bookmarks</div><div class="d">Import bookmarks from another browser&rsquo;s exported HTML file.</div></div><button class="btn" data-sact="importbm">Import</button></div>
+          <div class="srow" data-wshide><div class="lbl"><div class="t">Bookmarks &amp; history</div><div class="d" id="profCounts">0 bookmarks · 0 history entries</div></div><button class="btn" data-sact="extopen">Userscripts folder</button></div>
+        <div class="srow" data-wshide><div class="lbl"><div class="t">Import bookmarks</div><div class="d">Import bookmarks from another browser&rsquo;s exported HTML file.</div></div><button class="btn" data-sact="importbm">Import</button></div>
         </div>
-        <div class="sec-h">Blake Cloud Service</div>
-        <div class="card">
+        <div class="sec-h" data-wshide>Blake Cloud Service</div>
+        <div class="card" data-wshide>
           <div class="srow"><div class="lbl"><div class="t">Blake Cloud Service account</div><div class="d" id="cloudDesc">Checking cloud sync&hellip;</div></div><div style="display:flex;gap:8px;flex-shrink:0"><button class="btn" id="btnCloudSignIn" data-sact="cloudsignin" style="display:none">Sign in</button><button class="btn" id="btnCloudCancel" data-sact="cloudsignincancel" style="display:none">Cancel</button><button class="btn" id="btnCloudSync" data-sact="cloudsync" style="display:none">Sync now</button><button class="btn" id="btnCloudSignOut" data-sact="cloudsignout" style="display:none">Sign out</button></div></div>
           <div class="srow" id="cloudEncRow" style="display:none"><div class="lbl"><div class="t">Cloud encryption</div></div><div class="enc-pill" id="cloudEncPill"><span class="enc-dot" id="cloudEncDot"></span><span id="cloudEncText">Off</span></div></div>
           <div class="srow"><div class="lbl"><div class="t">What syncs</div><div class="d">Settings, appearance, history, bookmarks, pinned tabs and site permissions. Encrypted. Downloads, extensions, wallpapers, tabs and passwords stay on this device.</div></div></div>
         </div>
-        <div class="sec-h">Containers</div>
-        <div class="card">
+        <div class="sec-h" data-wshide>Containers</div>
+        <div class="card" data-wshide>
           <div class="srow"><div class="lbl"><div class="t">Enable containers</div><div class="d">Keep cookies and site data separate to sign in to several accounts on one site. Right-click a link to open it in a container.</div></div><button class="sw" data-bool="containers"></button></div>
         </div>
-        <div class="sec-h">Incognito</div>
-        <div class="card">
+        <div class="sec-h" data-wshide>Incognito</div>
+        <div class="card" data-wshide>
           <div class="srow"><div class="lbl"><div class="t">Isolated session</div><div class="d">Incognito windows use a temporary profile and save no history.</div></div></div>
         </div>
+      </section>
+
+      <section class="sec" data-sec="workspaces" id="secWorkspaces" data-noinc>
+        <div class="sec-h">Workspaces</div>
+        <div class="card">
+          <div class="srow"><div class="lbl"><div class="t">New workspace</div><div class="d">Each workspace opens in its own window with its own saved tabs, look and settings.</div></div><div class="wss-new"><input id="wsNewInp" class="inp" maxlength="48" spellcheck="false" autocomplete="off" placeholder="Workspace name" aria-label="New workspace name"><button class="btn primary" id="wsNewBtn">Create</button></div></div>
+          <div class="wss-err" id="wsSecErr" hidden></div>
+        </div>
+        <div class="sec-h">Your workspaces</div>
+        <div class="card" id="wsSecList"></div>
       </section>
 
       <section class="sec active" data-sec="appearance">
@@ -2683,8 +2727,8 @@ body.density-compact .sc-row{min-height:42px;padding-top:8px;padding-bottom:8px}
             <div class="seg" id="thMode" role="group" aria-label="Theme mode"><button type="button" data-thmode="light">Light</button><button type="button" data-thmode="dark">Dark</button><button type="button" data-thmode="system">Device</button></div>
           </div>
           <div class="srow th-row-top">
-            <div class="lbl"><div class="t">Window profile</div><div class="d">Choose Normal or Incognito. Each keeps its own colors, glass and animation.</div></div>
-            <div class="seg" id="thTarget" role="group" aria-label="Window profile"><button type="button" data-thtarget="ui">Normal</button><button type="button" data-thtarget="inc">Incognito</button></div>
+            <div class="lbl"><div class="t" id="thTargetTitle">Window profile</div><div class="d" id="thTargetDesc">Choose Normal or Incognito. Each keeps its own colors, glass and animation.</div></div>
+            <div class="seg" id="thTarget" role="group" aria-label="Window profile"><button type="button" data-thtarget="ui" id="thTargetUi">Normal</button><button type="button" data-thtarget="inc" id="thTargetInc">Incognito</button><button type="button" data-thtarget="ui" id="thTargetWs">Workspace</button></div>
           </div>
           <div class="th-body">
             <div class="th-preview" id="thPreview">
@@ -3866,6 +3910,7 @@ function fillFonts(list){
 function isSubView(s){return s==='shields-filters'||s==='sitesettings'||s==='siteshub'||s==='sitecat'||s==='siteall'||s==='fpprot'||s==='netsec'||s==='certmgr';}
 function showSection(name){
   if(name==='sitecat'&&!scId)name='siteshub';
+  if(name==='workspaces'&&data&&data.incognito)name='appearance';
   if(scCapturing)scCloseCapture();
   const valid=document.querySelector('.sec[data-sec="'+name+'"]');
   curSec=valid?name:'appearance';
@@ -4169,11 +4214,53 @@ function renderUpdateInfo(ver,u){
   if(bi){bi.textContent=installLabel;bi.disabled=!installOn;}
 }
 
+// Settings > Workspaces list: rendered from data.workspaces (never in incognito). Delete takes two
+// clicks on the same row; the second click sends wsdelete and the refreshed list drops the row.
+let wsConfirm=null;
+const WS_SEC_ICON='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg>';
+function renderWsSettings(inc){
+  const host=$('#wsSecList');if(!host)return;
+  host.textContent='';
+  const errEl=$('#wsSecErr');
+  if(errEl){const e=inc?'':String(data.wsError||'');errEl.textContent=e;errEl.hidden=!e;}
+  if(inc){wsConfirm=null;return;}
+  const list=data.workspaces||[];
+  if(wsConfirm&&!list.some(w=>w.id===wsConfirm))wsConfirm=null;
+  if(!list.length){const em=document.createElement('div');em.className='wss-empty';em.textContent='No workspaces yet. Create one above, or from the workspaces button in the toolbar.';host.appendChild(em);return;}
+  list.forEach(w=>{
+    const id=String(w.id||''),name=String(w.name||''),cur=!!w.current;
+    const row=document.createElement('div');row.className='srow wss-row';row.dataset.wsid=id;
+    const ic=document.createElement('div');ic.className='wss-ico';ic.innerHTML=WS_SEC_ICON;
+    const lbl=document.createElement('div');lbl.className='lbl';
+    const t=document.createElement('div');t.className='t';t.textContent=name;
+    const d=document.createElement('div');d.className='d';
+    const cnt=+w.tabs||0;
+    d.textContent=(cnt===1?'1 saved tab':cnt+' saved tabs')+(cur?' \u00b7 current workspace':'');
+    lbl.append(t,d);
+    const acts=document.createElement('div');acts.className='wss-acts';
+    const ob=document.createElement('button');ob.className='btn';ob.textContent=cur?'Current':'Open';ob.disabled=cur;
+    ob.title=cur?'This workspace window is already open':'Open '+name;
+    ob.onclick=()=>{if(!cur)send('wsopen '+id);};
+    const armed=wsConfirm===id;
+    const db=document.createElement('button');db.className='btn'+(armed?' danger':'');
+    db.textContent=armed?'Confirm delete':'Delete';
+    db.title=armed?'Click again to delete '+name+' and its saved tabs':'Delete '+name;
+    db.onclick=()=>{
+      if(wsConfirm===id){wsConfirm=null;send('wsdelete '+id);}
+      else{wsConfirm=id;}
+      renderWsSettings(!!(data&&data.incognito));
+    };
+    acts.append(ob,db);
+    row.append(ic,lbl,acts);
+    host.appendChild(row);
+  });
+}
 function applyData(m){
   data=m||data;
   const s=data.settings||{};
   const inc=!!data.incognito;
-  document.body.className=inc?'incognito':'';
+  const isWs=!!data.workspaceId;
+  document.body.className=((inc?'incognito':'')+(isWs?' ws-profile':'')).trim();
   document.body.classList.toggle('subview',isSubView(curSec));
   document.body.classList.toggle('density-compact',s.density==='compact');
   lbApplyAppearance(s,inc,!!data.sysLight);
@@ -4204,13 +4291,17 @@ function applyData(m){
   renderShields();
   $('#privHistCount').textContent=(data.historyCount||0)+' entries saved locally';
   $('#privMode').textContent=data.incognito?'Incognito (temporary profile, no history saved)':'Normal browsing profile';
-  $('#profMode').textContent=data.incognito?'Incognito session':'Local profile · no cloud sync';
+  $('#profMode').textContent=isWs?'Workspace profile \u00b7 only in this workspace':(data.incognito?'Incognito session':'Local profile · no cloud sync');
+  const wsRow=$('#wsRenameRow'),wsInp=$('#wsNameInp');
+  if(wsRow)wsRow.style.display=isWs?'flex':'none';
+  if(wsInp&&isWs&&document.activeElement!==wsInp){const wn=String(data.workspaceName||'');if(wsInp.value!==wn)wsInp.value=wn;}
   $('#profCounts').textContent=(data.bookmarkCount||0)+' bookmarks · '+(data.historyCount||0)+' history entries';
+  renderWsSettings(inc);
   const cld=data.cloud;
   if(cld){
     const cSi=$('#btnCloudSignIn'),cSy=$('#btnCloudSync'),cSo=$('#btnCloudSignOut'),cCn=$('#btnCloudCancel'),cDs=$('#cloudDesc');
     const cShow=(el,on)=>{if(el)el.style.display=on?'':'none';};
-    const setPM=t=>{const pm=$('#profMode');if(pm)pm.textContent=t;};
+    const setPM=t=>{if(isWs)return;const pm=$('#profMode');if(pm)pm.textContent=t;};
     const who=String(cld.name||'Google user');
     let avName='',avPhoto='';
     if(!cld.available){
@@ -4952,6 +5043,19 @@ function fillAva(box,txtEl,imgEl,letter,url,key){
   probe.src=url;
 }
 function renderProfHero(name,photo){
+  if(data&&data.workspaceId){
+    // Workspace profile: the workspace's own name and initial, never a cloud account.
+    const box=$('#profAva');if(!box)return;
+    const wn=String(data.workspaceName||'Workspace');
+    const nm=$('#profName'),sub=$('#profSub');
+    if(nm)nm.textContent=wn;
+    if(sub)sub.textContent='Workspace profile \u00b7 only in this workspace';
+    const key='w|'+data.workspaceId+'|'+wn;
+    if(profAvaKey===key)return;
+    profAvaKey=key;
+    fillAva(box,$('#profAvaTxt'),$('#profAvaImg'),accIni(wn),'',key);
+    return;
+  }
   const box=$('#profAva');if(!box)return;
   const key=name?('s|'+name+'|'+photo):'g';
   const nm=$('#profName'),sub=$('#profSub');
@@ -4961,6 +5065,41 @@ function renderProfHero(name,photo){
   profAvaKey=key;
   fillAva(box,$('#profAvaTxt'),$('#profAvaImg'),name?accIni(name):'',photo,key);
 }
+// Workspace profile rename: the workspace window renames itself; the new name comes back in the
+// next settings state, and the workspaces popup of normal windows reads it from workspaces.txt.
+(function(){
+  const btn=$('#wsRenameBtn'),inp=$('#wsNameInp');
+  if(!btn||!inp)return;
+  const doRename=()=>{
+    const v=inp.value.trim();
+    if(!v||!data||!data.workspaceId)return;
+    if(v===String(data.workspaceName||'')){inp.blur();return;}
+    send('wsrename '+v);
+    inp.blur();
+  };
+  btn.onclick=doRename;
+  inp.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doRename();}});
+})();
+// Settings > Workspaces: create a workspace from the Settings page (normal and workspace windows;
+// never incognito). The list, Open and Delete buttons are rendered by renderWsSettings().
+(function(){
+  const btn=$('#wsNewBtn'),inp=$('#wsNewInp');
+  if(!btn||!inp)return;
+  const errEl=$('#wsSecErr');
+  const showErr=t=>{if(errEl){errEl.textContent=t;errEl.hidden=!t;}};
+  const doCreate=()=>{
+    if(!data||data.incognito)return;
+    const v=inp.value.trim();
+    if(!v){showErr('Give the workspace a name.');inp.focus();return;}
+    if((data.workspaces||[]).some(w=>String(w.name||'').toLowerCase()===v.toLowerCase())){showErr('A workspace with that name already exists.');return;}
+    showErr('');
+    inp.value='';
+    send('wscreate '+v);
+  };
+  btn.onclick=doCreate;
+  inp.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doCreate();}});
+  inp.addEventListener('input',function(){if(errEl&&!errEl.hidden)errEl.hidden=true;});
+})();
 function renderCloudSwitch(cld){
   const md=$('#cloudSwitchModal');if(!md)return;
   const ch=cld&&cld.choice;
@@ -5105,7 +5244,12 @@ function thKey(name){return (thTarget==='inc'?'inc_':'ui_')+name;}
 function thColorOf(v,fallback){var c=lbParseColor(v);return c?lbHex(c):fallback;}
 function renderTheme(){
   if(!data||!data.settings)return;
-  if(!thInited){thInited=true;thTarget=data.incognito?'inc':'ui';}
+  // Workspace windows always edit the "ui" keys: inside a workspace those are the workspace's own
+  // colors, glass and animation (stored in its ws.<id>.* overlay), so the selector only offers
+  // the single "Workspace" target.
+  var isWs=!!data.workspaceId;
+  if(isWs)thTarget='ui';
+  else if(!thInited){thInited=true;thTarget=data.incognito?'inc':'ui';}
   var s=data.settings||{};
   var mode=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
   document.querySelectorAll('#thMode button').forEach(function(b){b.classList.toggle('on',b.dataset.thmode===mode);});
@@ -5150,7 +5294,12 @@ function renderTheme(){
   }
   renderWallpaper();
   if(win)win.dataset.glass=glass;
-  if(lbl)lbl.textContent=(isInc?'Incognito':'Normal')+' window · '+(glass==='clear'?'Clear glass':(glass==='frosted'?'Frosted glass':'Solid'));
+  if(lbl)lbl.textContent=(isWs?'Workspace':(isInc?'Incognito':'Normal'))+' window · '+(glass==='clear'?'Clear glass':(glass==='frosted'?'Frosted glass':'Solid'));
+  var tt=document.getElementById('thTargetTitle'),td=document.getElementById('thTargetDesc');
+  if(tt)tt.textContent=isWs?'Workspace look':'Window profile';
+  if(td)td.textContent=isWs?'This workspace keeps its own colors, glass and animation.':'Choose Normal or Incognito. Each keeps its own colors, glass and animation.';
+  var tb=document.getElementById('thTarget');
+  if(tb)tb.setAttribute('aria-label',isWs?'Workspace look':'Window profile');
   document.querySelectorAll('#thPresets .th-preset').forEach(function(b){
     var p=TH_PRESETS.filter(function(x){return x.id===b.dataset.preset;})[0];
     b.classList.toggle('on',!!p&&p.c1.toLowerCase()===c1.toLowerCase()&&p.c2.toLowerCase()===c2.toLowerCase()&&p.ac.toLowerCase()===ac.toLowerCase());
@@ -5183,7 +5332,8 @@ function renderTheme(){
   bindColor('thC1','c1');bindColor('thC2','c2');bindColor('thAccent','accent');
   var rst=document.getElementById('thReset');
   if(rst)rst.onclick=function(){
-    var d=LB_APPEARANCE_DEFAULTS[thTarget];
+    // A workspace resets to the workspace default look (Forest preset, Dark, Clear, Smooth).
+    var d=(data&&data.workspaceId)?{c1:'#0C140B',c2:'#23391B',ac:'#A3E635',glass:'clear',anim:'smooth'}:LB_APPEARANCE_DEFAULTS[thTarget];
     setSetting(thKey('c1'),d.c1);setSetting(thKey('c2'),d.c2);setSetting(thKey('accent'),d.ac);
     setSetting(thKey('glass'),d.glass);setSetting(thKey('anim'),d.anim);
   };
@@ -8193,11 +8343,14 @@ if(st.containers&&!isInternal){ host.appendChild(iconBtn(BLANK,'Open in new cont
     if(list.length){
       list.forEach(w=>{
         const row=mk('div','erow');
-        const main=document.createElement('button');main.className='erow-main';main.title='Open '+String(w.name||'');
+        const cur=!!state.workspaceId&&w.id===state.workspaceId;
+        const main=document.createElement('button');main.className='erow-main';
+        main.title=cur?'Current workspace':(state.workspaceId?'Switch to '+String(w.name||''):'Open '+String(w.name||''));
         const ic=mk('span','erow-ic ws-ic');ic.innerHTML=IC_WSROW;
         const cnt=+w.tabs||0;
-        main.append(ic,mk('span','erow-nm',String(w.name||'')),mk('span','ws-cnt',cnt===1?'1 tab':cnt+' tabs'));
-        const chev=mk('span','ws-chev');chev.innerHTML=IC_CHEV;main.appendChild(chev);
+        const cntTxt=cnt===1?'1 tab':cnt+' tabs';
+        main.append(ic,mk('span','erow-nm',String(w.name||'')),mk('span','ws-cnt',cur?'Current \u00b7 '+cntTxt:cntTxt));
+        if(!cur){const chev=mk('span','ws-chev');chev.innerHTML=IC_CHEV;main.appendChild(chev);}
         main.onclick=e=>{e.stopPropagation();send('wsopen '+w.id);};
         row.appendChild(main);host.appendChild(row);
       });
