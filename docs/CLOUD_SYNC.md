@@ -154,6 +154,19 @@ stable id and a hybrid logical clock (HLC, roughly `timestamp-counter-device`, e
 - **Still last-writer-wins**: if two devices edit the same setting (or rename the same
   bookmark) while offline, the edit with the newer HLC is kept; changes to different items
   always merge. History is a union minus cleared ranges.
+- **Workspaces (set union, no deletions)**: a workspace is a record keyed by its 16-hex id
+  (`name`, `createdMs`); a workspace tab is a record keyed by a content id, the first 8 bytes
+  of SHA-256 of `<workspaceId>|<url>` (16 hex). Tab records store `ws`, `u` (URL), `t` (title)
+  and `w` (added ms). Merging is a plain set union over both sides: every distinct tab id from
+  either side is kept, an exact duplicate collapses to one record (its id is the same), and no
+  base snapshot or tombstone is consulted, so a tab saved on any device or in any earlier
+  session is never dropped by a sync. App-side saves are also a union of the file on disk and
+  the window's open tabs, and closing a tab or a workspace window removes nothing. Workspace
+  tabs under a workspace id that is not live are ignored when a snapshot is materialised.
+  Because `workspaces.txt` can be changed by a workspace window while a sync runs,
+  `ApplyMerged` re-reads the file under `Local\Blake.WorkspacesFile.v1`; if it differs from
+  the sync-start snapshot the merged write is skipped (the outbox keeps the flags) and the
+  next sync picks up both sides.
 
 ## Cloud encryption (automatic)
 

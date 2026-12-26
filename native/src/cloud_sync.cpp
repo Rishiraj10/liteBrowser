@@ -1251,6 +1251,62 @@ struct BmEntry {
     bool operator==(const BmEntry& o) const { return u == o.u && n == o.n; }
 };
 
+struct WsInfo {
+    std::string id, name;
+    long long created = 0;
+    bool operator==(const WsInfo& o) const { return id == o.id && name == o.name && created == o.created; }
+};
+struct WsTab {
+    std::string ws, u, t; // workspace id, URL, title
+    std::string cid;      // content id: hash of "<ws>|<url>" (tab records are keyed by it)
+    long long w = 0;      // added time (unix ms)
+    bool operator==(const WsTab& o) const { return ws == o.ws && u == o.u && t == o.t && cid == o.cid && w == o.w; }
+};
+
+bool IsHexId16(const std::string& s) {
+    if (s.size() != 16) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool IsHttpUrlA(const std::string& u) {
+    if (u.empty() || u.size() > 8192) return false;
+    for (unsigned char ch : u) if (ch < 0x20 || ch == 0x7f) return false; // no tabs/newlines in a TSV URL
+    std::string l = LowerA(u);
+    if (l.compare(0, 7, "http://") == 0) return u.size() > 7;
+    if (l.compare(0, 8, "https://") == 0) return u.size() > 8;
+    return false;
+}
+
+// Tabs and line breaks never belong in a TSV field.
+std::string SanitizeField(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) out.push_back(c == '\t' || c == '\r' || c == '\n' ? ' ' : c);
+    return out;
+}
+
+// Stable workspace-tab id: first 16 hex digits of sha256("<workspaceId>|<url>"). It depends only
+// on what the tab is, so the same tab saved on two devices maps to the one record id and the
+// union of both devices can never hold it twice.
+std::string WsTabId(const std::string& ws, const std::string& url) {
+    std::string dig;
+    if (!Sha256(ws + "|" + url, &dig) || dig.size() < 8) return std::string();
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : dig.substr(0, 8)) { out.push_back(digits[c >> 4]); out.push_back(digits[c & 15]); }
+    return out;
+}
+
+// Placeholder titles ("", "New Tab", or the URL itself) never replace a real saved title.
+bool WsTitleUseful(const std::string& t, const std::string& url) {
+    if (t.empty() || t == url) return false;
+    if (t == "New Tab") return false;
+    return true;
+}
+
 struct Snapshot {
     std::map<std::string, std::string> settings;
     long long histCleared = 0;
@@ -1258,6 +1314,8 @@ struct Snapshot {
     std::vector<BmEntry> bookmarks;
     std::vector<std::string> pinned;
     std::map<std::string, std::string> siteperms;
+    std::vector<WsInfo> workspaces;
+    std::vector<WsTab> wstabs;
 };
 
 js::Value MapToJson(const std::map<std::string, std::string>& m) {
@@ -1291,6 +1349,26 @@ js::Value SnapshotToJson(const Snapshot& s) {
     for (const auto& e : s.pinned) p.arr.push_back(js::MakeStr(e));
     js::Set(o, "pinned", std::move(p));
     js::Set(o, "siteperms", MapToJson(s.siteperms));
+    js::Value w = js::MakeArr();
+    for (const auto& e : s.workspaces) {
+        js::Value x = js::MakeObj();
+        js::Set(x, "id", js::MakeStr(e.id));
+        js::Set(x, "n", js::MakeStr(e.name));
+        js::Set(x, "w", js::MakeNum(e.created));
+        w.arr.push_back(std::move(x));
+    }
+    js::Set(o, "workspaces", std::move(w));
+    js::Value wt = js::MakeArr();
+    for (const auto& e : s.wstabs) {
+        js::Value x = js::MakeObj();
+        js::Set(x, "ws", js::MakeStr(e.ws));
+        js::Set(x, "u", js::MakeStr(e.u));
+        js::Set(x, "t", js::MakeStr(e.t));
+        js::Set(x, "w", js::MakeNum(e.w));
+        js::Set(x, "cid", js::MakeStr(e.cid));
+        wt.arr.push_back(std::move(x));
+    }
+    js::Set(o, "wstabs", std::move(wt));
     return o;
 }
 
@@ -1339,6 +1417,39 @@ bool SnapshotFromJson(const js::Value& v, Snapshot* out) {
         }
     }
     ReadMapFromJson(v, "siteperms", &out->siteperms);
+    if (const js::Value* w = js::Member(v, "workspaces")) {
+        if (w->type == js::Value::Arr) {
+            for (const auto& x : w->arr) {
+                if (x.type != js::Value::Obj) continue;
+                WsInfo e;
+                e.id = js::Str(x, "id");
+                e.name = js::Str(x, "n");
+                e.created = js::Num(x, "w", 0);
+                if (!IsHexId16(e.id) || e.created <= 0) continue;
+                bool dup = false;
+                for (const auto& y : out->workspaces) if (y.id == e.id) { dup = true; break; }
+                if (!dup) out->workspaces.push_back(std::move(e));
+            }
+        }
+    }
+    if (const js::Value* w = js::Member(v, "wstabs")) {
+        if (w->type == js::Value::Arr) {
+            for (const auto& x : w->arr) {
+                if (x.type != js::Value::Obj) continue;
+                WsTab e;
+                e.ws = js::Str(x, "ws");
+                e.u = js::Str(x, "u");
+                e.t = js::Str(x, "t");
+                e.w = js::Num(x, "w", 0);
+                if (!IsHexId16(e.ws) || !IsHttpUrlA(e.u) || e.w <= 0) continue;
+                e.cid = WsTabId(e.ws, e.u);
+                if (e.cid.empty()) continue;
+                bool dup = false;
+                for (const auto& y : out->wstabs) if (y.cid == e.cid) { dup = true; break; }
+                if (!dup) out->wstabs.push_back(std::move(e));
+            }
+        }
+    }
     return true;
 }
 
@@ -1426,6 +1537,54 @@ Snapshot ReadLocalSnapshot(const std::wstring& dataDir, long long pendingCleared
             if (bar == std::string::npos || bar == 0) continue;
             s.siteperms[LowerA(line.substr(0, bar))] = line.substr(bar + 1);
         }
+    }
+    // workspaces.txt: W<TAB>id<TAB>createdMs<TAB>name and T<TAB>wsid<TAB>addedMs<TAB>url<TAB>title.
+    // Both lists come out in the same canonical order Materialize uses (workspaces by created,id;
+    // tabs by added,content id), so snapshot comparisons only see real changes.
+    if (lb::ReadFileUtf8(dataDir + L"\\workspaces.txt", &raw)) {
+        std::set<std::string> wsIds;
+        std::vector<std::string> tabLines;
+        for (const auto& line : SplitLines(raw)) {
+            if (line.size() < 2 || line[1] != '\t') continue;
+            if (line[0] == 'W') {
+                size_t a = line.find('\t', 2);
+                size_t b = a == std::string::npos ? std::string::npos : line.find('\t', a + 1);
+                if (a == std::string::npos || b == std::string::npos) continue;
+                WsInfo e;
+                e.id = line.substr(2, a - 2);
+                e.created = strtoll(line.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
+                e.name = line.substr(b + 1);
+                if (!IsHexId16(e.id) || e.created <= 0 || !wsIds.insert(e.id).second) continue;
+                s.workspaces.push_back(std::move(e));
+            } else if (line[0] == 'T') {
+                tabLines.push_back(line);
+            }
+        }
+        std::sort(s.workspaces.begin(), s.workspaces.end(), [](const WsInfo& a, const WsInfo& b) {
+            if (a.created != b.created) return a.created < b.created;
+            return a.id < b.id;
+        });
+        std::set<std::string> seen;
+        for (const auto& line : tabLines) {
+            size_t a = line.find('\t', 2);
+            size_t b = a == std::string::npos ? std::string::npos : line.find('\t', a + 1);
+            size_t c = b == std::string::npos ? std::string::npos : line.find('\t', b + 1);
+            if (c == std::string::npos) continue;
+            WsTab e;
+            e.ws = line.substr(2, a - 2);
+            e.w = strtoll(line.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
+            e.u = line.substr(b + 1, c - b - 1);
+            e.t = line.substr(c + 1);
+            if (!wsIds.count(e.ws) || !IsHttpUrlA(e.u) || e.w <= 0) continue;
+            e.cid = WsTabId(e.ws, e.u);
+            if (e.cid.empty() || !seen.insert(e.cid).second) continue; // exact duplicates collapse
+            s.wstabs.push_back(std::move(e));
+        }
+        std::sort(s.wstabs.begin(), s.wstabs.end(), [](const WsTab& x, const WsTab& y) {
+            if (x.w != y.w) return x.w < y.w;
+            if (x.cid != y.cid) return x.cid < y.cid;
+            return x.u < y.u;
+        });
     }
     return s;
 }
@@ -1540,6 +1699,25 @@ Snapshot MergeSnapshots(const Snapshot& local, const Snapshot* base, const Snaps
     out.bookmarks = MergeBookmarks(local.bookmarks, hasBase ? base->bookmarks : std::vector<BmEntry>(), remote.bookmarks, hasBase);
     out.pinned = MergePinned(local.pinned, hasBase ? base->pinned : std::vector<std::string>(), remote.pinned, hasBase);
     out.siteperms = MergeMap(local.siteperms, hasBase ? base->siteperms : kEmpty, remote.siteperms, hasBase);
+    // Workspaces: union of both sides. Workspace metadata and tabs are merged by set union so no
+    // distinct workspace or tab from either side is lost; identical ids are kept once.
+    {
+        std::set<std::string> ids;
+        for (const auto& e : local.workspaces) if (ids.insert(e.id).second) out.workspaces.push_back(e);
+        for (const auto& e : remote.workspaces) if (ids.insert(e.id).second) out.workspaces.push_back(e);
+        std::sort(out.workspaces.begin(), out.workspaces.end(), [](const WsInfo& a, const WsInfo& b) {
+            if (a.created != b.created) return a.created < b.created;
+            return a.id < b.id;
+        });
+        std::set<std::string> cids;
+        for (const auto& e : local.wstabs) if (cids.insert(e.cid).second) out.wstabs.push_back(e);
+        for (const auto& e : remote.wstabs) if (cids.insert(e.cid).second) out.wstabs.push_back(e);
+        std::sort(out.wstabs.begin(), out.wstabs.end(), [](const WsTab& a, const WsTab& b) {
+            if (a.w != b.w) return a.w < b.w;
+            if (a.cid != b.cid) return a.cid < b.cid;
+            return a.u < b.u;
+        });
+    }
     return out;
 }
 
@@ -1847,8 +2025,15 @@ const size_t kMaxHistoryLocal = 400;     // what gets written to history.txt (ma
 const long long kHistoryRetentionSec = 90LL * 86400;
 const size_t kCompactAfterChanges = 50;  // more change files than this -> fold into a snapshot
 
-enum RecCol { kColSettings = 0, kColSitePerms = 1, kColBookmarks = 2, kColPinned = 3, kColHistory = 4, kColDels = 5, kColCount = 6 };
-const char* const kColNames[kColCount] = {"settings", "siteperms", "bookmarks", "pinned", "history", "dels"};
+enum RecCol { kColSettings = 0, kColSitePerms = 1, kColBookmarks = 2, kColPinned = 3, kColHistory = 4, kColDels = 5,
+              kColWorkspaces = 6, kColWsTabs = 7, kColCount = 8 };
+const char* const kColNames[kColCount] = {"settings", "siteperms", "bookmarks", "pinned", "history", "dels", "workspaces", "wstabs"};
+
+// Collections whose local file holds the full list, so a record missing locally is a deletion.
+bool IsFullListCol(int c) {
+    return c == kColSettings || c == kColSitePerms || c == kColBookmarks || c == kColPinned ||
+           c == kColWorkspaces || c == kColWsTabs;
+}
 
 struct Rec {
     std::string h;       // HLC of the last change to this record
@@ -1856,10 +2041,11 @@ struct Rec {
     bool x = false;      // outbox flag: changed locally, not uploaded yet (never written to cloud files)
     bool m = false;      // local file is not confirmed to hold this record yet (ApplyMerged may have skipped it)
     std::string v;       // settings value / site permissions
-    std::string u;       // bookmark, pinned tab or history URL
-    std::string n;       // bookmark title
-    std::string t;       // history title
-    long long w = 0;     // history visit time (unix seconds)
+    std::string u;       // bookmark, pinned tab, history or workspace-tab URL
+    std::string n;       // bookmark title / workspace name
+    std::string t;       // history or workspace-tab title
+    long long w = 0;     // history visit time (unix seconds) / workspace created or tab added (unix ms)
+    std::string ws;      // workspace tab: workspace id
     std::string dev;     // history: device that recorded the visit
     std::string target;  // deletion record: history record id (empty = time range [start, end])
     long long start = 0, end = 0;
@@ -2008,6 +2194,15 @@ js::Value RecToJson(const Rec& r, int col, bool cloud) {
         js::Set(o, "t", js::MakeStr(r.t));
         js::Set(o, "w", js::MakeNum(r.w));
         js::Set(o, "dev", js::MakeStr(r.dev));
+    } else if (col == kColWorkspaces) {
+        if (r.d) js::Set(o, "d", js::MakeBool(true));
+        else { js::Set(o, "n", js::MakeStr(r.n)); js::Set(o, "w", js::MakeNum(r.w)); }
+    } else if (col == kColWsTabs) {
+        // Grow-only set: workspace tabs are never tombstoned, so no "d" is ever written for them.
+        js::Set(o, "ws", js::MakeStr(r.ws));
+        js::Set(o, "u", js::MakeStr(r.u));
+        js::Set(o, "t", js::MakeStr(r.t));
+        js::Set(o, "w", js::MakeNum(r.w));
     } else {
         js::Set(o, "target", js::MakeStr(r.target));
         if (r.target.empty()) {
@@ -2040,6 +2235,14 @@ Rec RecFromJson(const js::Value& v, int col) {
         r.w = js::Num(v, "w", 0);
         r.dev = js::Str(v, "dev");
         if (r.t.empty()) r.t = r.u;
+    } else if (col == kColWorkspaces) {
+        r.n = js::Str(v, "n");
+        r.w = js::Num(v, "w", 0);
+    } else if (col == kColWsTabs) {
+        r.ws = js::Str(v, "ws");
+        r.u = js::Str(v, "u");
+        r.t = js::Str(v, "t");
+        r.w = js::Num(v, "w", 0);
     } else {
         r.target = js::Str(v, "target");
         r.start = js::Num(v, "start", 0);
@@ -2329,16 +2532,26 @@ void ApplyRemoteRecords(Meta* m, const Records& remote, long long nowSec) {
     }
 }
 
-// One live record of the four "local file is the full list" collections, compared against the
+// One live record of the "local file is the full list" collections, compared against the
 // local snapshot. Returns false when the record is not (or not yet) present locally.
-bool LocalMatches(const Snapshot& local, int col, const std::string& id, const std::string& v, const std::string& n) {
+bool LocalMatches(const Snapshot& local, int col, const std::string& id, const Rec& r) {
     if (col == kColSettings || col == kColSitePerms) {
         const std::map<std::string, std::string>& src = col == kColSettings ? local.settings : local.siteperms;
         auto it = src.find(id);
-        return it != src.end() && it->second == v;
+        return it != src.end() && it->second == r.v;
     }
     if (col == kColBookmarks) {
-        for (const auto& e : local.bookmarks) if (e.u == id) return e.n == n;
+        for (const auto& e : local.bookmarks) if (e.u == id) return e.n == r.n;
+        return false;
+    }
+    if (col == kColWorkspaces) {
+        for (const auto& e : local.workspaces) if (e.id == id) return e.name == r.n && e.created == r.w;
+        return false;
+    }
+    if (col == kColWsTabs) {
+        std::string cid = WsTabId(r.ws, r.u);
+        if (cid.empty() || cid != id) return false;
+        for (const auto& e : local.wstabs) if (e.cid == id) return e.t == r.t;
         return false;
     }
     for (const auto& u : local.pinned) if (u == id) return true;
@@ -2429,6 +2642,55 @@ void StampLocal(Meta* m, const Snapshot& local, long long pending, long long now
         }
     }
 
+    // Workspaces (id -> name, created ms). Metadata is LWW by HLC. The local file is the full
+    // list, so a workspace that disappeared locally becomes a tombstone; its tab records stay in
+    // the store (hidden while the workspace is not live) because the tab set only ever grows.
+    {
+        auto& col = store.col[kColWorkspaces];
+        std::set<std::string> src;
+        for (const auto& e : local.workspaces) {
+            src.insert(e.id);
+            auto it = col.find(e.id);
+            if (it == col.end()) {
+                Rec r; r.h = NextHlc(m); r.n = e.name; r.w = e.created; r.x = true; col[e.id] = r;
+            } else if (it->second.d) {
+                Rec& r = it->second; r.h = NextHlc(m); r.d = false; r.n = e.name; r.w = e.created; r.x = true; r.m = false;
+            } else if (it->second.n != e.name || it->second.w != e.created) {
+                if (it->second.m && !it->second.x) continue; // local file has not caught up yet
+                Rec& r = it->second; r.h = NextHlc(m); r.n = e.name; r.w = e.created; r.x = true; r.m = false;
+            }
+        }
+        for (auto& kv : col) {
+            Rec& r = kv.second;
+            if (r.d) continue;
+            if (!src.count(kv.first)) {
+                if (r.m && !r.x) continue;
+                r.h = NextHlc(m); r.d = true; r.n.clear(); r.w = 0; r.x = true; r.m = false;
+            }
+        }
+    }
+
+    // Workspace tabs (workspace id + url -> title, added ms): a grow-only union set. Records are
+    // keyed by the content hash of (workspace, url), so a tab saved on two devices is one record
+    // and exact duplicates collapse on their own. New tabs are inserted and a real title may be
+    // refreshed (LWW by HLC), but a tab missing locally is never treated as deleted: closing a tab
+    // or its workspace window leaves the record in the set, and it comes back on the next open.
+    {
+        auto& col = store.col[kColWsTabs];
+        for (const auto& e : local.wstabs) {
+            std::string cid = WsTabId(e.ws, e.u);
+            if (cid.empty()) continue;
+            auto it = col.find(cid);
+            if (it == col.end()) {
+                Rec r; r.h = NextHlc(m); r.ws = e.ws; r.u = e.u; r.t = e.t; r.w = e.w; r.x = true; col[cid] = r;
+            } else if (!it->second.d && it->second.t != e.t) {
+                if (it->second.m && !it->second.x) continue; // merged title has not reached the local file yet
+                if (!WsTitleUseful(e.t, e.u)) continue;      // placeholder titles never replace a saved one
+                Rec& r = it->second; r.h = NextHlc(m); r.ws = e.ws; r.u = e.u; r.t = e.t; r.x = true; r.m = false;
+            }
+        }
+    }
+
     // History: a pending "history cleared" marker newer than every known range deletion becomes
     // one new range deletion record covering [0, marker].
     long long maxEnd = MaxRangeEnd(*m);
@@ -2458,14 +2720,15 @@ void StampLocal(Meta* m, const Snapshot& local, long long pending, long long now
     }
 }
 
-// After all merges: for the four full-list collections, flag every live record whose value the
-// local snapshot does not hold (so the next sync knows an apply has not landed yet).
+// After all merges: for the full-list collections, flag every live record whose value the local
+// snapshot does not hold (so the next sync knows an apply has not landed yet).
 void UpdatePendingApply(Meta* m, const Snapshot& local) {
-    for (int c = kColSettings; c <= kColPinned; ++c) {
+    for (int c = 0; c < kColCount; ++c) {
+        if (!IsFullListCol(c)) continue;
         for (auto& kv : m->recs.col[c]) {
             Rec& r = kv.second;
             if (r.d) { r.m = false; continue; }
-            r.m = !LocalMatches(local, c, kv.first, r.v, r.n);
+            r.m = !LocalMatches(local, c, kv.first, r);
         }
     }
 }
@@ -2563,6 +2826,38 @@ Snapshot Materialize(const Meta& m, long long histCleared) {
     for (size_t i = 0; i < order.size() && i < kMaxPinned; ++i) {
         const Rec& r = m.recs.col[kColPinned].find(order[i].second)->second;
         s.pinned.push_back(r.u.empty() ? order[i].second : r.u);
+    }
+
+    // Workspaces: live metadata only, oldest first (created, id) — the order workspaces.txt uses.
+    for (const auto& kv : m.recs.col[kColWorkspaces]) {
+        const Rec& r = kv.second;
+        if (r.d || !IsHexId16(kv.first) || r.w <= 0) continue;
+        s.workspaces.push_back({kv.first, r.n, r.w});
+    }
+    std::sort(s.workspaces.begin(), s.workspaces.end(), [](const WsInfo& a, const WsInfo& b) {
+        if (a.created != b.created) return a.created < b.created;
+        return a.id < b.id;
+    });
+    // Workspace tabs: live records under a live workspace, one per (workspace, url) content id
+    // (newest HLC wins only if a malformed cloud record reused a tab), ordered by (added, id).
+    {
+        std::set<std::string> liveWs;
+        for (const auto& w : s.workspaces) liveWs.insert(w.id);
+        std::map<std::string, const Rec*> best;
+        for (const auto& kv : m.recs.col[kColWsTabs]) {
+            const Rec& r = kv.second;
+            if (r.d || !liveWs.count(r.ws) || !IsHttpUrlA(r.u) || r.w <= 0) continue;
+            std::string cid = WsTabId(r.ws, r.u);
+            if (cid.empty()) continue;
+            auto it = best.find(cid);
+            if (it == best.end() || r.h > it->second->h) best[cid] = &r;
+        }
+        for (const auto& kv : best) s.wstabs.push_back({kv.second->ws, kv.second->u, kv.second->t, kv.first, kv.second->w});
+        std::sort(s.wstabs.begin(), s.wstabs.end(), [](const WsTab& a, const WsTab& b) {
+            if (a.w != b.w) return a.w < b.w;
+            if (a.cid != b.cid) return a.cid < b.cid;
+            return a.u < b.u;
+        });
     }
 
     const long long maxEnd = MaxRangeEnd(m);
@@ -3063,7 +3358,7 @@ bool DoSignOut(const Config& cfg, const std::wstring& dataDir, State* s, std::st
 // Guest -> account switch: the local (guest) collections are discarded immediately. Device-only
 // settings (wallpapers, downloads folder, pinned extensions) remain in settings.txt.
 void WipeLocalCollections(const std::wstring& dataDir) {
-    const wchar_t* files[] = {L"history.txt", L"bookmarks.txt", L"pinned.txt", L"siteperms.txt", L"cloud_pending.txt"};
+    const wchar_t* files[] = {L"history.txt", L"bookmarks.txt", L"pinned.txt", L"siteperms.txt", L"cloud_pending.txt", L"workspaces.txt"};
     for (const wchar_t* f : files) DeleteFileW((dataDir + L"\\" + f).c_str());
     std::string raw;
     if (lb::ReadFileUtf8(dataDir + L"\\settings.txt", &raw)) {
@@ -3144,7 +3439,7 @@ void ClearPendingSignInNow(const std::wstring& dataDir) { DeleteFileW((dataDir +
 // store live in the data folder; a profile that is set aside lives in profiles\<uid>\ with a
 // small profile.json saying whose it is. Signing back into that account restores it.
 const wchar_t* const kProfileFiles[] = {L"settings.txt", L"history.txt", L"bookmarks.txt", L"pinned.txt",
-                                        L"siteperms.txt", L"cloud_pending.txt", L"sync_meta.json"};
+                                        L"siteperms.txt", L"cloud_pending.txt", L"sync_meta.json", L"workspaces.txt"};
 
 std::wstring ProfileDirFor(const std::wstring& dataDir, const std::string& uid) {
     std::wstring safe;
@@ -3200,7 +3495,8 @@ bool RestoreProfileArchive(const std::wstring& dataDir, const std::string& uid) 
 // True when the data folder holds anything another account could clear, merge or keep.
 bool LocalDataExists(const std::wstring& dataDir) {
     Snapshot snap = ReadLocalSnapshot(dataDir, 0);
-    return !snap.bookmarks.empty() || !snap.history.empty() || !snap.pinned.empty() || !snap.siteperms.empty() || !snap.settings.empty();
+    return !snap.bookmarks.empty() || !snap.history.empty() || !snap.pinned.empty() || !snap.siteperms.empty() || !snap.settings.empty() ||
+           !snap.workspaces.empty() || !snap.wstabs.empty();
 }
 
 bool DoSignInAuth(const Config& cfg, PendingSignIn* p, std::string* message) {
@@ -3472,6 +3768,24 @@ bool DoSignInChoice(const Config& cfg, const std::wstring& dataDir, State* s, in
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+const wchar_t* const kWsFileMutexName = L"Local\\Blake.WorkspacesFile.v1";
+
+// Writes workspaces.txt in the canonical order the reader and Materialize use. Callers hold
+// kWsFileMutexName. Names and titles are flattened to a single TSV field (URLs are validated
+// without control characters when read, merged and written).
+static void WriteWorkspacesFile(const std::wstring& dataDir, const std::vector<WsInfo>& workspaces, const std::vector<WsTab>& tabs) {
+    std::string out;
+    for (const auto& w : workspaces) {
+        if (!IsHexId16(w.id) || w.created <= 0) continue;
+        out += "W\t" + w.id + "\t" + std::to_string(w.created) + "\t" + SanitizeField(w.name) + "\r\n";
+    }
+    for (const auto& t : tabs) {
+        if (!IsHexId16(t.ws) || !IsHttpUrlA(t.u) || t.w <= 0) continue;
+        out += "T\t" + t.ws + "\t" + std::to_string(t.w) + "\t" + t.u + "\t" + SanitizeField(t.t) + "\r\n";
+    }
+    lb::WriteFileUtf8Atomic(dataDir + L"\\workspaces.txt", out);
+}
+
 Config LoadConfig(const std::wstring& dataDir) { return LoadConfigFile(dataDir); }
 
 Status ReadStatus(const std::wstring& dataDir) {
@@ -3632,6 +3946,34 @@ unsigned ApplyMerged(const std::wstring& dataDir, const std::string& localSnapsh
             *skipped = true;
         }
     }
+    // Workspaces and their saved tabs. workspaces.txt is shared with workspace windows (separate
+    // processes) and the app's own union save, so the check and the write both happen under the
+    // workspaces file mutex, against the file as it is right now — not the copy read above. When
+    // the file changed since the sync started, the merged union is not written: the next sync
+    // reads the new tabs, stamps them, and reconciles the whole union again.
+    if (!(atStart.workspaces == merged.workspaces) || !(atStart.wstabs == merged.wstabs)) {
+        HANDLE wmtx = CreateMutexW(nullptr, FALSE, kWsFileMutexName);
+        bool owned = false;
+        if (wmtx) {
+            DWORD wr = WaitForSingleObject(wmtx, 10000);
+            owned = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+        }
+        if (owned) {
+            Snapshot now = ReadLocalSnapshot(dataDir, pending);
+            if (now.workspaces == atStart.workspaces && now.wstabs == atStart.wstabs) {
+                WriteWorkspacesFile(dataDir, merged.workspaces, merged.wstabs);
+                mask |= 32;
+            } else if (skipped) {
+                *skipped = true;
+            }
+        } else if (skipped) {
+            *skipped = true;
+        }
+        if (wmtx) {
+            if (owned) ReleaseMutex(wmtx);
+            CloseHandle(wmtx);
+        }
+    }
     // If the merged "history cleared" marker moved past what is on disk, keep the marker in step
     // so the next sync does not treat the old clear as new.
     if (pending > merged.histCleared && pending == atStart.histCleared) {
@@ -3644,7 +3986,8 @@ unsigned ApplyMerged(const std::wstring& dataDir, const std::string& localSnapsh
     if (!(skipped && *skipped)) {
         Meta m = LoadMeta(dataDir);
         bool any = false;
-        for (int c = kColSettings; c <= kColPinned; ++c) {
+        for (int c = 0; c < kColCount; ++c) {
+            if (!IsFullListCol(c)) continue;
             for (auto& kv : m.recs.col[c]) {
                 if (kv.second.m) { kv.second.m = false; any = true; }
             }

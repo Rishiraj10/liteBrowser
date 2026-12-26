@@ -62,6 +62,7 @@ blocking (`shieldscore.dll`) and wallpaper slideshows (`wallscore.dll`).
 - **Incognito.** Incognito windows use their own WebView2 environment and a
   temporary user-data folder (`%TEMP%\Blake-Incognito-<pid>`), never read or write
   cloud sync state, and drop their data when the last incognito window closes.
+- **Workspace windows.** Each workspace opens in its own process (`Blake.exe --workspace=<id>`, window title `Blake Workspace — <name>`, same `LiteBrowser.MainWindow.V2` class). The main window's Workspaces popup (`#btnWorkspaces`, a round button after the profile icon) creates workspaces and asks the app to launch one; `LaunchWorkspaceWindow` looks for an existing window with that title first (`FindWindowW`), restores it and brings it to the front, so there is one window per workspace. A workspace window never touches `session.txt`, closes immediately without a prompt, and opens whatever the Workspaces popup's own saved tab set (`workspaces.txt`) holds for it, adding one New Tab when the set is empty.
 - **Containers.** Each container is a named WebView2 profile inside the same
   user-data folder, which isolates cookies and site data from other containers and
   from the default profile. Closing the last tab of a container clears its data.
@@ -146,6 +147,7 @@ The Shields pipeline is split between the WebView2 host and the Rust core:
 - **Encryption:** each cloud file is an AES-256-GCM envelope with a fresh nonce.
   The random account key is wrapped with a key derived from the signed-in Google
   account (PBKDF2-HMAC-SHA256) and stored in `blake-key.json`.
+- **Workspaces:** workspace metadata and their saved tabs are additive columns (`workspaces`, `wstabs`) in the same schema-1 record files, written by `cloud_sync.cpp` and applied to `workspaces.txt` by `ApplyMerged` (bit 32 in its change mask; the check-and-write runs under the workspaces file mutex and is skipped when the file changed since the sync started, so a tab saved by a workspace window mid-sync is never overwritten — the next sync reconciles the whole union again).
 - **Profiles:** switching accounts while local data exists asks whether to clear,
   merge, or keep both separated; archived profiles live under `<data>\profiles\<uid>\`.
 - Full behaviour, setup steps and troubleshooting: [CLOUD_SYNC.md](CLOUD_SYNC.md).
@@ -174,6 +176,7 @@ Default `%LOCALAPPDATA%\LiteBrowser` (`LB_DATA_DIR` overrides):
 | --- | --- | --- |
 | `settings.txt` | host | Core settings (layout, theme, startup, search, downloads, ...) |
 | `bookmarks.txt`, `shortcuts.txt`, `history.txt`, `session.txt`, `pinned.txt`, `siteperms.txt`, `downloads.txt`, `containers.txt` | host | Collections and state |
+| `workspaces.txt` | host | Named workspaces (`W<TAB>id<TAB>createdMs<TAB>name`) and their saved tabs (`T<TAB>wsid<TAB>addedMs<TAB>url<TAB>title`), CRLF. Shared by every process: all read-modify-write access runs under the named mutex `Local\Blake.WorkspacesFile.v1` (`cloud::kWsFileMutexName`); writes are atomic |
 | `ui\*.html` | generated | Pages written from `web_ui.h` on launch |
 | `extensions\`, `extensions-state.txt` | host | Userscripts and toggles |
 | `chrome_extensions\`, `chrome-extensions.txt` | host | Installed Chrome extensions |

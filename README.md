@@ -219,6 +219,18 @@ Normal use needs no environment variables. For testing:
 - Incognito windows use a temporary profile that saves no history.
 - Multiple windows share the same profile; session restore on startup.
 
+**Workspaces**
+- The round briefcase button beside the profile icon opens the Workspaces popup.
+  Create named workspaces with `+`, then pick one to open its own window. A
+  workspace window keeps its own tab set in `workspaces.txt`: every page opened
+  there is added to the set, closing a tab or the window never removes a saved
+  page, and reopening the workspace restores the whole set in order. Workspace
+  windows leave the normal session alone and close without a prompt.
+- With Blake Cloud Service, workspace tabs are reconciled across devices as a set
+  union: every distinct page from every device and session is kept once, exact
+  duplicates collapse, and reopening a workspace shows the combined set. See
+  [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md).
+
 **Appearance**
 - Compact, Dynamic, Classic and Vertical layouts, rounded page frame, frameless
   mode with independently auto-hiding top bar and sidebar.
@@ -262,9 +274,9 @@ Normal use needs no environment variables. For testing:
 
 **Blake Cloud Service** (Google Sign in works out of the box; syncing is optional)
 - Sign in with Google to sync settings, appearance, history, bookmarks, pinned
-  tabs and site permissions across devices. The cloud copy is encrypted
-  automatically. Downloads, extensions, wallpapers, open tabs and passwords never
-  leave the device.
+  tabs, site permissions and the tab sets saved in Workspaces across devices. The
+  cloud copy is encrypted automatically. Downloads, extensions, wallpapers,
+  ordinary open tabs (outside workspaces) and passwords never leave the device.
 - Accounts show the Google name and picture only, never the email address.
 - The Blake Cloud Service app identity is built in, so **Sign in** appears on every
   fresh install without any setup. To use your own Firebase / Google project
@@ -309,7 +321,7 @@ and cloud setup continue to work.
 
 | Path | Contents |
 | --- | --- |
-| `settings.txt`, `bookmarks.txt`, `shortcuts.txt`, `history.txt`, `session.txt`, `pinned.txt`, `siteperms.txt`, `downloads.txt` | Profile data |
+| `settings.txt`, `bookmarks.txt`, `shortcuts.txt`, `history.txt`, `session.txt`, `pinned.txt`, `siteperms.txt`, `downloads.txt`, `workspaces.txt` | Profile data (`workspaces.txt` holds named workspaces and their saved tabs) |
 | `ui\`, `themes\`, `wallpapers` files, `view-source.html` | Generated UI pages and wallpapers |
 | `extensions\` | Userscripts (`*.user.js`) and their state |
 | `chrome_extensions\` | Installed Chrome extensions |

@@ -60,6 +60,11 @@ body.layout-classic #bar,body.fullscreen #bar{padding-right:6px}
 .ic svg{width:15px;height:15px;display:block}
 .ic.on{background:rgba(var(--accent-rgb),.18);color:var(--ring)}
 #btnProfile.has-avatar{padding:0}
+#btnWorkspaces{width:26px;height:26px;border-radius:50%;border:1px solid rgba(var(--line-rgb),.7);padding:0}
+#btnWorkspaces:hover{border-color:rgba(var(--line-rgb),.95);color:var(--text)}
+#btnWorkspaces.active{background:rgba(var(--accent-rgb),.18);border-color:rgba(var(--accent2-rgb),.75);color:var(--ring)}
+#btnWorkspaces svg{width:15px;height:15px}
+body.incognito #btnWorkspaces,body.ws-window #btnWorkspaces{display:none!important}
 .pavatar{position:relative;width:21px;height:21px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent2));color:var(--ink);font-size:10.5px;font-weight:700;line-height:1;overflow:hidden;flex:0 0 auto}
 .pavatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 #btnHome,#btnCollapseTabs,.extra-btn{display:none}
@@ -256,6 +261,7 @@ body.loading:not(.addr-progress) #progressBar{animation:slide 1.05s linear infin
       <div id="pinnedExts"></div>
       <button id="btnExt" class="ic" title="Extensions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path transform="translate(-1 2.5)" d="M19.5 11.5h-2a2 2 0 1 1 0-4h2v-2a1.5 1.5 0 0 0-1.5-1.5h-3a2 2 0 1 0-4 0h-3A1.5 1.5 0 0 0 6.5 5.5v3a2 2 0 1 1 0 4v3A1.5 1.5 0 0 0 8 17h3a2 2 0 1 1 4 0h3a1.5 1.5 0 0 0 1.5-1.5v-4Z"/></svg></button>
       <button id="btnProfile" class="ic" title="Profile &amp; Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9.5" r="3"/><path d="M6.6 18.4c1.2-2.2 3.1-3.4 5.4-3.4s4.2 1.2 5.4 3.4"/></svg></button>
+      <button id="btnWorkspaces" class="ic" title="Workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.9 15.2h8.4V5.7A1.7 1.7 0 0 0 19.6 4h-5a1.7 1.7 0 0 0-1.7 1.7z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path fill-rule="evenodd" fill="currentColor" d="M3.9 17.9h16.2c.9 0 1.6.7 1.6 1.6 0 1.4-1.1 2.5-2.5 2.5H4.8c-1.4 0-2.5-1.1-2.5-2.5 0-.9.7-1.6 1.6-1.6zM10.2 17.9h3.6v1a1 1 0 0 1-1 1h-1.6a1 1 0 0 1-1-1z"/><path d="M4.9 6.6V5.3A1.9 1.9 0 0 1 6.8 3.4h.9a1.9 1.9 0 0 1 1.9 1.9v1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path fill-rule="evenodd" fill="currentColor" d="M3.8 6.6h6.9a2 2 0 0 1 2 2v4.3a2 2 0 0 1-2 2H3.8a2 2 0 0 1-2-2V8.6a2 2 0 0 1 2-2zM4.3 9.5h1.6v2.2H4.3zM8.8 9.5h1.6v2.2H8.8z"/></svg></button>
       <button id="btnDl" class="ic" title="Downloads (Ctrl+J)"><svg class="dl-ring" viewBox="0 0 24 24"><circle class="dl-track" cx="12" cy="12" r="9.5"/><circle id="dlProgArc" class="dl-prog" cx="12" cy="12" r="9.5"/></svg><svg class="dl-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 11.5 4.5 4.5 4.5-4.5"/><path d="M5 19.5h14"/></svg><svg class="dl-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5 9.5-9.5"/></svg></button>
       <button id="btnMenu" class="ic" title="Customize and control Blake"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5.5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="18.5" r="1.5"/></svg></button>
     </div>
@@ -1007,6 +1013,7 @@ function applyBody(){
   if(state.incognito)cls.push('incognito');
   if(state.fullscreen)cls.push('fullscreen');
   if(state.topHidden)cls.push('top-hidden');
+  if(state.workspaceId)cls.push('ws-window');
   if(b.classList.contains('loading'))cls.push('loading');
   if(b.classList.contains('tab-dragging'))cls.push('tab-dragging');
   const clsStr=cls.join(' ');
@@ -1022,7 +1029,7 @@ function applyBody(){
   const exMap={split:$('#btnSplit'),bookmarks:$('#btnBm'),history:$('#btnHist'),deldata:$('#btnDelData'),incognito:$('#btnIncog'),print:$('#btnPrint'),copyurl:$('#btnCopyUrl')};
   Object.keys(exMap).forEach(k=>{if(exMap[k])setDisp(exMap[k],extra.has(k)?'grid':'none');});
   const spBtn=$('#btnSplit');if(spBtn)spBtn.classList.toggle('on',!!state.splitOtherId);
-  const rt=$('.tb-right'),mb=$('#btnDl')||$('#btnMenu');
+  const rt=$('.tb-right'),wsBtn=$('#btnWorkspaces'),mb=wsBtn||$('#btnDl')||$('#btnMenu');
   if(rt&&mb){
     const ord=String(settings.toolbar_order||'shield|ext|profile').split('|').map(x=>x.trim()).filter(Boolean);
     let ref=mb;
@@ -1036,6 +1043,7 @@ function applyBody(){
   const mbtn=$('#btnMenu');if(mbtn)mbtn.classList.toggle('active',!!state.menuOpen);
   const eb=$('#btnExt');if(eb)eb.classList.toggle('active',!!state.extPopOpen);
   const db=$('#btnDl');if(db)db.classList.toggle('active',!!state.dlPopOpen);
+  const wsb=$('#btnWorkspaces');if(wsb)wsb.classList.toggle('active',!!state.wsPopOpen);
   const ai=$('#addrIcon');if(ai)ai.classList.toggle('active',!!state.sitepopOpen);
   const wmax=$('#btnWinMax');
   if(wmax){
@@ -1433,6 +1441,7 @@ $('#btnNewTab2').onclick=()=>send('newtab');
 $('#btnShield').onclick=()=>send('shieldpanel');
 $('#btnExt').onclick=e=>{e.stopPropagation();send('toggleextpop');};
 $('#btnProfile').onclick=()=>send('opensettings profiles');
+$('#btnWorkspaces').onclick=e=>{e.stopPropagation();if(!state.workspacesEnabled)return;const r=$('#btnWorkspaces').getBoundingClientRect();send('togglewspop '+Math.max(6,Math.round(window.innerWidth-r.right)));};
 $('#btnDl').onclick=e=>{e.stopPropagation();const r=$('#btnDl').getBoundingClientRect();send('toggledlpop '+Math.max(6,Math.round(window.innerWidth-r.right)));};
 $('#btnMenu').onclick=e=>{e.stopPropagation();send('togglemenu');};
 $('#btnWinMin').onclick=()=>send('winmin');
@@ -7120,6 +7129,23 @@ button:focus,button:focus-visible{outline:none}
 .sp-empty{padding:8px 2px 10px;font-size:11.5px;color:var(--dim)}
 .sp-note{margin:8px 0 0;font-size:10.5px;line-height:1.45;color:var(--dim)}
 
+.ws-form{display:flex;align-items:center;gap:5px;padding:1px 6px 6px 8px}
+.ws-inp{flex:1;min-width:0;height:28px;padding:0 8px;border-radius:6px;border:1px solid rgba(var(--line-rgb),.5);background:rgba(var(--hover-rgb),calc(.8*var(--hover-a)));color:var(--text);font:inherit;font-size:12px;outline:none;user-select:text;-webkit-user-select:text}
+.ws-inp::placeholder{color:var(--dim)}
+.ws-inp:focus{border-color:rgba(var(--accent2-rgb),.8);background:var(--hover)}
+.ws-add{flex:0 0 auto;height:28px;padding:0 11px;border-radius:6px;background:var(--accent);color:var(--ink);font-size:11.5px;font-weight:600;transition:filter .1s,transform .1s}
+.ws-add:hover{filter:brightness(1.07)}
+.ws-add:active{transform:scale(.96)}
+.ws-err{padding:1px 12px 7px;font-size:11px;line-height:1.35;color:var(--danger)}
+.ws-ic{background:transparent!important;color:var(--accent)}
+.ws-ic svg{width:17px;height:17px;display:block}
+.ws-cnt{flex:0 0 auto;font-size:10.5px;color:var(--muted);background:var(--hover);border-radius:99px;padding:1px 6px;margin-left:2px}
+.ws-chev{flex:0 0 auto;width:13px;height:13px;display:grid;place-items:center;color:var(--dim);opacity:.75;transition:opacity .1s,color .1s,transform .1s}
+.ws-chev svg{width:12px;height:12px;display:block}
+.erow:hover .ws-chev{opacity:1;color:var(--text);transform:translateX(1px)}
+.ws-hint{padding:0 12px 8px;font-size:11px;line-height:1.4;color:var(--muted)}
+.eib.on{background:rgba(var(--accent-rgb),.18);color:var(--ring)}
+
 .it,.dl-row,.erow,.dot,.rm,.dl-bar,.lcard .radio,.rrow .radio{transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease),transform var(--dur) var(--ease),opacity var(--dur-med) var(--ease),filter var(--dur-med) var(--ease)}
 </style></head>
 <body>
@@ -7731,6 +7757,8 @@ const SPKSVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-
 const MUTESVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m22 9-6 6M16 9l6 6"/></svg>';
 let state={history:[],bookmarks:[],downloads:[],tabs:[],settings:{}};
 let curKey='',curTabId=0,curExtId='',curDlSig='',spView='';
+// Workspaces popup: inline "new workspace" form state (kept across state re-renders so typing is never lost).
+let wsAdding=false,wsDraft='',wsFocusNext=false,wsComposing=false,wsStale=false,wsPending=false,wsKnown=new Set();
 function fmtBytes(n){n=+n||0;if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';if(n<1073741824)return (n/1048576).toFixed(1)+' MB';return (n/1073741824).toFixed(2)+' GB';}
 function dlRelTime(ts){if(!ts)return '';const d=Math.max(0,Math.floor(Date.now()/1000-ts));if(d<60)return 'just now';if(d<3600)return Math.floor(d/60)+'m ago';if(d<86400)return Math.floor(d/3600)+'h ago';return new Date(ts*1000).toLocaleDateString();}
 function dlMetaStr(d){
@@ -7800,6 +7828,7 @@ function favBtn(title,url,key,onClick){
   return b;
 }
 function render(){
+  const wsHadFocus=!!(document.activeElement&&document.activeElement.id==='wsName');
   const host=$('#sub');host.textContent='';
   const st=state.settings||{};
   document.body.className=state.incognito?'incognito':'';
@@ -8126,6 +8155,56 @@ if(st.containers&&!isInternal){ host.appendChild(iconBtn(BLANK,'Open in new cont
       host.appendChild(spRow(IC_COOKIE,'Cookies and site data','arrow',()=>{spView='cookies';render();}));
       host.appendChild(spRow(IC_GEAR,'Site settings','ext',()=>send('sitepop_settings')));
     }
+  }else if(curKey==='wspop'){
+    const IC_WSROW='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.9 15.2h8.4V5.7A1.7 1.7 0 0 0 19.6 4h-5a1.7 1.7 0 0 0-1.7 1.7z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path fill-rule="evenodd" fill="currentColor" d="M3.9 17.9h16.2c.9 0 1.6.7 1.6 1.6 0 1.4-1.1 2.5-2.5 2.5H4.8c-1.4 0-2.5-1.1-2.5-2.5 0-.9.7-1.6 1.6-1.6zM10.2 17.9h3.6v1a1 1 0 0 1-1 1h-1.6a1 1 0 0 1-1-1z"/><path d="M4.9 6.6V5.3A1.9 1.9 0 0 1 6.8 3.4h.9a1.9 1.9 0 0 1 1.9 1.9v1.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path fill-rule="evenodd" fill="currentColor" d="M3.8 6.6h6.9a2 2 0 0 1 2 2v4.3a2 2 0 0 1-2 2H3.8a2 2 0 0 1-2-2V8.6a2 2 0 0 1 2-2zM4.3 9.5h1.6v2.2H4.3zM8.8 9.5h1.6v2.2H8.8z"/></svg>';
+    const IC_ADD='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+    const IC_XW='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+    const IC_CHEV='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 6 6 6-6 6"/></svg>';
+    const list=state.workspaces||[];
+    const err=String(state.wsError||'');
+    // A new workspace id appearing after a submit means creation worked: close the form. A
+    // wsError instead keeps the form and the draft so the name can be corrected (e.g. duplicates).
+    if(wsAdding&&wsPending){if(list.some(w=>!wsKnown.has(w.id))){wsAdding=false;wsDraft='';wsPending=false;wsKnown=new Set();}else if(err)wsPending=false;}
+    const wantFocus=wsFocusNext||wsHadFocus;wsFocusNext=false;
+    const hdr=mk('div','ehdr');
+    hdr.appendChild(mk('span','ehdr-t','Workspaces'));
+    const ab=document.createElement('button');ab.className='eib'+(wsAdding?' on':'');ab.title=wsAdding?'Cancel':'New workspace';ab.innerHTML=wsAdding?IC_XW:IC_ADD;
+    ab.onclick=e=>{e.stopPropagation();wsAdding=!wsAdding;if(wsAdding)wsFocusNext=true;else{wsDraft='';if(state.wsError)send('wsclearerr');}render();};
+    hdr.appendChild(ab);host.appendChild(hdr);
+    if(wsAdding){
+      const form=mk('div','ws-form');
+      const inp=document.createElement('input');inp.id='wsName';inp.className='ws-inp';inp.type='text';inp.placeholder='Workspace name';inp.maxLength=48;inp.spellcheck=false;inp.autocomplete='off';inp.value=wsDraft;
+      const submit=()=>{const v=wsDraft.trim();wsKnown=new Set(list.map(w=>w.id));wsPending=true;send('wscreate '+v);};
+      inp.addEventListener('input',()=>{wsDraft=inp.value;if(state.wsError)send('wsclearerr');});
+      inp.addEventListener('compositionstart',()=>{wsComposing=true;});
+      inp.addEventListener('compositionend',()=>{wsComposing=false;wsDraft=inp.value;if(wsStale){wsStale=false;render();}});
+      inp.addEventListener('keydown',e=>{
+        e.stopPropagation();
+        if(e.isComposing||e.keyCode===229)return;
+        if(e.key==='Enter'){e.preventDefault();submit();}
+        else if(e.key==='Escape'){e.preventDefault();wsAdding=false;wsDraft='';send('hidemenu');}
+      });
+      const ok=document.createElement('button');ok.className='ws-add';ok.textContent='Add';ok.title='Create workspace (Enter)';
+      ok.onclick=e=>{e.stopPropagation();submit();};
+      form.append(inp,ok);host.appendChild(form);
+      if(wantFocus){try{inp.focus();inp.setSelectionRange(inp.value.length,inp.value.length);}catch(_e){}}
+    }
+    if(err)host.appendChild(mk('div','ws-err',err));
+    if(list.length){
+      list.forEach(w=>{
+        const row=mk('div','erow');
+        const main=document.createElement('button');main.className='erow-main';main.title='Open '+String(w.name||'');
+        const ic=mk('span','erow-ic ws-ic');ic.innerHTML=IC_WSROW;
+        const cnt=+w.tabs||0;
+        main.append(ic,mk('span','erow-nm',String(w.name||'')),mk('span','ws-cnt',cnt===1?'1 tab':cnt+' tabs'));
+        const chev=mk('span','ws-chev');chev.innerHTML=IC_CHEV;main.appendChild(chev);
+        main.onclick=e=>{e.stopPropagation();send('wsopen '+w.id);};
+        row.appendChild(main);host.appendChild(row);
+      });
+    }else{
+      host.appendChild(mk('div','empty','No workspaces yet'));
+      host.appendChild(mk('div','ws-hint','Use + to create a workspace. Each one keeps its own set of tabs in a separate window.'));
+    }
   }else if(curKey==='extpop'){
     const IC_STORE='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>';
     const IC_X='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
@@ -8218,8 +8297,8 @@ if(st.containers&&!isInternal){ host.appendChild(iconBtn(BLANK,'Open in new cont
       x.style.width=prev;
       if(rw>mw)mw=rw;
     });
-    const minW=curKey==='sitepop'?300:(curKey==='dlpop'?310:(curKey==='downloads'?268:(curKey==='extpop'?264:(curKey==='extctx'?224:(curKey==='tabctx'?200:176)))));
-    const maxW=curKey==='sitepop'?340:((curKey==='dlpop'||curKey==='downloads')?332:((curKey==='extpop'||curKey==='extctx')?296:300));
+    const minW=curKey==='sitepop'?300:(curKey==='wspop'?244:(curKey==='dlpop'?310:(curKey==='downloads'?268:(curKey==='extpop'?264:(curKey==='extctx'?224:(curKey==='tabctx'?200:176))))));
+    const maxW=curKey==='sitepop'?340:((curKey==='wspop'||curKey==='dlpop'||curKey==='downloads')?340:((curKey==='extpop'||curKey==='extctx')?296:300));
     const w=Math.min(maxW,Math.max(minW,Math.ceil(mw)+10));
     const h=Math.min((curKey==='tabctx'||curKey==='dlpop'||curKey==='sitepop')?560:480,Math.max(32,Math.ceil(host.getBoundingClientRect().height||host.scrollHeight)));
     send('subsize '+w+' '+h);
@@ -8234,8 +8313,8 @@ window.addEventListener('keydown',e=>{
   else if(e.key==='Enter'&&kbIdx>=0&&items[kbIdx]){items[kbIdx].click();e.preventDefault();}
 });
 if(window.chrome&&chrome.webview){chrome.webview.addEventListener('message',ev=>{const m=ev.data;if(!m)return;
-  if(m.type==='state'){state=m;if((curKey==='dlpop'||curKey==='downloads')&&updateDlLive())return;if(curKey)render();}
-  else if(m.type==='showsub'){kbIdx=-1;curDlSig='';spView='';curKey=m.key||'';if(m.tabId!==undefined)curTabId=+m.tabId||0;render();}
+  if(m.type==='state'){state=m;if(curKey==='wspop'&&wsComposing){wsStale=true;return;}if((curKey==='dlpop'||curKey==='downloads')&&updateDlLive())return;if(curKey)render();}
+  else if(m.type==='showsub'){kbIdx=-1;curDlSig='';spView='';wsAdding=false;wsDraft='';wsFocusNext=false;wsComposing=false;wsStale=false;wsPending=false;wsKnown=new Set();curKey=m.key||'';if(m.tabId!==undefined)curTabId=+m.tabId||0;render();}
 });}
 window.addEventListener('wheel',e=>{if(e.ctrlKey||e.metaKey)e.preventDefault();},{passive:false});
 send('subready');

@@ -5439,6 +5439,187 @@ struct DownloadItem {
     EventRegistrationToken t_state{};
 };
 
+// ---------------------------------------------------------------------------
+// Workspaces: named sets of tabs that live in their own window. The saved tabs form a grow-only
+// union set (workspace id + URL): closing a tab or the workspace window never removes a saved
+// tab, and cloud sync reconciles the set across devices by union. Stored in data\workspaces.txt
+// as "W<TAB>id<TAB>createdMs<TAB>name" and "T<TAB>wsid<TAB>addedMs<TAB>url<TAB>title".
+// ---------------------------------------------------------------------------
+struct WorkspaceInfo {
+    std::wstring id, name;
+    long long created = 0;
+};
+struct WorkspaceTabRec {
+    std::wstring ws, url, title;
+    long long added = 0;
+};
+
+const wchar_t kWorkspacesMutexName[] = L"Local\\Blake.WorkspacesFile.v1"; // = cloud::kWsFileMutexName
+const wchar_t kWsWindowTitlePrefix[] = L"Blake Workspace \u2014 ";
+
+// Data folder used by the new process (also needed before App::OnCreate to build the window title).
+std::wstring ResolveAppDataDir() {
+    wchar_t ov[MAX_PATH] = {};
+    DWORD on = GetEnvironmentVariableW(L"LB_DATA_DIR", ov, MAX_PATH);
+    if (on > 0 && on < MAX_PATH) return ov;
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : std::wstring(L".");
+    return base + L"\\LiteBrowser";
+}
+
+bool IsWsHexId(const std::wstring& s) {
+    if (s.size() != 16) return false;
+    for (wchar_t c : s) if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    return true;
+}
+
+std::wstring WsCleanField(std::wstring s) {
+    for (auto& c : s) if (c == L'\t' || c == L'\r' || c == L'\n' || c == L'\0') c = L' ';
+    return Trim(s);
+}
+
+long long WsNowMs() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u{};
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (long long)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+std::wstring WsNewId() { // 16 lowercase hex characters
+    static unsigned long long ctr = 0;
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    unsigned long long v = (unsigned long long)q.QuadPart ^ ((unsigned long long)GetTickCount64() << 21) ^
+                           (++ctr * 0x9E3779B97F4A7C15ULL) ^ ((unsigned long long)GetCurrentProcessId() << 40) ^
+                           ((unsigned long long)GetCurrentThreadId() << 13);
+    v ^= v >> 33; v *= 0xFF51AFD7ED558CCDULL; v ^= v >> 33; v *= 0xC4CEB9FE1A85EC53ULL; v ^= v >> 33;
+    wchar_t buf[24]{};
+    swprintf(buf, 24, L"%016llx", v);
+    return buf;
+}
+
+// Cross-process lock held around every read-modify-write of workspaces.txt (main window, workspace
+// windows, and the sync worker's apply step), so concurrent saves can never drop a tab.
+struct WsFileLock {
+    HANDLE h = nullptr;
+    bool owned = false;
+    WsFileLock() {
+        h = CreateMutexW(nullptr, FALSE, kWorkspacesMutexName);
+        if (h) {
+            DWORD w = WaitForSingleObject(h, 10000);
+            owned = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
+    }
+    ~WsFileLock() {
+        if (h) {
+            if (owned) ReleaseMutex(h);
+            CloseHandle(h);
+        }
+    }
+    bool ok() const { return owned; }
+    WsFileLock(const WsFileLock&) = delete;
+    WsFileLock& operator=(const WsFileLock&) = delete;
+};
+
+// Reads workspaces.txt in file order. Exact duplicates (same workspace id; same workspace + URL)
+// collapse to the first entry, and tabs of unknown workspaces or non-http(s) URLs are ignored.
+void ReadWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo>* workspaces, std::vector<WorkspaceTabRec>* tabs) {
+    workspaces->clear();
+    tabs->clear();
+    std::string raw;
+    if (!lb::ReadFileUtf8(dataDir + L"\\workspaces.txt", &raw)) return;
+    std::wstring text = lb::Utf8ToWide(raw);
+    std::vector<std::wstring> tabLines;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+        pos = nl == std::wstring::npos ? text.size() : nl + 1;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line.size() < 2 || line[1] != L'\t') continue;
+        if (line[0] == L'W') {
+            size_t a = line.find(L'\t', 2);
+            size_t b = a == std::wstring::npos ? std::wstring::npos : line.find(L'\t', a + 1);
+            if (a == std::wstring::npos || b == std::wstring::npos) continue;
+            WorkspaceInfo w;
+            w.id = line.substr(2, a - 2);
+            w.created = _wtoi64(line.substr(a + 1, b - a - 1).c_str());
+            w.name = line.substr(b + 1);
+            if (!IsWsHexId(w.id) || w.created <= 0) continue;
+            bool dup = false;
+            for (const auto& x : *workspaces) if (x.id == w.id) { dup = true; break; }
+            if (!dup) workspaces->push_back(std::move(w));
+        } else if (line[0] == L'T') {
+            tabLines.push_back(line);
+        }
+    }
+    for (const auto& line : tabLines) {
+        size_t a = line.find(L'\t', 2);
+        size_t b = a == std::wstring::npos ? std::wstring::npos : line.find(L'\t', a + 1);
+        size_t c = b == std::wstring::npos ? std::wstring::npos : line.find(L'\t', b + 1);
+        if (c == std::wstring::npos) continue;
+        WorkspaceTabRec t;
+        t.ws = line.substr(2, a - 2);
+        t.added = _wtoi64(line.substr(a + 1, b - a - 1).c_str());
+        t.url = line.substr(b + 1, c - b - 1);
+        t.title = line.substr(c + 1);
+        if (t.added <= 0 || !IsHttpUrlText(t.url)) continue;
+        bool known = false;
+        for (const auto& w : *workspaces) if (w.id == t.ws) { known = true; break; }
+        if (!known) continue;
+        bool dup = false;
+        for (const auto& x : *tabs) if (x.ws == t.ws && x.url == t.url) { dup = true; break; }
+        if (!dup) tabs->push_back(std::move(t));
+    }
+}
+
+// Canonical file order: workspaces by (created, id), tabs by (added, workspace, url). Callers hold
+// WsFileLock.
+void WriteWorkspacesFile(const std::wstring& dataDir, std::vector<WorkspaceInfo> workspaces, std::vector<WorkspaceTabRec> tabs) {
+    std::sort(workspaces.begin(), workspaces.end(), [](const WorkspaceInfo& a, const WorkspaceInfo& b) {
+        if (a.created != b.created) return a.created < b.created;
+        return a.id < b.id;
+    });
+    std::sort(tabs.begin(), tabs.end(), [](const WorkspaceTabRec& a, const WorkspaceTabRec& b) {
+        if (a.added != b.added) return a.added < b.added;
+        if (a.ws != b.ws) return a.ws < b.ws;
+        return a.url < b.url;
+    });
+    std::string out;
+    for (const auto& w : workspaces) {
+        if (!IsWsHexId(w.id) || w.created <= 0) continue;
+        out += "W\t" + lb::WideToUtf8(w.id) + "\t" + std::to_string(w.created) + "\t" + lb::WideToUtf8(WsCleanField(w.name)) + "\r\n";
+    }
+    for (const auto& t : tabs) {
+        if (!IsHttpUrlText(t.url)) continue;
+        out += "T\t" + lb::WideToUtf8(t.ws) + "\t" + std::to_string(t.added) + "\t" + lb::WideToUtf8(t.url) + "\t" +
+               lb::WideToUtf8(WsCleanField(t.title)) + "\r\n";
+    }
+    lb::WriteFileUtf8Atomic(dataDir + L"\\workspaces.txt", out);
+}
+
+// Name shown in the title of a workspace window (read straight from the file, before App exists).
+std::wstring WorkspaceTitleForId(const std::wstring& dataDir, const std::wstring& id) {
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> tabs;
+    ReadWorkspacesFile(dataDir, &ws, &tabs);
+    for (const auto& w : ws) if (w.id == id) return std::wstring(kWsWindowTitlePrefix) + w.name;
+    return std::wstring();
+}
+
+// Parses "--workspace=<16 hex>" from the command line (empty when absent or malformed).
+std::wstring ExtractWorkspaceArg(const std::wstring& cmdline) {
+    size_t k = cmdline.find(L"--workspace=");
+    if (k == std::wstring::npos) return std::wstring();
+    std::wstring id = cmdline.substr(k + 12);
+    size_t sp = id.find_first_of(L" \"");
+    if (sp != std::wstring::npos) id.resize(sp);
+    return IsWsHexId(id) ? id : std::wstring();
+}
+
 class App {
 public:
     App(HINSTANCE hi, std::wstring initial) : hinst_(hi), initial_raw_(std::move(initial)) {}
@@ -5506,6 +5687,15 @@ public:
     ULONGLONG last_extpop_hide_tick_ = 0;
     ULONGLONG last_dlpop_hide_tick_ = 0;
     ULONGLONG last_sitepop_hide_tick_ = 0;
+    // Workspaces: this window is a workspace window when workspace_id_ is set; workspaces_ and
+    // workspace_tabs_ mirror workspaces.txt for the popup list.
+    std::wstring workspace_id_, workspace_name_;
+    std::vector<WorkspaceInfo> workspaces_;
+    std::vector<WorkspaceTabRec> workspace_tabs_;
+    bool wspop_mode_ = false;
+    int wspop_right_off_ = 190;
+    ULONGLONG last_wspop_hide_tick_ = 0;
+    std::wstring wspop_error_;
     // --- Site-controls popup data (real cookies + TLS certificate for the inspected site) ---
     struct SitePopCookie {
         std::wstring name, domain;
@@ -5901,6 +6091,17 @@ public:
     void ToggleDownloadsPopup(int right_off = -1);
     void ShowSiteControlsPopup(int left_px);
     void ToggleSiteControlsPopup(int left_px);
+    // Workspaces: popup (list + create + open), workspace data and workspace-window behaviour.
+    void ShowWorkspacesPopup(int right_off = -1);
+    void ToggleWorkspacesPopup(int right_off = -1);
+    void LaunchWorkspaceWindow(const std::wstring& id);
+    void LoadWorkspaces();
+    WorkspaceInfo* FindWorkspace(const std::wstring& id);
+    bool CreateWorkspace(const std::wstring& raw_name, std::wstring* error);
+    void WorkspaceNoteTab(const std::wstring& url, const std::wstring& title);
+    void WorkspaceSaveTabs();
+    void WorkspaceOpenMissingTabs();
+    int WorkspaceTabCount(const std::wstring& id) const;
 
     // page tools / programmer features
     bool IsBookmarked(const std::wstring& url) const;
@@ -8571,6 +8772,12 @@ void App::SyncEnginePerms() {
 // ---------------------------------------------------------------------------
 void App::RequestCloseWindow() {
     if (shutting_down_ || !hwnd_) return;
+    // A workspace window closes straight away: its tabs are kept in the workspace's saved set, so
+    // there is nothing to lose and no "Close all tabs?" prompt.
+    if (!workspace_id_.empty()) {
+        CloseWindowNow();
+        return;
+    }
     // Only ask when there really are tabs to lose; a window with zero/one tab (or with the
     // checkbox "Don't ask me again" ticked earlier) closes straight away.
     if (!close_confirmed_ && settings_.confirm_close_all && tabs_.size() > 1) {
@@ -9985,6 +10192,9 @@ void App::ApplyCloudMergedData() {
     LoadSitePerms();
     LoadBookmarks();
     LoadHistory();
+    LoadWorkspaces();
+    // A workspace window picks up tabs merged in from other devices right away.
+    if (!workspace_id_.empty()) WorkspaceOpenMissingTabs();
     AfterSettingsChanged();
     Layout();
     ScheduleState();
@@ -10768,16 +10978,7 @@ std::wstring App::BuildUpdateJson() const {
 }
 
 bool App::OnCreate() {
-    wchar_t buf[MAX_PATH] = {};
-    wchar_t override_dir[MAX_PATH] = {};
-    DWORD on = GetEnvironmentVariableW(L"LB_DATA_DIR", override_dir, MAX_PATH);
-    if (on > 0 && on < MAX_PATH) {
-        data_dir_ = override_dir;
-    } else {
-        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-        std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : std::wstring(L".");
-        data_dir_ = base + L"\\LiteBrowser";
-    }
+    data_dir_ = ResolveAppDataDir();
     ui_dir_ = data_dir_ + L"\\ui";
     CreateDirectoryW(data_dir_.c_str(), nullptr);
     CreateDirectoryW(ui_dir_.c_str(), nullptr);
@@ -10821,7 +11022,10 @@ bool App::OnCreate() {
     LoadSettings();
     LoadSitePerms();
     LoadPermDevices();
-    if (!incognito_ && hwnd_) {
+    LoadWorkspaces();
+    // Workspace windows keep their tabs in the workspace's saved set, not in sessions or crash
+    // snapshots, so the normal-window recovery bookkeeping is skipped for them.
+    if (workspace_id_.empty() && !incognito_ && hwnd_) {
         // This window's live page snapshot (see CheckCrashRecovery). Stale snapshots from a previous run
         // are collected first, then this window registers its own file.
         CheckCrashRecovery();
@@ -13954,7 +14158,8 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
 }
 
 void App::SaveSession() const {
-    if (incognito_) return;
+    // Workspace windows never touch the normal session: their tabs live in workspaces.txt.
+    if (incognito_ || !workspace_id_.empty()) return;
     std::string data;
     for (const auto& t : tabs_) {
         // Container tabs are deliberately not saved: reopening a container URL in the default
@@ -15053,6 +15258,8 @@ void App::DestroySubmenuPopup() {
     extpop_mode_ = false;
     dlpop_mode_ = false;
     sitepop_mode_ = false;
+    wspop_mode_ = false;
+    wspop_error_.clear();
     tabctx_id_ = 0;
     submenu_msg_tok_ = {};
 }
@@ -15066,7 +15273,7 @@ void App::SchedulePopupCleanup() {
 void App::CleanupPopups() {
     if (hwnd_) KillTimer(hwnd_, kTimerPopupClean);
     if (shutting_down_) return;
-    if (menu_visible_ || submenu_visible_ || extpop_mode_ || dlpop_mode_ || sitepop_mode_ || tabctx_mode_ ||
+    if (menu_visible_ || submenu_visible_ || extpop_mode_ || dlpop_mode_ || sitepop_mode_ || wspop_mode_ || tabctx_mode_ ||
         menu_pending_show_ || submenu_pending_show_) {
         return;
     }
@@ -15154,14 +15361,14 @@ void App::PositionMenuPopup() {
 
 void App::PositionSubmenuPopup() {
     if (!hwnd_ || !submenu_hwnd_) return;
-    if (!tabctx_mode_ && !extpop_mode_ && !dlpop_mode_ && !sitepop_mode_ && !menu_hwnd_) return;
+    if (!tabctx_mode_ && !extpop_mode_ && !dlpop_mode_ && !sitepop_mode_ && !wspop_mode_ && !menu_hwnd_) return;
     UINT dpi = GetDpiForWindow(hwnd_);
     if (!dpi) dpi = 96;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
     int w = MulDiv(submenu_logical_w_, dpi, 96);
-    int max_w = std::max(MulDiv(180, dpi, 96), (int)(mi.rcWork.right - mi.rcWork.left - ((tabctx_mode_ || extpop_mode_ || dlpop_mode_ || sitepop_mode_) ? MulDiv(24, dpi, 96) : MulDiv(340, dpi, 96))));
+    int max_w = std::max(MulDiv(180, dpi, 96), (int)(mi.rcWork.right - mi.rcWork.left - ((tabctx_mode_ || extpop_mode_ || dlpop_mode_ || sitepop_mode_ || wspop_mode_) ? MulDiv(24, dpi, 96) : MulDiv(340, dpi, 96))));
     if (w > max_w) w = max_w;
     int max_h = std::max(100, (int)(mi.rcWork.bottom - mi.rcWork.top - MulDiv(24, dpi, 96)));
     int h = std::min(MulDiv(std::max(40, submenu_logical_h_), dpi, 96), max_h);
@@ -15177,7 +15384,7 @@ void App::PositionSubmenuPopup() {
         if (x < mi.rcWork.left + 6) x = mi.rcWork.left + 6;
         if (x + w > mi.rcWork.right - 6) x = mi.rcWork.right - w - 6;
         if (y + h > mi.rcWork.bottom - 6) y = std::max((int)mi.rcWork.top + 6, (int)mi.rcWork.bottom - h - 6);
-    } else if (extpop_mode_ || dlpop_mode_) {
+    } else if (extpop_mode_ || dlpop_mode_ || wspop_mode_) {
         RECT crc{};
         GetClientRect(hwnd_, &crc);
         POINT tr{crc.right, 0};
@@ -15185,6 +15392,7 @@ void App::PositionSubmenuPopup() {
         bool caption_in_bar = !fullscreen_ && settings_.layout != L"classic" && settings_.layout != L"double";
         int right_off = dlpop_mode_
             ? MulDiv(std::max(8, dlpop_right_off_), dpi, 96)
+            : wspop_mode_ ? MulDiv(std::max(8, wspop_right_off_), dpi, 96)
             : (caption_in_bar ? MulDiv(162, dpi, 96) : MulDiv(42, dpi, 96));
         x = tr.x - w - right_off;
         y = tr.y + chrome_h_ + MulDiv(4, dpi, 96);
@@ -15260,12 +15468,15 @@ void App::HideSubmenu() {
     bool was_extpop = extpop_mode_ && submenu_visible_;
     bool was_dlpop = dlpop_mode_ && submenu_visible_;
     bool was_sitepop = sitepop_mode_ && submenu_visible_;
+    bool was_wspop = wspop_mode_ && submenu_visible_;
     active_sub_key_.clear();
     submenu_pending_show_ = false;
     tabctx_mode_ = false;
     extpop_mode_ = false;
     dlpop_mode_ = false;
     sitepop_mode_ = false;
+    wspop_mode_ = false;
+    wspop_error_.clear();
     if (submenu_visible_ && submenu_hwnd_) {
         ShowWindow(submenu_hwnd_, SW_HIDE);
     }
@@ -15273,6 +15484,7 @@ void App::HideSubmenu() {
     if (was_extpop) last_extpop_hide_tick_ = GetTickCount64();
     if (was_dlpop) last_dlpop_hide_tick_ = GetTickCount64();
     if (was_sitepop) last_sitepop_hide_tick_ = GetTickCount64();
+    if (was_wspop) last_wspop_hide_tick_ = GetTickCount64();
     if (menu_webview_ && menu_ready_) {
         menu_webview_->PostWebMessageAsJson(L"{\"type\":\"subclosed\"}");
     }
@@ -15329,6 +15541,40 @@ void App::ToggleDownloadsPopup(int right_off) {
     }
     if (GetTickCount64() - last_dlpop_hide_tick_ < 200) return;
     ShowDownloadsPopup(right_off);
+}
+
+// Workspaces popup (toolbar briefcase button, right of the profile button): lists the named
+// workspaces with their saved tab counts, offers "+" to create one, and opens a workspace's
+// dedicated window when its row is selected.
+void App::ShowWorkspacesPopup(int right_off) {
+    if (!env_ || shutting_down_ || !workspace_id_.empty()) return;
+    HideMenu();
+    EnsurePopupWindows();
+    wspop_mode_ = true;
+    if (right_off >= 0) wspop_right_off_ = right_off;
+    else {
+        bool caption_in_bar = !fullscreen_ && settings_.layout != L"classic" && settings_.layout != L"double";
+        wspop_right_off_ = caption_in_bar ? 190 : 70;
+    }
+    active_sub_key_ = L"wspop";
+    submenu_pending_show_ = true;
+    wspop_error_.clear();
+    LoadWorkspaces();
+    if (!submenu_ready_) return;
+    std::wstring state_json = BuildStateJson();
+    submenu_webview_->PostWebMessageAsJson(state_json.c_str());
+    submenu_webview_->PostWebMessageAsJson(L"{\"type\":\"showsub\",\"key\":\"wspop\"}");
+    ScheduleState();
+}
+
+void App::ToggleWorkspacesPopup(int right_off) {
+    if (!workspace_id_.empty()) return;
+    if (wspop_mode_ && submenu_visible_) {
+        HideMenu();
+        return;
+    }
+    if (GetTickCount64() - last_wspop_hide_tick_ < 200) return;
+    ShowWorkspacesPopup(right_off);
 }
 
 // Site controls popup (padlock / tune icon left of the address): shows the connection state,
@@ -15877,6 +16123,199 @@ void App::LaunchWindow(bool incognito) {
     } else {
         PostStatus(incognito ? L"Could not open Incognito window" : L"Could not open new window");
     }
+}
+
+void App::LaunchWorkspaceWindow(const std::wstring& id) {
+    if (!IsWsHexId(id)) return;
+    std::wstring title = WorkspaceTitleForId(data_dir_, id);
+    if (title.empty()) {
+        LoadWorkspaces();
+        if (WorkspaceInfo* w = FindWorkspace(id)) title = std::wstring(kWsWindowTitlePrefix) + w->name;
+    }
+    if (title.empty()) return;
+    // One dedicated window per workspace: when it is already open, bring it to the front instead.
+    HWND existing = FindWindowW(kMainClass, title.c_str());
+    if (existing && IsWindow(existing)) {
+        if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+        return;
+    }
+    wchar_t exe[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return;
+    std::wstring cmd = std::wstring(L"\"") + exe + L"\" --workspace=" + id;
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        PostStatus(L"Could not open the workspace window");
+    }
+}
+
+void App::LoadWorkspaces() {
+    ReadWorkspacesFile(data_dir_, &workspaces_, &workspace_tabs_);
+}
+
+WorkspaceInfo* App::FindWorkspace(const std::wstring& id) {
+    for (auto& w : workspaces_) if (w.id == id) return &w;
+    return nullptr;
+}
+
+int App::WorkspaceTabCount(const std::wstring& id) const {
+    int n = 0;
+    for (const auto& t : workspace_tabs_) if (t.ws == id) ++n;
+    return n;
+}
+
+// Creates a named workspace (names are unique, compared case-insensitively). Nothing is opened
+// here: the new workspace appears in the list and the user selects it to open its window.
+bool App::CreateWorkspace(const std::wstring& raw_name, std::wstring* error) {
+    std::wstring name = WsCleanField(raw_name);
+    if (name.size() > 48) name = WsCleanField(name.substr(0, 48));
+    if (name.empty()) {
+        if (error) *error = L"Give the workspace a name.";
+        return false;
+    }
+    WsFileLock lock;
+    if (!lock.ok()) {
+        if (error) *error = L"Could not save the workspace. Try again.";
+        return false;
+    }
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> tabs;
+    ReadWorkspacesFile(data_dir_, &ws, &tabs);
+    for (const auto& w : ws) {
+        if (CompareStringOrdinal(w.name.c_str(), (int)w.name.size(), name.c_str(), (int)name.size(), TRUE) == CSTR_EQUAL) {
+            if (error) *error = L"A workspace with that name already exists.";
+            return false;
+        }
+    }
+    WorkspaceInfo nw;
+    nw.id = WsNewId();
+    nw.name = name;
+    nw.created = WsNowMs();
+    ws.push_back(nw);
+    WriteWorkspacesFile(data_dir_, ws, tabs);
+    workspaces_ = std::move(ws);
+    workspace_tabs_ = std::move(tabs);
+    NoteCloudChange();
+    return true;
+}
+
+static bool WsTitleUsefulApp(const std::wstring& title, const std::wstring& url) {
+    return !title.empty() && title != url && title != L"New Tab";
+}
+
+// Saves one tab (URL + real title) into this workspace window's saved set: new tabs are added and
+// stored titles refreshed, nothing is ever removed. Only a real title is stored, so a placeholder
+// never replaces a title that is already saved.
+void App::WorkspaceNoteTab(const std::wstring& url, const std::wstring& title) {
+    if (workspace_id_.empty() || !IsHttpUrlText(url)) return;
+    std::wstring clean = WsCleanField(title);
+    if (!WsTitleUsefulApp(clean, url)) return;
+    WsFileLock lock;
+    if (!lock.ok()) return;
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> tabs;
+    ReadWorkspacesFile(data_dir_, &ws, &tabs);
+    bool known = false;
+    for (const auto& w : ws) if (w.id == workspace_id_) { known = true; break; }
+    if (!known) return;
+    bool changed = false;
+    bool found = false;
+    for (auto& t : tabs) {
+        if (t.ws != workspace_id_ || t.url != url) continue;
+        found = true;
+        if (t.title != clean) { t.title = clean; changed = true; }
+        break;
+    }
+    if (!found) {
+        WorkspaceTabRec nt;
+        nt.ws = workspace_id_;
+        nt.url = url;
+        nt.title = clean;
+        nt.added = WsNowMs();
+        tabs.push_back(std::move(nt));
+        changed = true;
+    }
+    if (!changed) return;
+    WriteWorkspacesFile(data_dir_, ws, tabs);
+    workspaces_ = std::move(ws);
+    workspace_tabs_ = std::move(tabs);
+    NoteCloudChange();
+}
+
+// Union of the saved set on disk and the tabs open in this workspace window: missing tabs are
+// appended (with their current title when it is a real one) and titles refreshed; nothing is
+// removed, so closing a tab or this window never loses a saved tab.
+void App::WorkspaceSaveTabs() {
+    if (workspace_id_.empty()) return;
+    WsFileLock lock;
+    if (!lock.ok()) return;
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> tabs;
+    ReadWorkspacesFile(data_dir_, &ws, &tabs);
+    bool known = false;
+    for (const auto& w : ws) if (w.id == workspace_id_) { known = true; break; }
+    if (!known) return;
+    bool changed = false;
+    const long long now = WsNowMs();
+    for (const auto& tp : tabs_) {
+        Tab* t = tp.get();
+        if (!t) continue;
+        if (!t->container.empty()) continue; // container tabs never move into the default profile's saved set
+        if (t->is_newtab || t->is_settings || t->is_extensions) continue;
+        const std::wstring& url = t->url;
+        if (!IsHttpUrlText(url)) continue;
+        std::wstring title = t->loading ? std::wstring() : WsCleanField(t->title);
+        bool useful = WsTitleUsefulApp(title, url);
+        WorkspaceTabRec* rec = nullptr;
+        for (auto& x : tabs) if (x.ws == workspace_id_ && x.url == url) { rec = &x; break; }
+        if (!rec) {
+            WorkspaceTabRec nt;
+            nt.ws = workspace_id_;
+            nt.url = url;
+            nt.title = useful ? title : std::wstring();
+            nt.added = now;
+            tabs.push_back(std::move(nt));
+            changed = true;
+        } else if (useful && rec->title != title) {
+            rec->title = title;
+            changed = true;
+        }
+    }
+    if (!changed) return;
+    WriteWorkspacesFile(data_dir_, ws, tabs);
+    workspaces_ = std::move(ws);
+    workspace_tabs_ = std::move(tabs);
+    NoteCloudChange();
+}
+
+// Reloads the saved set and opens every saved tab of this workspace that is not already open in
+// this window (in saved order). Used at startup and after a sync merged tabs from other devices.
+void App::WorkspaceOpenMissingTabs() {
+    if (workspace_id_.empty() || shutting_down_) return;
+    LoadWorkspaces();
+    for (const auto& w : workspaces_) {
+        if (w.id == workspace_id_ && !w.name.empty() && w.name != workspace_name_) {
+            workspace_name_ = w.name;
+            if (hwnd_) SetWindowTextW(hwnd_, (std::wstring(kWsWindowTitlePrefix) + w.name).c_str());
+        }
+    }
+    std::vector<std::wstring> toOpen;
+    for (const auto& t : workspace_tabs_) {
+        if (t.ws != workspace_id_ || !IsHttpUrlText(t.url)) continue;
+        bool open = false;
+        for (const auto& tp : tabs_) {
+            if (tp && tp->container.empty() && tp->url == t.url) { open = true; break; }
+        }
+        if (!open && std::find(toOpen.begin(), toOpen.end(), t.url) == toOpen.end()) toOpen.push_back(t.url);
+    }
+    for (const auto& u : toOpen) NewTab(u);
 }
 
 void App::SetFullscreen(bool on) {
@@ -17836,7 +18275,7 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
     CreateUiController();
     if (settings_.layout == L"vertical") EnsureSidebarController();
     UpdateFramelessTimer();
-    if (settings_.keep_pinned_tabs && !incognito_) {
+    if (settings_.keep_pinned_tabs && !incognito_ && workspace_id_.empty()) {
         auto pinned_urls = LoadPinnedTabs();
         for (const auto& pu : pinned_urls) {
             std::wstring norm = NormalizeInput(pu);
@@ -17850,7 +18289,14 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
         }
     }
     std::wstring first = NormalizeInput(initial_raw_);
-    if (!first.empty()) {
+    if (!workspace_id_.empty()) {
+        // Workspace window: open this workspace's whole saved set (the union of all sessions and
+        // of tabs merged from other devices) in saved order. An empty workspace gets one New Tab.
+        for (const auto& wt : workspace_tabs_) {
+            if (wt.ws == workspace_id_ && IsHttpUrlText(wt.url)) NewTab(wt.url);
+        }
+        if (tabs_.empty()) NewTab(CurrentNewTabUrl());
+    } else if (!first.empty()) {
         NewTab(first);
     } else if (settings_.startup_mode == L"continue" && !incognito_) {
         auto sess = LoadSession();
@@ -18769,6 +19215,14 @@ std::wstring App::BuildStateJson() {
             show_stats = ShieldsExtractJsonBool(rw, L"show_stats_blocked", true);
         }
     }
+    // Workspaces for the popup list: newest first, with the saved tab count of each.
+    std::wstring ws_json;
+    for (size_t i = workspaces_.size(); i-- > 0;) {
+        const auto& w = workspaces_[i];
+        if (!ws_json.empty()) ws_json += L",";
+        ws_json += L"{\"id\":\"" + JsonEscape(w.id) + L"\",\"name\":\"" + JsonEscape(w.name) + L"\",\"tabs\":" +
+                   std::to_wstring(WorkspaceTabCount(w.id)) + L"}";
+    }
     std::wstring s = L"{\"type\":\"state\",\"blocked\":" + std::to_wstring(blocked_) +
                      L",\"zoom\":" + std::to_wstring(zoom_mgr_.GetZoom()) +
                      L",\"adblock\":" + std::wstring(blocker_.enabled() ? L"true" : L"false") +
@@ -18784,6 +19238,11 @@ std::wstring App::BuildStateJson() {
                      L",\"dlPopOpen\":" + std::wstring((dlpop_mode_ && submenu_visible_) ? L"true" : L"false") +
                      L",\"sitepopOpen\":" + std::wstring((sitepop_mode_ && submenu_visible_) ? L"true" : L"false") +
                      L",\"sitepop\":" + SitePopJson(ActiveTab()) +
+                     L",\"wsPopOpen\":" + std::wstring((wspop_mode_ && submenu_visible_) ? L"true" : L"false") +
+                     L",\"workspacesEnabled\":" + std::wstring((!incognito_ && workspace_id_.empty()) ? L"true" : L"false") +
+                     L",\"workspaceId\":\"" + JsonEscape(workspace_id_) + L"\",\"workspaceName\":\"" + JsonEscape(workspace_name_) + L"\"" +
+                     L",\"wsError\":\"" + JsonEscape(wspop_error_) + L"\"" +
+                     L",\"workspaces\":[" + ws_json + L"]" +
                      L",\"sidebarCollapsed\":" + std::wstring(vertical_collapsed_ ? L"true" : L"false") +
                      L",\"sidebarRail\":" + std::wstring((IsSidebarRail() && !edge_side_revealed_) ? L"true" : L"false") +
                      L",\"sidebarDocked\":" + std::wstring(IsSidebarDocked() ? L"true" : L"false") +
@@ -19105,6 +19564,7 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         (void)est;
         if (ok && !t->is_newtab && !t->is_settings && !t->is_extensions) {
             RecordHistory(t);
+            WorkspaceNoteTab(t->url, t->title);
             // Apply the single global zoom value universally on every page load.
             ApplyTabZoom(t);
             ApplyFontSizeToTab(t);
@@ -19176,6 +19636,7 @@ void App::OnTitle(int id, ICoreWebView2* sender) {
         FreeString(title);
     }
     RecordHistory(t);
+    WorkspaceNoteTab(t->url, t->title);
     ScheduleState();
 }
 
@@ -19867,6 +20328,11 @@ void App::OnSubmenuMessage(const std::wstring& raw) {
             std::wstring state_json = BuildStateJson();
             submenu_webview_->PostWebMessageAsJson(state_json.c_str());
             submenu_webview_->PostWebMessageAsJson(L"{\"type\":\"showsub\",\"key\":\"sitepop\"}");
+        } else if (wspop_mode_) {
+            LoadWorkspaces();
+            std::wstring state_json = BuildStateJson();
+            submenu_webview_->PostWebMessageAsJson(state_json.c_str());
+            submenu_webview_->PostWebMessageAsJson(L"{\"type\":\"showsub\",\"key\":\"wspop\"}");
         } else if (tabctx_mode_ && tabctx_id_ > 0) {
             std::wstring state_json = BuildStateJson();
             submenu_webview_->PostWebMessageAsJson(state_json.c_str());
@@ -19885,13 +20351,13 @@ void App::OnSubmenuMessage(const std::wstring& raw) {
         } else {
             h = _wtoi(arg.c_str());
         }
-        if (sitepop_mode_) {
+        if (sitepop_mode_ || wspop_mode_) {
             if (w >= 200 && w <= 360) submenu_logical_w_ = w;
         } else if (w >= 168 && w <= 340) {
             submenu_logical_w_ = w;
         }
         if (h >= 32 && h <= 600) submenu_logical_h_ = h;
-        if (dlpop_mode_ || extpop_mode_ || sitepop_mode_ || (tabctx_mode_ && tabctx_id_ > 0)) {
+        if (dlpop_mode_ || extpop_mode_ || sitepop_mode_ || wspop_mode_ || (tabctx_mode_ && tabctx_id_ > 0)) {
             PositionSubmenuPopup();
             if (submenu_pending_show_ || !submenu_visible_) {
                 submenu_pending_show_ = false;
@@ -19911,6 +20377,27 @@ void App::OnSubmenuMessage(const std::wstring& raw) {
         }
     } else if (cmd == L"hidemenu") {
         HideMenu();
+    } else if (cmd == L"wscreate") {
+        // "+" in the workspaces popup: create the named workspace and keep the popup open so it
+        // shows up in the list (nothing is opened until the user selects it).
+        if (wspop_mode_) {
+            std::wstring err;
+            if (CreateWorkspace(arg, &err)) wspop_error_.clear();
+            else wspop_error_ = err;
+            PushSubmenuState();
+            ScheduleState();
+        }
+    } else if (cmd == L"wsopen") {
+        // Selecting a workspace row opens its dedicated window (or focuses the one already open).
+        if (wspop_mode_ && IsWsHexId(arg)) {
+            HideMenu();
+            LaunchWorkspaceWindow(arg);
+        }
+    } else if (cmd == L"wsclearerr") {
+        if (wspop_mode_ && !wspop_error_.empty()) {
+            wspop_error_.clear();
+            PushSubmenuState();
+        }
     } else if (cmd == L"sitepop_clear" || cmd == L"sitepop_cookies_clear") {
         // The site-controls popup is a submenu page, so its buttons arrive here rather than OnUiMessage.
         // The popup stays open and is repainted from the (now empty) cookie cache.
@@ -20033,6 +20520,8 @@ void App::OnUiMessage(const std::wstring& raw) {
         ToggleDownloadsPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
     } else if (cmd == L"togglesitepop") {
         ToggleSiteControlsPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
+    } else if (cmd == L"togglewspop") {
+        ToggleWorkspacesPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
     } else if (cmd == L"sitepop_clear") {
         Tab* st = ActiveTab();
         std::wstring site = st ? st->tab_site : std::wstring();
@@ -20808,7 +21297,8 @@ void App::Shutdown() {
     } else if (settings_.delete_on_exit) {
         ClearBrowsingDataMask(settings_.delete_exit_mask, true);
     }
-    SaveSession();
+    if (workspace_id_.empty()) SaveSession();
+    else WorkspaceSaveTabs();
     shutting_down_ = true;
     if (incognito_) {
         history_.clear();
@@ -21688,7 +22178,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     std::wstring arg = ExtractFirstArgument();
     std::wstring cmdline = GetCommandLineW();
     bool incognito = cmdline.find(L"--incognito") != std::wstring::npos;
-    bool new_window = incognito || cmdline.find(L"--new-window") != std::wstring::npos;
+    // --workspace=<id> opens a workspace's dedicated window (always its own process/window).
+    std::wstring ws_id = ExtractWorkspaceArg(cmdline);
+    bool new_window = incognito || cmdline.find(L"--new-window") != std::wstring::npos || !ws_id.empty();
     bool dev_mode = new_window || GetEnvironmentVariableW(L"LB_DEV", nullptr, 0) > 0;
     HANDLE mutex = dev_mode ? nullptr : CreateMutexW(nullptr, FALSE, kMutexName);
     bool already = (mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
@@ -21840,14 +22332,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     if (y + h > wa.bottom) y = wa.bottom - h;
     if (x < wa.left) x = wa.left;
     if (y < wa.top) y = wa.top;
+    // Workspace window: titled "Blake Workspace — <name>" and found again by that title, so the
+    // launcher can bring the one window already open for a workspace back to the front.
+    std::wstring ws_name, ws_title;
+    if (!ws_id.empty()) {
+        std::vector<WorkspaceInfo> wslist;
+        std::vector<WorkspaceTabRec> wtabs;
+        ReadWorkspacesFile(ResolveAppDataDir(), &wslist, &wtabs);
+        for (const auto& w : wslist) if (w.id == ws_id) { ws_name = w.name; break; }
+        if (ws_name.empty()) ws_name = L"Workspace";
+        ws_title = std::wstring(kWsWindowTitlePrefix) + ws_name;
+    }
     App* app = new App(hInst, arg);
     app->incognito_ = incognito;
+    app->workspace_id_ = ws_id;
+    app->workspace_name_ = ws_name;
     app->show_cmd_ = show_cmd;
     app->start_transparent_ = true;
     // Create the window at its intended place but as a layered window with alpha 0: it is on screen
     // and DWM/Chromium really composite it (unlike a cloaked or off-screen window), yet nothing is
     // visible until RevealWindow makes it opaque.
-    HWND hwnd = CreateWindowExW(WS_EX_LAYERED, kMainClass, incognito ? L"Blake (Incognito)" : L"Blake", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+    HWND hwnd = CreateWindowExW(WS_EX_LAYERED, kMainClass, !ws_title.empty() ? ws_title.c_str() : (incognito ? L"Blake (Incognito)" : L"Blake"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                                 x, y, w, h, nullptr, nullptr, hInst, app);
     if (!hwnd) {
         delete app;

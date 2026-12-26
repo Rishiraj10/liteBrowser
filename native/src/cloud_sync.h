@@ -95,10 +95,15 @@ struct Job {
 // Worker-thread entry point. Never throws; always fills the result fields.
 void RunJob(Job* job);
 
+// Named mutex every process takes around reading-modifying-writing workspaces.txt (the main
+// window, the sync worker applying merged data, and workspace windows).
+extern const wchar_t* const kWsFileMutexName;
+
 // UI-thread helper: writes the merged collections into dataDir, but only for collections whose
 // current on-disk content is still identical to localSnapshot (so edits made while a sync was
 // running are never overwritten). Returns a bitmask: 1 settings, 2 history, 4 bookmarks,
-// 8 pinned tabs, 16 site permissions; and sets *skipped when any collection was left alone.
+// 8 pinned tabs, 16 site permissions, 32 workspaces (named workspaces and their saved tabs); and
+// sets *skipped when any collection was left alone.
 unsigned ApplyMerged(const std::wstring& dataDir, const std::string& localSnapshot,
                      const std::string& mergedSnapshot, bool* skipped);
 
