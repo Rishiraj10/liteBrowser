@@ -1,6 +1,6 @@
 # Blake UI motion plan
 
-Status: working document. Stage 1 starts after this plan lands.
+Status: working document. Stage 1 shipped in v1.0.14; Stage 2 is next.
 
 Reference: the UX & Animation Principles sheet shared with the project, checked against the sources listed at the end.
 

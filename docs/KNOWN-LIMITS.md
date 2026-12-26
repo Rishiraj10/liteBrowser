@@ -52,5 +52,8 @@ Gaps where the WebView2 engine cannot match a browser with its own network stack
 ## Platform
 - Windows x64 only (out of scope: other operating systems, a separate Chromium fork, built-in rewards/ads).
 
+## Protected media (DRM)
+- **Widevine comes from WebView2's component updater.** Spotify and other DRM sites need the Widevine CDM, which WebView2 installs into the profile on first start and needs a network connection once. Until that download finishes, protected audio and video cannot play; non-DRM media is not affected. If a player was already open, reload the page or restart Blake once.
+
 ## Panel controls shown unavailable
 Any protection WebView2 cannot provide is rendered in the Shields panel as unavailable with a short reason (e.g. "Worker counts not attributed per tab", "CNAME uncloaking not supported").

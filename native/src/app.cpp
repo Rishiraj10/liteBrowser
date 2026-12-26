@@ -90,8 +90,17 @@ const int kTimerTabDrag = 17;                  // safety net: finish a tab drag 
 const int kTimerCloud = 18;                    // Blake Cloud Service: debounce after a local change before syncing
 const int kTimerIdle = 19;                     // Memory Saver: lower memory priority while Blake is minimized, unfocused or idle
 const int kTimerSidebarBackdrop = 20;          // re-capture the sidebar's over-the-page snapshot after the active page changes under it
+const int kTimerToastAnim = 21;                // toast popup slide/fade in and out
 const ULONGLONG kBalancedSuspendDelayMs = 30000; // how long a hidden tab stays alive in Balanced before it may be suspended
 const ULONGLONG kIdleLowDelayMs = 30000;       // how long Blake must be unfocused or idle before Memory Saver lowers priority
+
+// True when the Windows Animation effects setting is on (the same switch Chromium and WebView2 map
+// to prefers-reduced-motion). Native popup motion checks it; page motion follows the media query.
+bool SystemAnimationsEnabled() {
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) return enabled != FALSE;
+    return TRUE;
+}
 const UINT WM_APP_SHIELD_JOB = WM_APP + 9;
 const UINT WM_APP_SITE_CERT = WM_APP + 10;
 const UINT WM_APP_CLOUD = cloud::kMsgCloudJob; // lParam: finished cloud::Job*, or 0 for a sign-in progress update
@@ -986,7 +995,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
+  o.durFast=anim==='fast'?'.05s':'.09s';
   o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';
+  o.easeOut='cubic-bezier(.2,0,0,1)';
+  o.easeIn='cubic-bezier(.3,0,1,1)';
   o.sysLight=!!sysLight;
   return o;
 }
@@ -1045,7 +1057,10 @@ function lbAppearanceVars(o){
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
   v['--dur-med']=o.durMed;
+  v['--dur-fast']=o.durFast;
   v['--ease']=o.ease;
+  v['--ease-out']=o.easeOut;
+  v['--ease-in']=o.easeIn;
   v['--shadow']=o.shadow;
   return v;
 }
@@ -1072,27 +1087,27 @@ function lbSkinCss(o,kind){
   if(o.glassStyle){
     if(kind==='chrome'){
       css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:8px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:var(--active)!important;border-color:var(--card-b)!important}';
-      css+='.tab{border-radius:7px}.tab:hover{background:var(--card)!important}.tab.active{background:var(--active)!important;border-color:var(--card-b)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.10)}.tab::after{opacity:.45}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:var(--hover)!important}';
-      css+='.ic.on{background:var(--active)!important;color:var(--accent);box-shadow:inset 0 0 0 1px var(--card-b)}';
+      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
+      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
+      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
+      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
       css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}';
+      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
     }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:11px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
+      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
       css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:1px solid var(--card-b)!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:9px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:8px}.nav-it.active{background:var(--active)!important;color:var(--text);box-shadow:inset 0 0 0 1px var(--card-b),inset 2px 0 0 var(--accent2)!important}';
+      css+='.topbar{background:transparent!important;border-bottom:0!important}';
+      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
       css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
       css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:var(--active)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent2)!important;box-shadow:none}';
-      css+='.seg{background:var(--bg2)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:var(--card)!important}';
+      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
+      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
+      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
       css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(5,7,20,.42)!important}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:13px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:11px!important}';
+      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
+      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
       css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
     }else if(kind==='shield'){
       css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
@@ -1107,7 +1122,7 @@ function lbSkinCss(o,kind){
     }
   }
   if(o.glassStyle||o.wallOn){
-    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:11px}.btn{border-radius:8px}.searchbox{border-radius:9px}';
+    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
   }
   if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
     css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
@@ -1242,7 +1257,7 @@ function lbShieldVars(o){
     '--panel-blur':o.a.panelBlur+'px',
     '--ctl-blur':o.a.ctlBlur+'px',
     '--glass-sat':String(o.a.sat),
-    '--dur':o.dur,'--dur-med':o.durMed,'--ease':o.ease
+    '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
 function lbApplyShieldAppearance(ap){
@@ -1725,7 +1740,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
+  o.durFast=anim==='fast'?'.05s':'.09s';
   o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';
+  o.easeOut='cubic-bezier(.2,0,0,1)';
+  o.easeIn='cubic-bezier(.3,0,1,1)';
   o.sysLight=!!sysLight;
   return o;
 }
@@ -1784,7 +1802,10 @@ function lbAppearanceVars(o){
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
   v['--dur-med']=o.durMed;
+  v['--dur-fast']=o.durFast;
   v['--ease']=o.ease;
+  v['--ease-out']=o.easeOut;
+  v['--ease-in']=o.easeIn;
   v['--shadow']=o.shadow;
   return v;
 }
@@ -1811,27 +1832,27 @@ function lbSkinCss(o,kind){
   if(o.glassStyle){
     if(kind==='chrome'){
       css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:8px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:var(--active)!important;border-color:var(--card-b)!important}';
-      css+='.tab{border-radius:7px}.tab:hover{background:var(--card)!important}.tab.active{background:var(--active)!important;border-color:var(--card-b)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.10)}.tab::after{opacity:.45}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:var(--hover)!important}';
-      css+='.ic.on{background:var(--active)!important;color:var(--accent);box-shadow:inset 0 0 0 1px var(--card-b)}';
+      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
+      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
+      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
+      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
       css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}';
+      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
     }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:11px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
+      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
       css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:1px solid var(--card-b)!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:9px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:8px}.nav-it.active{background:var(--active)!important;color:var(--text);box-shadow:inset 0 0 0 1px var(--card-b),inset 2px 0 0 var(--accent2)!important}';
+      css+='.topbar{background:transparent!important;border-bottom:0!important}';
+      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
       css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
       css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:var(--active)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent2)!important;box-shadow:none}';
-      css+='.seg{background:var(--bg2)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:var(--card)!important}';
+      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
+      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
+      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
       css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(5,7,20,.42)!important}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:13px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:11px!important}';
+      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
+      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
       css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
     }else if(kind==='shield'){
       css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
@@ -1846,7 +1867,7 @@ function lbSkinCss(o,kind){
     }
   }
   if(o.glassStyle||o.wallOn){
-    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:11px}.btn{border-radius:8px}.searchbox{border-radius:9px}';
+    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
   }
   if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
     css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
@@ -1981,7 +2002,7 @@ function lbShieldVars(o){
     '--panel-blur':o.a.panelBlur+'px',
     '--ctl-blur':o.a.ctlBlur+'px',
     '--glass-sat':String(o.a.sat),
-    '--dur':o.dur,'--dur-med':o.durMed,'--ease':o.ease
+    '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
 function lbApplyShieldAppearance(ap){
@@ -2452,7 +2473,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
+  o.durFast=anim==='fast'?'.05s':'.09s';
   o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';
+  o.easeOut='cubic-bezier(.2,0,0,1)';
+  o.easeIn='cubic-bezier(.3,0,1,1)';
   o.sysLight=!!sysLight;
   return o;
 }
@@ -2511,7 +2535,10 @@ function lbAppearanceVars(o){
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
   v['--dur-med']=o.durMed;
+  v['--dur-fast']=o.durFast;
   v['--ease']=o.ease;
+  v['--ease-out']=o.easeOut;
+  v['--ease-in']=o.easeIn;
   v['--shadow']=o.shadow;
   return v;
 }
@@ -2538,27 +2565,27 @@ function lbSkinCss(o,kind){
   if(o.glassStyle){
     if(kind==='chrome'){
       css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:8px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:var(--active)!important;border-color:var(--card-b)!important}';
-      css+='.tab{border-radius:7px}.tab:hover{background:var(--card)!important}.tab.active{background:var(--active)!important;border-color:var(--card-b)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.10)}.tab::after{opacity:.45}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:var(--hover)!important}';
-      css+='.ic.on{background:var(--active)!important;color:var(--accent);box-shadow:inset 0 0 0 1px var(--card-b)}';
+      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
+      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
+      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
+      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
       css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}';
+      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
     }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:11px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
+      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
       css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:1px solid var(--card-b)!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:9px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:8px}.nav-it.active{background:var(--active)!important;color:var(--text);box-shadow:inset 0 0 0 1px var(--card-b),inset 2px 0 0 var(--accent2)!important}';
+      css+='.topbar{background:transparent!important;border-bottom:0!important}';
+      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
       css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
       css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:var(--active)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent2)!important;box-shadow:none}';
-      css+='.seg{background:var(--bg2)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:var(--card)!important}';
+      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
+      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
+      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
       css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(5,7,20,.42)!important}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:13px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:11px!important}';
+      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
+      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
       css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
     }else if(kind==='shield'){
       css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
@@ -2573,7 +2600,7 @@ function lbSkinCss(o,kind){
     }
   }
   if(o.glassStyle||o.wallOn){
-    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:11px}.btn{border-radius:8px}.searchbox{border-radius:9px}';
+    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
   }
   if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
     css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
@@ -2708,7 +2735,7 @@ function lbShieldVars(o){
     '--panel-blur':o.a.panelBlur+'px',
     '--ctl-blur':o.a.ctlBlur+'px',
     '--glass-sat':String(o.a.sat),
-    '--dur':o.dur,'--dur-med':o.durMed,'--ease':o.ease
+    '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
 function lbApplyShieldAppearance(ap){
@@ -3150,7 +3177,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
+  o.durFast=anim==='fast'?'.05s':'.09s';
   o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';
+  o.easeOut='cubic-bezier(.2,0,0,1)';
+  o.easeIn='cubic-bezier(.3,0,1,1)';
   o.sysLight=!!sysLight;
   return o;
 }
@@ -3209,7 +3239,10 @@ function lbAppearanceVars(o){
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
   v['--dur-med']=o.durMed;
+  v['--dur-fast']=o.durFast;
   v['--ease']=o.ease;
+  v['--ease-out']=o.easeOut;
+  v['--ease-in']=o.easeIn;
   v['--shadow']=o.shadow;
   return v;
 }
@@ -3236,27 +3269,27 @@ function lbSkinCss(o,kind){
   if(o.glassStyle){
     if(kind==='chrome'){
       css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:8px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:var(--active)!important;border-color:var(--card-b)!important}';
-      css+='.tab{border-radius:7px}.tab:hover{background:var(--card)!important}.tab.active{background:var(--active)!important;border-color:var(--card-b)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.10)}.tab::after{opacity:.45}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:var(--hover)!important}';
-      css+='.ic.on{background:var(--active)!important;color:var(--accent);box-shadow:inset 0 0 0 1px var(--card-b)}';
+      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
+      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
+      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
+      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
       css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}';
+      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
     }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:11px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
+      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
       css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:1px solid var(--card-b)!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:9px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:8px}.nav-it.active{background:var(--active)!important;color:var(--text);box-shadow:inset 0 0 0 1px var(--card-b),inset 2px 0 0 var(--accent2)!important}';
+      css+='.topbar{background:transparent!important;border-bottom:0!important}';
+      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
       css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
       css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:var(--active)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent2)!important;box-shadow:none}';
-      css+='.seg{background:var(--bg2)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:var(--card)!important}';
+      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
+      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
+      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
       css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(5,7,20,.42)!important}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:13px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:11px!important}';
+      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
+      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
       css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
     }else if(kind==='shield'){
       css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
@@ -3271,7 +3304,7 @@ function lbSkinCss(o,kind){
     }
   }
   if(o.glassStyle||o.wallOn){
-    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:11px}.btn{border-radius:8px}.searchbox{border-radius:9px}';
+    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
   }
   if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
     css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
@@ -3406,7 +3439,7 @@ function lbShieldVars(o){
     '--panel-blur':o.a.panelBlur+'px',
     '--ctl-blur':o.a.ctlBlur+'px',
     '--glass-sat':String(o.a.sat),
-    '--dur':o.dur,'--dur-med':o.durMed,'--ease':o.ease
+    '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
 function lbApplyShieldAppearance(ap){
@@ -3817,7 +3850,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
+  o.durFast=anim==='fast'?'.05s':'.09s';
   o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';
+  o.easeOut='cubic-bezier(.2,0,0,1)';
+  o.easeIn='cubic-bezier(.3,0,1,1)';
   o.sysLight=!!sysLight;
   return o;
 }
@@ -3876,7 +3912,10 @@ function lbAppearanceVars(o){
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
   v['--dur-med']=o.durMed;
+  v['--dur-fast']=o.durFast;
   v['--ease']=o.ease;
+  v['--ease-out']=o.easeOut;
+  v['--ease-in']=o.easeIn;
   v['--shadow']=o.shadow;
   return v;
 }
@@ -3903,27 +3942,27 @@ function lbSkinCss(o,kind){
   if(o.glassStyle){
     if(kind==='chrome'){
       css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:8px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:var(--active)!important;border-color:var(--card-b)!important}';
-      css+='.tab{border-radius:7px}.tab:hover{background:var(--card)!important}.tab.active{background:var(--active)!important;border-color:var(--card-b)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.10)}.tab::after{opacity:.45}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:var(--hover)!important}';
-      css+='.ic.on{background:var(--active)!important;color:var(--accent);box-shadow:inset 0 0 0 1px var(--card-b)}';
+      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
+      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
+      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
+      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
       css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}';
+      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
     }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:11px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
+      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
       css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:1px solid var(--card-b)!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:9px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:8px}.nav-it.active{background:var(--active)!important;color:var(--text);box-shadow:inset 0 0 0 1px var(--card-b),inset 2px 0 0 var(--accent2)!important}';
+      css+='.topbar{background:transparent!important;border-bottom:0!important}';
+      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
+      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
       css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
       css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:var(--active)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent2)!important;box-shadow:none}';
-      css+='.seg{background:var(--bg2)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:var(--card)!important}';
+      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
+      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
+      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
       css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(5,7,20,.42)!important}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:13px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:11px!important}';
+      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
+      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
       css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
     }else if(kind==='shield'){
       css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
@@ -3938,7 +3977,7 @@ function lbSkinCss(o,kind){
     }
   }
   if(o.glassStyle||o.wallOn){
-    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:11px}.btn{border-radius:8px}.searchbox{border-radius:9px}';
+    if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
   }
   if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
     css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
@@ -4073,7 +4112,7 @@ function lbShieldVars(o){
     '--panel-blur':o.a.panelBlur+'px',
     '--ctl-blur':o.a.ctlBlur+'px',
     '--glass-sat':String(o.a.sat),
-    '--dur':o.dur,'--dur-med':o.durMed,'--ease':o.ease
+    '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
 function lbApplyShieldAppearance(ap){
@@ -5623,6 +5662,31 @@ struct WsFileLock {
     WsFileLock& operator=(const WsFileLock&) = delete;
 };
 
+// Cross-process lock held around read-modify-write of the shared root settings.txt (normal
+// window saves, workspace windows writing their ws.<id>.* overlay, workspace deletion), so two
+// writers running at the same time cannot drop each other's lines.
+const wchar_t kSettingsMutexName[] = L"Local\\Blake.SettingsFile.v1";
+struct SettingsFileLock {
+    HANDLE h = nullptr;
+    bool owned = false;
+    SettingsFileLock() {
+        h = CreateMutexW(nullptr, FALSE, kSettingsMutexName);
+        if (h) {
+            DWORD w = WaitForSingleObject(h, 10000);
+            owned = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
+    }
+    ~SettingsFileLock() {
+        if (h) {
+            if (owned) ReleaseMutex(h);
+            CloseHandle(h);
+        }
+    }
+    bool ok() const { return owned; }
+    SettingsFileLock(const SettingsFileLock&) = delete;
+    SettingsFileLock& operator=(const SettingsFileLock&) = delete;
+};
+
 // Reads workspaces.txt in file order. Duplicate workspaces (same id) collapse to the first entry;
 // tabs of one workspace that share a canonical URL key collapse to one record (the preferred URL
 // variant and any non-empty title are kept). Tabs of unknown workspaces or non-http(s) URLs are
@@ -6042,6 +6106,10 @@ public:
     HWND toast_hwnd_ = nullptr;
     std::wstring toast_text_;
     bool toast_visible_ = false;
+    bool toast_anim_in_ = false;
+    bool toast_anim_out_ = false;
+    ULONGLONG toast_anim_t0_ = 0;
+    RECT toast_anim_rc_{};
 
     // Floating tab pill that follows the pointer while a tab is dragged out of the strip. It is a host-owned
     // layered window so it can float over the page content (the 46px chrome webview cannot paint below itself).
@@ -6313,6 +6381,8 @@ public:
     void OnIdleMemTimer();
     void ShowToastPopup(const std::wstring& text);
     void HideToastPopup();
+    void BeginToastHide();
+    void OnToastAnimTimer();
     void PositionToastPopup();
     void UpdateFrameOverlay();
     void MoveFrameOverlay();
@@ -12005,6 +12075,7 @@ void App::PositionSidebarPopup() {
             sidebar_alpha_since_ = GetTickCount64();
             SetTimer(hwnd_, kTimerSidebarReveal, 1200, nullptr);
         }
+        if (sidebar_webview_ && sidebar_ready_) sidebar_webview_->PostWebMessageAsJson(L"{\"type\":\"enter\"}");
         ShowWindow(sidebar_hwnd_, SW_SHOWNOACTIVATE);
         // Showing can bring the popup to the front of the z-order: put it back right above the owner.
         HWND prev_now = GetWindow(hwnd_, GW_HWNDPREV);
@@ -13520,7 +13591,9 @@ void App::SaveSettings() const {
     zoom_mgr_.SaveState(data);
     if (incognito_) return;
     // Keep every workspace's per-workspace lines (ws.<id>.<key>) written by workspace windows:
-    // this window only owns the global keys.
+    // this window only owns the global keys. The settings lock is held from that read until the
+    // write below, so a workspace window saving its overlay at the same time is not overwritten.
+    SettingsFileLock lock;
     std::string raw;
     if (lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) {
         size_t pos = 0;
@@ -13542,6 +13615,7 @@ void App::SaveSettings() const {
 // all global settings are kept untouched; stale lines of this workspace are dropped.
 void App::PersistWorkspaceSettings() const {
     if (workspace_id_.empty()) return;
+    SettingsFileLock lock;
     const std::string prefix = "ws." + lb::WideToUtf8(workspace_id_) + ".";
     std::string raw;
     std::string out;
@@ -15773,6 +15847,7 @@ void App::ShowMenu(const std::wstring& sub) {
     HideSubmenu();
     SendMenuState();
     PositionMenuPopup();
+    if (menu_webview_ && menu_ready_) menu_webview_->PostWebMessageAsJson(L"{\"type\":\"enter\"}");
     menu_visible_ = true;
     ShowWindow(menu_hwnd_, SW_SHOW);
     SetForegroundWindow(menu_hwnd_);
@@ -16040,6 +16115,15 @@ void App::PositionToastPopup() {
     InvalidateRect(toast_hwnd_, nullptr, TRUE);
 }
 
+namespace {
+const int kToastAlpha = 244;
+const int kToastInMs = 160;
+const int kToastOutMs = 120;
+const int kToastLift = 8;
+// Ease-out cubic, the curve the page tokens use for anything entering.
+inline double ToastEaseOut(double t) { double u = 1.0 - t; return 1.0 - u * u * u; }
+}
+
 void App::ShowToastPopup(const std::wstring& text) {
     if (!hwnd_ || shutting_down_ || text.empty() || !settings_.show_toasts) return;
     if (!toast_hwnd_) {
@@ -16048,19 +16132,83 @@ void App::ShowToastPopup(const std::wstring& text) {
                                       0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
         if (!toast_hwnd_) return;
         SetWindowLongPtrW(toast_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        SetLayeredWindowAttributes(toast_hwnd_, 0, 244, LWA_ALPHA);
+        SetLayeredWindowAttributes(toast_hwnd_, 0, kToastAlpha, LWA_ALPHA);
     }
     toast_text_ = text;
     PositionToastPopup();
+    bool was_shown = toast_visible_ && !toast_anim_out_;
     if (!toast_visible_) {
         ShowWindow(toast_hwnd_, SW_SHOWNOACTIVATE);
         toast_visible_ = true;
     }
+    if (!was_shown && SystemAnimationsEnabled()) {
+        // Slide up 8 px (at 96 dpi) and fade in. A new toast arriving while the old one is fading
+        // out takes over the same animation from the bottom.
+        UINT dpi = GetDpiForWindow(hwnd_);
+        if (!dpi) dpi = 96;
+        GetWindowRect(toast_hwnd_, &toast_anim_rc_);
+        toast_anim_in_ = true;
+        toast_anim_out_ = false;
+        toast_anim_t0_ = GetTickCount64();
+        SetWindowPos(toast_hwnd_, HWND_TOP, toast_anim_rc_.left, toast_anim_rc_.top + MulDiv(kToastLift, dpi, 96),
+                     toast_anim_rc_.right - toast_anim_rc_.left, toast_anim_rc_.bottom - toast_anim_rc_.top, SWP_NOACTIVATE);
+        SetLayeredWindowAttributes(toast_hwnd_, 0, 0, LWA_ALPHA);
+        SetTimer(hwnd_, kTimerToastAnim, 15, nullptr);
+    } else if (!toast_anim_in_ && !toast_anim_out_) {
+        SetLayeredWindowAttributes(toast_hwnd_, 0, kToastAlpha, LWA_ALPHA);
+    }
     SetTimer(hwnd_, kTimerToastHide, 2400, nullptr);
 }
 
+// Called when the show timer runs out: fades the toast out before it is hidden.
+void App::BeginToastHide() {
+    if (!toast_hwnd_ || !toast_visible_ || !SystemAnimationsEnabled()) { HideToastPopup(); return; }
+    toast_anim_in_ = false;
+    toast_anim_out_ = true;
+    toast_anim_t0_ = GetTickCount64();
+    SetTimer(hwnd_, kTimerToastAnim, 15, nullptr);
+}
+
+void App::OnToastAnimTimer() {
+    if (!hwnd_) return;
+    if (!toast_hwnd_ || !toast_visible_ || (!toast_anim_in_ && !toast_anim_out_)) {
+        KillTimer(hwnd_, kTimerToastAnim);
+        return;
+    }
+    ULONGLONG dt = GetTickCount64() - toast_anim_t0_;
+    int w = toast_anim_rc_.right - toast_anim_rc_.left;
+    int h = toast_anim_rc_.bottom - toast_anim_rc_.top;
+    if (toast_anim_in_) {
+        double t = kToastInMs > 0 ? (double)dt / (double)kToastInMs : 1.0;
+        if (t > 1.0) t = 1.0;
+        double e = ToastEaseOut(t);
+        UINT dpi = GetDpiForWindow(hwnd_);
+        if (!dpi) dpi = 96;
+        int lift = (int)((1.0 - e) * MulDiv(kToastLift, dpi, 96) + 0.5);
+        int alpha = (int)(e * kToastAlpha + 0.5);
+        SetWindowPos(toast_hwnd_, HWND_TOP, toast_anim_rc_.left, toast_anim_rc_.top + lift, w, h, SWP_NOACTIVATE);
+        SetLayeredWindowAttributes(toast_hwnd_, 0, (BYTE)alpha, LWA_ALPHA);
+        if (t >= 1.0) {
+            toast_anim_in_ = false;
+            KillTimer(hwnd_, kTimerToastAnim);
+        }
+        return;
+    }
+    double t = kToastOutMs > 0 ? (double)dt / (double)kToastOutMs : 1.0;
+    if (t > 1.0) t = 1.0;
+    int alpha = (int)((1.0 - t) * kToastAlpha + 0.5);
+    SetLayeredWindowAttributes(toast_hwnd_, 0, (BYTE)alpha, LWA_ALPHA);
+    if (t >= 1.0) {
+        toast_anim_out_ = false;
+        KillTimer(hwnd_, kTimerToastAnim);
+        HideToastPopup();
+    }
+}
+
 void App::HideToastPopup() {
-    if (hwnd_) KillTimer(hwnd_, kTimerToastHide);
+    if (hwnd_) { KillTimer(hwnd_, kTimerToastHide); KillTimer(hwnd_, kTimerToastAnim); }
+    toast_anim_in_ = false;
+    toast_anim_out_ = false;
     if (toast_hwnd_ && toast_visible_) ShowWindow(toast_hwnd_, SW_HIDE);
     toast_visible_ = false;
     toast_text_.clear();
@@ -16636,6 +16784,7 @@ bool App::DeleteWorkspace(const std::wstring& id, std::wstring* error) {
     {
         // Drop this workspace's per-workspace appearance/settings overlay from the shared root
         // settings.txt (its isolated data folder is removed below).
+        SettingsFileLock lock;
         const std::string prefix = "ws." + lb::WideToUtf8(id) + ".";
         std::string raw;
         if (lb::ReadFileUtf8(root_data_dir_ + L"\\settings.txt", &raw)) {
@@ -18530,9 +18679,11 @@ void App::StartEnvironment() {
         return;
     }
     // Lean Chromium settings: no background chatter, hardware accelerated media,
-    // no extras. LB_WV2_ARGS / LB_WV2_DEBUG_PORT are optional test hooks.
+    // no extras. The component updater stays on: it installs Widevine CDM into the
+    // profile, which Spotify and other DRM sites need for protected audio and video.
+    // LB_WV2_ARGS / LB_WV2_DEBUG_PORT are optional test hooks.
     std::wstring args = L"--no-first-run --no-default-browser-check --disable-background-networking "
-                        L"--disable-component-update --disable-sync --disable-breakpad "
+                        L"--disable-sync --disable-breakpad "
                         L"--disable-domain-reliability --disable-client-side-phishing-detection --metrics-recording-only --no-pings "
                         L"--disable-component-extensions-with-background-pages "
                         L"--disable-features=msEdgeTranslate,Translate,msWebOOUI,msPdfOOUI,msSmartScreenProtection,"
@@ -19170,6 +19321,8 @@ void App::CloseTab(int id, bool remember) {
         if (t->webview) { t->webview->Release(); t->webview = nullptr; }
     }
     t->ext_scripts.clear();
+    // Keep the site name after the tab object is destroyed below: Shields forget-me below still needs it.
+    std::wstring closed_site = t->tab_site;
     tabs_.erase(tabs_.begin() + idx);
     // Workspace windows: a closed tab's page leaves the saved tab set right away, so reopening
     // the workspace does not restore it and cloud sync removes it on the other devices too.
@@ -19183,17 +19336,17 @@ void App::CloseTab(int id, bool remember) {
     DropPermsForTab(id);
 
     // --- Shields: Forget me when I close this site (section 9 item 6) ---
-    if (shields_ready_ && t && !t->tab_site.empty()) {
-        bool forget = shields_.forget_me(t->tab_site) != 0;
+    if (shields_ready_ && !closed_site.empty()) {
+        bool forget = shields_.forget_me(closed_site) != 0;
         if (forget) {
             // Check if any other tab is still open for this site.
             bool other_tab_for_site = false;
             for (auto& ot : tabs_) {
-                if (ot->tab_site == t->tab_site) { other_tab_for_site = true; break; }
+                if (ot->tab_site == closed_site) { other_tab_for_site = true; break; }
             }
             if (!other_tab_for_site) {
                 // Clear cookies, storage, and cache for this site only.
-                ClearSiteData(t->tab_site);
+                ClearSiteData(closed_site);
             }
         }
     }
@@ -21906,6 +22059,7 @@ void App::Shutdown() {
         KillTimer(hwnd_, kTimerExtSize);
         KillTimer(hwnd_, kTimerDlPeek);
         KillTimer(hwnd_, kTimerToastHide);
+        KillTimer(hwnd_, kTimerToastAnim);
         KillTimer(hwnd_, kTimerPopupClean);
         KillTimer(hwnd_, kTimerSiteUsage);
         KillTimer(hwnd_, kTimerTabDrag);
@@ -22606,7 +22760,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (wp == kTimerToastHide) {
-                app->HideToastPopup();
+                app->BeginToastHide();
+                return 0;
+            }
+            if (wp == kTimerToastAnim) {
+                app->OnToastAnimTimer();
                 return 0;
             }
             if (wp == kTimerPopupClean) {

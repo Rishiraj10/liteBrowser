@@ -8,6 +8,7 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [v1.0.14](#v1014--2026-12-26) | 2026-12-26 | Redesigned glass UI, chrome motion, Shields crash and protected-media fixes |
 | [v1.0.13](#v1013--2026-12-26) | 2026-12-26 | UI motion plan: timing budget, tokens and which surfaces animate |
 | [v1.0.12](#v1012--2026-12-26) | 2026-12-26 | Frameless auto-hide bar overlays the page instead of moving it |
 | [v1.0.11](#v1011--2026-12-26) | 2026-12-26 | Per-workspace profiles and look; saved tabs stop multiplying |
@@ -18,6 +19,28 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 | [v1.0.6](#v106--2026-12-26) | 2026-12-26 | Automated CI builds and releases on every push |
 | [v1.0.5](#v105--2026-12-25) | 2026-12-25 | Version reporting fix and installer hardening |
 | [v1.0.0 – v1.0.4](#v100--v104--2026-12-25) | 2026-12-25 | First public releases |
+
+---
+
+## [v1.0.14] — 2026-12-26
+
+### Added
+- **Stage 1 motion for the browser chrome**: tab open and close, toolbar press, bookmark star pop, download ring and tick, menu and submenu entrance, sidebar slide and toast slide. All inside the 300 ms budget, following the smooth / fast option, off with reduced motion.
+
+### Changed
+- **New visual layer** on the browser bar, bookmarks bar, main menu, right-click submenu, vertical-tabs sidebar, Settings, Extensions, dialogs, drawers and form controls: pill address bar with an accent focus ring, rounded accent-tinted tabs, themed scrollbars. Layout, options, IDs and toolbar button sizes are unchanged. Follows dark, light, system, accent colour, glass, compact density and the vertical layout.
+- **Shields panel and sub-pages follow the app theme colours** when the Shields engine is loaded.
+
+### Fixed
+- **Tab close crash with Shields active.** Closing a tab read the tab's site after the tab object had been freed. The site name is now copied before the tab is released.
+- **Spotify songs and other DRM audio failed while ads played.** `--disable-component-update` kept WebView2 from installing the Widevine CDM. The flag is removed; the component updater installs Widevine on first start.
+
+### Under the hood
+- `/*LB_DESIGN_V1*/` CSS layer in `web_ui.h` and updated `lbSkin` literals in `web_ui.h` and `app.cpp`; `SettingsFileLock` serialises settings writes.
+- `CloseTab` keeps `closed_site` for the Shields forget-me check after `tabs_.erase`.
+- WebView2 browser arguments no longer pass `--disable-component-update`.
+
+Full notes: [v1.0.14 release notes](docs/release-notes/v1.0.14.md)
 
 ---
 
