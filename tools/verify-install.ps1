@@ -10,6 +10,9 @@
     * uninstall registry entry, browser registration and shortcuts point at the sandbox folder
     * a failed copy (Blake.exe locked) exits 4 and leaves the existing exe untouched
     * re-running with /U upgrades in place and restores damaged payload files
+    * an update (/U) recreates a missing Start Menu shortcut (also for installs made before
+      shortcut preferences were recorded), never creates a missing desktop shortcut unless
+      it was chosen, and respects a Start Menu preference of 0
   The user's HKCU installer/browser keys and the desktop / Start Menu Blake.lnk are backed up
   before the test and restored in a finally block, so an existing Blake install is untouched.
 #>
@@ -75,6 +78,14 @@ function Get-HkcuDefault([string]$Sub) {
     $v = Get-HkcuValue $Sub ''
     if ($null -eq $v) { return '' }
     return [string]$v
+}
+function Set-HkcuString([string]$Sub, [string]$Name, [string]$Value) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Sub, $true)
+    if ($k) { try { $k.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() } }
+}
+function Remove-HkcuValue([string]$Sub, [string]$Name) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Sub, $true)
+    if ($k) { try { $k.DeleteValue($Name, $false) } finally { $k.Close() } }
 }
 
 function Get-PeVersion([string]$Path) {
@@ -217,6 +228,11 @@ try {
     $pdfCmd = Get-HkcuDefault $pdfCmdSub
     Check 'BlakePDF open command points at sandbox Blake.exe' ($pdfCmd.IndexOf($sandboxExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) ("value '" + $pdfCmd + "'")
 
+    $startPref = [string](Get-HkcuValue $uninstallSub 'ShortcutStart')
+    $deskPref = [string](Get-HkcuValue $uninstallSub 'ShortcutDesktop')
+    Check 'install records Start Menu shortcut preference' ($startPref -eq '1') ("value '" + $startPref + "'")
+    Check 'install records Desktop shortcut preference' ($deskPref -eq '1') ("value '" + $deskPref + "'")
+
     $ws = New-Object -ComObject WScript.Shell
     for ($si = 0; $si -lt $shortcutPaths.Count; $si++) {
         $sp = $shortcutPaths[$si]
@@ -262,6 +278,55 @@ try {
     Check 'upgrade installs the embedded Blake.exe' ($h1 -eq $h2) ("hash " + $h1 + " vs " + $h2)
     $v = Get-PeVersion $sandboxExe
     Check 'Blake.exe after upgrade reports the expected version' ($v -and $v.Fixed -eq $dotted -and $v.File -eq $dotted) ("fixed '" + $(if ($v) { $v.Fixed } else { '' }) + "' string '" + $(if ($v) { $v.File } else { '' }) + "'")
+
+    # ------------------------------------------------------------ 4. update mode and shortcuts
+    $deskLnk = $shortcutPaths[0]
+    $startLnk = $shortcutPaths[1]
+    function Remove-TestShortcuts {
+        foreach ($l in @($deskLnk, $startLnk)) {
+            if (Test-Path -LiteralPath $l) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    function Test-SandboxTarget([string]$Lnk) {
+        if (-not (Test-Path -LiteralPath $Lnk)) { return $false }
+        $t = [string]$ws.CreateShortcut($Lnk).TargetPath
+        return ($t -and ([BlakePath]::Long($t).Trim() -ieq [BlakePath]::Long($sandboxExe).Trim()))
+    }
+
+    Write-Host '--- update (/U) recreates a missing Start Menu shortcut (pre-fix install, no preferences) ---'
+    Remove-TestShortcuts
+    Remove-HkcuValue $uninstallSub 'ShortcutStart'
+    Remove-HkcuValue $uninstallSub 'ShortcutDesktop'
+    $rc = Invoke-Setup ('/S /D="' + $appDir + '" /U')
+    Check 'update without shortcut preferences exits 0' ($rc -eq 0) ("exit code " + $rc)
+    if ($rc -ne 0) { Show-InstallLog }
+    Check 'update recreates missing Start Menu shortcut' (Test-Path -LiteralPath $startLnk) 'missing'
+    Check 'recreated Start Menu shortcut targets sandbox Blake.exe' (Test-SandboxTarget $startLnk) ("target '" + [string]$ws.CreateShortcut($startLnk).TargetPath + "'")
+    Check 'update does not create a missing desktop shortcut' (-not (Test-Path -LiteralPath $deskLnk)) 'desktop shortcut was created'
+    $startPref = [string](Get-HkcuValue $uninstallSub 'ShortcutStart')
+    $deskPref = [string](Get-HkcuValue $uninstallSub 'ShortcutDesktop')
+    Check 'update records Start Menu preference as on' ($startPref -eq '1') ("value '" + $startPref + "'")
+    Check 'update records Desktop preference' ($deskPref -eq '0') ("value '" + $deskPref + "'")
+
+    Write-Host '--- update (/U) respects Start Menu preference 0 ---'
+    Set-HkcuString $uninstallSub 'ShortcutStart' '0'
+    Remove-TestShortcuts
+    $rc = Invoke-Setup ('/S /D="' + $appDir + '" /U')
+    Check 'update with Start Menu preference 0 exits 0' ($rc -eq 0) ("exit code " + $rc)
+    if ($rc -ne 0) { Show-InstallLog }
+    Check 'update leaves Start Menu shortcut absent when preference is 0' (-not (Test-Path -LiteralPath $startLnk)) 'shortcut was created'
+    $startPref = [string](Get-HkcuValue $uninstallSub 'ShortcutStart')
+    Check 'update keeps Start Menu preference 0' ($startPref -eq '0') ("value '" + $startPref + "'")
+
+    Write-Host '--- update (/U) recreates both shortcuts when both were chosen ---'
+    Set-HkcuString $uninstallSub 'ShortcutStart' '1'
+    Set-HkcuString $uninstallSub 'ShortcutDesktop' '1'
+    Remove-TestShortcuts
+    $rc = Invoke-Setup ('/S /D="' + $appDir + '" /U')
+    Check 'update with both preferences on exits 0' ($rc -eq 0) ("exit code " + $rc)
+    if ($rc -ne 0) { Show-InstallLog }
+    Check 'update recreates Start Menu shortcut when chosen' (Test-SandboxTarget $startLnk) ("target '" + $(if (Test-Path -LiteralPath $startLnk) { [string]$ws.CreateShortcut($startLnk).TargetPath } else { 'missing' }) + "'")
+    Check 'update recreates desktop shortcut when chosen' (Test-SandboxTarget $deskLnk) ("target '" + $(if (Test-Path -LiteralPath $deskLnk) { [string]$ws.CreateShortcut($deskLnk).TargetPath } else { 'missing' }) + "'")
 }
 finally {
     if ($restoreNeeded) {

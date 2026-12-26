@@ -5,7 +5,8 @@
 // Silent mode: BlakeSetup.exe /S [/D=C:\path] [/WAIT=<pid>] [/R] [/U]
 //   /WAIT=<pid>  wait for that process to exit (and for Blake to stop running from the folder)
 //   /R           start Blake again after a successful install (also on failure, so nothing is lost)
-//   /U           update mode: only refresh shortcuts that already exist (used by the in-app updater)
+//   /U           update mode (used by the in-app updater): refresh existing shortcuts and recreate a
+//                missing Start Menu shortcut unless it was turned off in the wizard
 // Silent installs log to %TEMP%\BlakeUpdate\install.log and verify the installed Blake.exe version
 // before reporting success.
 #include "common.h"
@@ -110,7 +111,9 @@ static bool WriteResourceToFile(int resId, const std::wstring& dst, DWORD& bytes
 }
 
 // Copies the embedded payload, creates shortcuts and registers the uninstall entry.
-// With updateMode (the in-app updater), only shortcuts that already exist are refreshed.
+// With updateMode (the in-app updater), existing shortcuts are refreshed and a missing Start Menu
+// shortcut is recreated unless the user turned it off; the wizard records both choices as
+// ShortcutStart / ShortcutDesktop under the uninstall key so updates keep honouring them.
 static bool InstallAll(HWND hwnd, const std::wstring& dir, bool desktop, bool start, bool updateMode, std::wstring& err) {
     int rc = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     if (rc != ERROR_SUCCESS && rc != ERROR_ALREADY_EXISTS && rc != ERROR_FILE_EXISTS) {
@@ -162,21 +165,37 @@ static bool InstallAll(HWND hwnd, const std::wstring& dir, bool desktop, bool st
 
     std::wstring target = dir + L"\\Blake.exe";
     std::wstring deskLnk = DesktopShortcutPath();
-    if (updateMode) {
-        // Update mode: refresh only shortcuts the user already has; never create or delete any.
-        if (!deskLnk.empty() && FileExists(deskLnk)) CreateShortcut(deskLnk, target, dir, L"Blake");
-    } else if (desktop) {
-        CreateShortcut(deskLnk, target, dir, L"Blake");
-    } else if (!deskLnk.empty()) {
-        DeleteFileW(deskLnk.c_str());
-    }
     std::wstring startLnk = StartMenuShortcutPath();
     if (updateMode) {
-        if (!startLnk.empty() && FileExists(startLnk)) CreateShortcut(startLnk, target, dir, L"Blake");
-    } else if (start) {
-        CreateShortcut(startLnk, target, dir, L"Blake");
-    } else if (!startLnk.empty()) {
-        DeleteFileW(startLnk.c_str());
+        // Update mode (in-app updater): never delete a shortcut. Refresh the ones that exist and
+        // recreate a missing Start Menu shortcut unless the wizard recorded that it was turned off.
+        // Builds before v1.0.10 did not record the choices: a missing Start Menu preference counts
+        // as on (the wizard default), a missing Desktop preference keeps the existing state.
+        std::wstring startPref = RegGetString(HKEY_CURRENT_USER, kUninstallKey, L"ShortcutStart");
+        std::wstring deskPref = RegGetString(HKEY_CURRENT_USER, kUninstallKey, L"ShortcutDesktop");
+        bool wantStart = startPref != L"0";
+        bool wantDesk = deskPref == L"1";
+        bool deskExists = !deskLnk.empty() && FileExists(deskLnk);
+        if (!deskLnk.empty() && (wantDesk || deskExists)) {
+            CreateShortcut(deskLnk, target, dir, L"Blake");
+            if (deskPref.empty()) deskExists = true;
+        }
+        if (!startLnk.empty() && (wantStart || FileExists(startLnk))) {
+            CreateShortcut(startLnk, target, dir, L"Blake");
+        }
+        if (startPref.empty()) RegSetString(HKEY_CURRENT_USER, kUninstallKey, L"ShortcutStart", wantStart ? L"1" : L"0");
+        if (deskPref.empty()) RegSetString(HKEY_CURRENT_USER, kUninstallKey, L"ShortcutDesktop", deskExists ? L"1" : L"0");
+    } else {
+        if (!deskLnk.empty()) {
+            if (desktop) CreateShortcut(deskLnk, target, dir, L"Blake");
+            else DeleteFileW(deskLnk.c_str());
+        }
+        if (!startLnk.empty()) {
+            if (start) CreateShortcut(startLnk, target, dir, L"Blake");
+            else DeleteFileW(startLnk.c_str());
+        }
+        RegSetString(HKEY_CURRENT_USER, kUninstallKey, L"ShortcutStart", start ? L"1" : L"0");
+        RegSetString(HKEY_CURRENT_USER, kUninstallKey, L"ShortcutDesktop", desktop ? L"1" : L"0");
     }
 
     SYSTEMTIME st;

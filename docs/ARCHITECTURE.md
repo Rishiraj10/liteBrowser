@@ -204,8 +204,9 @@ On install the wizard writes the payload to the chosen folder (default
 Start Menu `Programs`, and writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Blake`
 (`DisplayName`, `DisplayVersion`, `Publisher`, `DisplayIcon`, `InstallLocation`,
 `UninstallString`, `QuietUninstallString`, `InstallDate`, `EstimatedSize`,
-`NoModify`, `NoRepair`) which is what Settings > Apps and Programs and Features
-list. The uninstaller (`uninstall.exe`, resource `110`) reads the same payload
+`NoModify`, `NoRepair`, plus the remembered shortcut choices `ShortcutStart` and
+`ShortcutDesktop`, `"1"` or `"0"`) which is what Settings > Apps and Programs and
+Features list. The uninstaller (`uninstall.exe`, resource `110`) reads the same payload
 table from `common.h`, removes shortcuts, the registry key and the app files,
 and optionally deletes `%LOCALAPPDATA%\LiteBrowser` when *Also delete my Blake
 profile data* is ticked (`/DELETEDATA` silently). A small hidden `cmd.exe` process
@@ -245,10 +246,15 @@ card. Nothing is checked in the background.
   via `CloseWindowNow()` (no "Close all tabs?" prompt; the normal shutdown
   saving still runs). `/WAIT=<pid>` waits up to 30 s for that process to exit
   and then for no `Blake.exe` to be running from the folder; `/U` is update
-  mode, which replaces the payload and updates the uninstall registry key but
-  only refreshes shortcuts that already exist (never creates or deletes them);
-  `/R` starts `Blake.exe` again with `ShellExecuteW`. A normal interactive
-  install ignores `/U` and always creates the shortcuts.
+  mode, which replaces the payload and updates the uninstall registry key,
+  deletes no shortcut and refreshes the ones that exist. It also recreates a
+  missing Start Menu shortcut unless `ShortcutStart` is `"0"` (builds before
+  v1.0.10 recorded no preferences, so a missing `ShortcutStart` counts as on and
+  the shortcut is created, while a missing desktop shortcut is only refreshed if
+  it already exists or `ShortcutDesktop` is `"1"`); `/R` starts `Blake.exe` again
+  with `ShellExecuteW`. A normal interactive install ignores `/U`, creates or
+  removes the shortcuts according to the checkboxes and stores both choices as
+  `ShortcutStart` / `ShortcutDesktop`.
 - **Version metadata.** Bump `FILEVERSION` / `PRODUCTVERSION` and the
   `FileVersion` / `ProductVersion` strings in `native\assets\app.rc` together
   with `kAppVersion` in `installer\src\common.h`, then rebuild both

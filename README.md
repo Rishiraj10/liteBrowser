@@ -43,8 +43,10 @@ installer\BlakeSetup.exe /S /D=C:\path\to\folder
 release is available, **Install update** downloads the release installer
 (`Blake_Setup_<tag>.exe`), verifies its
 SHA-256 when the release publishes one, replaces the app files and restarts
-Blake; your profile data is kept and Desktop / Start Menu shortcuts are only
-refreshed if they already exist. The default feed is this repository's GitHub
+Blake; your profile data is kept and existing Desktop / Start Menu shortcuts are
+refreshed. A missing Start Menu shortcut is recreated, and the shortcut choices you
+made in the setup wizard (Desktop / Start Menu checkboxes) are remembered, so an
+update never adds back a shortcut you turned off. The default feed is this repository's GitHub
 "latest release", so the repository and its releases must be public for end
 users to update from inside the app. What the updater does and does not verify
 is listed in [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md).
