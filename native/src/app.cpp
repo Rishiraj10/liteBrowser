@@ -5558,6 +5558,7 @@ public:
     // presented its first real frame, so the compositor's blank white surface never shows on screen.
     bool sidebar_painted_ = false;
     bool sidebar_alpha_hidden_ = false;
+    ULONGLONG sidebar_alpha_since_ = 0;    // tick when the popup was shown transparent; 0 while opaque
     bool vertical_collapsed_ = false;
 
     // Shields panel (popup WebView opened from the toolbar shield icon).
@@ -11204,6 +11205,18 @@ void App::OnEdgeTimer() {
         Layout();
         ScheduleState();
     }
+    // Safety net: while the hovered sidebar is wanted it must never stay hidden or stuck at alpha 0.
+    // If a transient main-window state (e.g. right after exiting fullscreen) hid the popup while
+    // edge_side_revealed_ stayed true, the normal hover comparison above is a no-op; recover here
+    // so the next edge tick brings the panel back instead of waiting for the pointer to leave.
+    if (want_side && sidebar_ready_ && !fullscreen_) {
+        if (!sidebar_visible_) {
+            PositionSidebarPopup();
+        } else if (sidebar_alpha_hidden_ && sidebar_alpha_since_ &&
+                   GetTickCount64() - sidebar_alpha_since_ > 300) {
+            RevealSidebar();
+        }
+    }
 }
 
 // Safety net for the floating tab pill: if the page that started a drag stops reporting (its WebView
@@ -11420,6 +11433,7 @@ void App::PositionSidebarPopup() {
         }
         // Hidden (or never shown): drop the page snapshot so the next reveal captures the page fresh.
         sidebar_over_page_ = false;
+        sidebar_alpha_since_ = 0;
         ClearSidebarBackdrop();
         return;
     }
@@ -11562,6 +11576,7 @@ void App::PositionSidebarPopup() {
         // window can still present a blank surface for a frame or two.
         if (sidebar_alpha_hidden_) {
             SetLayeredWindowAttributes(sidebar_hwnd_, 0, 0, LWA_ALPHA);
+            sidebar_alpha_since_ = GetTickCount64();
             SetTimer(hwnd_, kTimerSidebarReveal, 1200, nullptr);
         }
         ShowWindow(sidebar_hwnd_, SW_SHOWNOACTIVATE);
@@ -11646,6 +11661,7 @@ void App::RevealSidebar() {
     sidebar_painted_ = true;
     SetLayeredWindowAttributes(sidebar_hwnd_, 0, 255, LWA_ALPHA);
     sidebar_alpha_hidden_ = false;
+    sidebar_alpha_since_ = 0;
 }
 
 void App::OnSidebarController(HRESULT hr, ICoreWebView2Controller* c) {
@@ -13486,6 +13502,7 @@ void App::RevealWindow() {
     if (sidebar_hwnd_ && sidebar_alpha_hidden_ && sidebar_painted_ && sidebar_visible_) {
         SetLayeredWindowAttributes(sidebar_hwnd_, 0, 255, LWA_ALPHA);
         sidebar_alpha_hidden_ = false;
+        sidebar_alpha_since_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerSidebarReveal);
     }
     // Since startup the window has been on screen at its intended rect but fully transparent
@@ -21464,9 +21481,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 if (app->pending_show_) return 0; // startup: RevealWindow makes the sidebar opaque
-                if (!app->sidebar_visible_ || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                if (!app->sidebar_visible_) {
                     // The popup is gone: the next show re-arms its own reveal.
                     KillTimer(hwnd, kTimerSidebarReveal);
+                    return 0;
+                }
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                    // The popup is still meant to be on screen but the main window is momentarily
+                    // hidden or minimized (e.g. during a fullscreen exit). Keep the reveal alive so
+                    // the popup cannot be left visible at alpha 0 and stuck invisible forever.
+                    SetTimer(hwnd, kTimerSidebarReveal, 100, nullptr);
                     return 0;
                 }
                 KillTimer(hwnd, kTimerSidebarReveal);
