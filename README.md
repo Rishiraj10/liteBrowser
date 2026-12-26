@@ -40,7 +40,8 @@ installer\BlakeSetup.exe /S /D=C:\path\to\folder
 ```
 
 **Updates:** open **Settings > About** and click **Check for updates**. If a newer
-release is available, **Install update** downloads `BlakeSetup.exe`, verifies its
+release is available, **Install update** downloads the release installer
+(`Blake_Setup_<tag>.exe`), verifies its
 SHA-256 when the release publishes one, replaces the app files and restarts
 Blake; your profile data is kept and Desktop / Start Menu shortcuts are only
 refreshed if they already exist. The default feed is this repository's GitHub
@@ -151,9 +152,10 @@ whole release:
 4. Calls the **Release** workflow (`.github\workflows\release.yml`) for that tag.
    It builds Blake and the installer on `windows-latest`, runs
    `check-version.ps1 -Tag`, `verify-install.ps1` and `release.ps1`, and creates
-   the GitHub release with `Blake_Setup_v1.0.6.exe` attached (a copy of the
-   installer) next to `BlakeSetup.exe`, which is the asset the in-app updater
-   downloads. If `docs\release-notes\<tag>.md` exists it is used as the release
+   the GitHub release with a single installer asset, `Blake_Setup_<tag>.exe`
+   (a copy of `installer\BlakeSetup.exe`, built under that versioned name). The
+   in-app updater prefers this asset and also falls back to `BlakeSetup.exe` or
+   any other `.exe` asset on older releases. If `docs\release-notes\<tag>.md` exists it is used as the release
    body (`@@SIZE@@` and `@@SHA@@` are replaced with the installer's size and
    SHA-256), otherwise GitHub generates the notes. A tag that does not match the
    built version fails before anything is published.

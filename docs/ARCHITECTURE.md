@@ -223,7 +223,8 @@ card. Nothing is checked in the background.
 - **Feed.** By default
   `https://api.github.com/repos/Rishiraj10/liteBrowser/releases/latest`
   (`kUpdateFeedUrl` in `app.cpp`). The parser accepts the GitHub release JSON
-  (`tag_name`, the asset named `BlakeSetup.exe` or else the first `.exe` asset,
+  (`tag_name`, the versioned `Blake_Setup_*.exe` asset first, then `BlakeSetup.exe`,
+  then any other `.exe` asset,
   and an optional `digest` of the form `sha256:<hex>`), or a plain manifest
   `{"version":"1.2.0","url":"https://.../BlakeSetup.exe","sha256":"<hex>"}`.
   `LB_UPDATE_URL` overrides the feed address (used by the updater test harness).

@@ -14,8 +14,9 @@ param(
 # than every file in native\bin), prints the installer SHA-256 and the release
 # steps (pushing to main releases automatically through .github\workflows\auto-release.yml).
 #
-# With -Publish it uses the GitHub CLI (gh) to create the GitHub release with
-# installer\BlakeSetup.exe attached. The in-app updater reads the repository's
+# With -Publish it uses the GitHub CLI (gh) to create the GitHub release with the
+# installer attached under its versioned name (Blake_Setup_<tag>.exe, a copy of
+# installer\BlakeSetup.exe). The in-app updater reads the repository's
 # "latest release" feed, so the repository must be public for end users to
 # check for and download updates.
 
@@ -101,7 +102,7 @@ function Show-ManualSteps {
     Write-Host '  1. Commit and push your changes to main.'
     Write-Host '  2. The Auto Release workflow (.github\workflows\auto-release.yml) bumps the patch version,'
     Write-Host '     commits the bump, pushes the version tag and calls the Release workflow, which builds,'
-    Write-Host '     verifies and publishes the GitHub release with Blake_Setup_<tag>.exe and BlakeSetup.exe attached.'
+    Write-Host '     verifies and publishes the GitHub release with Blake_Setup_<tag>.exe as the single installer asset.'
     Write-Host '     Add [skip release] to the commit message to push without releasing; start Auto Release'
     Write-Host '     from the Actions tab to bump minor or major instead.'
     Write-Host ''
@@ -110,7 +111,8 @@ function Show-ManualSteps {
     Write-Host ("  git push origin {0}" -f $Tag)
     Write-Host '  The Release workflow runs on v* tags too, or can be started from the Actions tab with the tag.'
     Write-Host '  Or on GitHub open Releases > Draft a new release, choose the tag,'
-    Write-Host '  attach installer\BlakeSetup.exe and publish. Do not rebuild afterwards, or the published SHA-256 changes.'
+    Write-Host '  attach the versioned copy (Blake_Setup_<tag>.exe, a copy of installer\BlakeSetup.exe) and publish.'
+    Write-Host '  Do not rebuild afterwards, or the published SHA-256 changes.'
     Write-Host '  3. The repository must be public. For a private repository the update feed returns HTTP 404 and people cannot download the asset.'
     Write-Host ''
     Write-Host 'Alternative feed: host a JSON manifest anywhere over HTTPS:'
@@ -143,12 +145,12 @@ if ($vis -eq 'PRIVATE' -and -not $AllowPrivate) {
 & gh release view $Tag --repo $Repo 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) { throw "Release $Tag already exists in $Repo. Bump the version or choose another -Tag." }
 
-# Upload a copy named Blake_Setup_<tag>.exe next to BlakeSetup.exe (the name the in-app
-# updater looks for first), exactly like the Release workflow does.
+# Upload the installer only as Blake_Setup_<tag>.exe, exactly like the Release workflow does.
+# The in-app updater prefers this versioned asset and falls back to any other .exe asset.
 $versionedName = "Blake_Setup_$Tag.exe"
 $versioned = Join-Path ([IO.Path]::GetTempPath()) $versionedName
 Copy-Item -LiteralPath $setup -Destination $versioned -Force
-$ghArgs = @('release', 'create', $Tag, $versioned, $setup, '--repo', $Repo, '--title', "Blake $Tag")
+$ghArgs = @('release', 'create', $Tag, $versioned, '--repo', $Repo, '--title', "Blake $Tag")
 if ($NotesFile) {
     if (-not (Test-Path $NotesFile)) { throw "Notes file not found: $NotesFile" }
     $ghArgs += @('--notes-file', (Resolve-Path $NotesFile).Path)
@@ -161,4 +163,4 @@ if ($NotesFile) {
 $code = $LASTEXITCODE
 Remove-Item -LiteralPath $versioned -Force -ErrorAction SilentlyContinue
 if ($code -ne 0) { throw "gh release create failed (exit code $code)." }
-Write-Host ("Published {0} with {1} and BlakeSetup.exe attached. Installer SHA-256: {2}" -f $Tag, $versionedName, $sha)
+Write-Host ("Published {0} with {1} attached (single installer asset). Installer SHA-256: {2}" -f $Tag, $versionedName, $sha)

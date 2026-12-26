@@ -10344,7 +10344,8 @@ void UpdWarnBox(HWND owner, const std::wstring& text) {
 struct UpdFeed { std::wstring version; std::wstring url; std::wstring sha256; };
 
 // Parses the feed: either a GitHub "latest release" object (tag_name + assets[]) or a simple
-// {"version":"1.2.3","url":"...","sha256":"..."} manifest. Picks the BlakeSetup.exe asset.
+// {"version":"1.2.3","url":"...","sha256":"..."} manifest. Prefers the versioned
+// Blake_Setup_<tag>.exe installer asset, then BlakeSetup.exe, then any other .exe asset.
 bool ParseUpdateFeed(const std::wstring& json, UpdFeed* out, std::wstring* error) {
     out->version.clear();
     out->url.clear();
@@ -10358,8 +10359,8 @@ bool ParseUpdateFeed(const std::wstring& json, UpdFeed* out, std::wstring* error
             return false;
         }
         size_t i = arr + 1;
-        bool found = false, anyExe = false;
-        UpdFeed exeFallback;
+        bool found = false, gotPlain = false, anyExe = false;
+        UpdFeed plainFallback, exeFallback;
         while (i < json.size()) {
             JsonSkipWs(json, i);
             if (i >= json.size() || json[i] == L']') break;
@@ -10379,12 +10380,17 @@ bool ParseUpdateFeed(const std::wstring& json, UpdFeed* out, std::wstring* error
             cand.version = out->version;
             cand.url = url;
             cand.sha256 = sha;
-            if (_wcsicmp(name.c_str(), L"BlakeSetup.exe") == 0) { *out = cand; found = true; break; }
-            if (!anyExe && name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".exe") == 0) { exeFallback = cand; anyExe = true; }
+            const bool isExe = name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".exe") == 0;
+            // Releases ship a single installer named Blake_Setup_<tag>.exe: prefer it. Keep
+            // accepting BlakeSetup.exe / any .exe so older feeds and releases still update.
+            if (isExe && name.size() > 12 && _wcsnicmp(name.c_str(), L"Blake_Setup_", 12) == 0) { *out = cand; found = true; break; }
+            if (!gotPlain && _wcsicmp(name.c_str(), L"BlakeSetup.exe") == 0) { plainFallback = cand; gotPlain = true; }
+            if (!anyExe && isExe) { exeFallback = cand; anyExe = true; }
         }
+        if (!found && gotPlain) { *out = plainFallback; found = true; }
         if (!found && anyExe) { *out = exeFallback; found = true; }
         if (!found) {
-            *error = L"The latest release has no installer (BlakeSetup.exe) attached.";
+            *error = L"The latest release has no installer (.exe) attached.";
             return false;
         }
         if (out->version.empty()) {

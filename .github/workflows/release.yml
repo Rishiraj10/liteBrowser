@@ -97,7 +97,9 @@ jobs:
           $versioned = Join-Path 'installer' $versionedName
           Copy-Item -LiteralPath $setup -Destination $versioned -Force
           $notesFile = Join-Path 'docs\release-notes' ($tag + '.md')
-          $ghArgs = @('release', 'create', $tag, $versioned, $setup, '--repo', $env:REPO, '--title', "Blake $tag", '--verify-tag')
+          # Ship a single installer asset: the versioned copy only. The plain build name
+          # (installer\BlakeSetup.exe) stays in the repo and inside the installer payload.
+          $ghArgs = @('release', 'create', $tag, $versioned, '--repo', $env:REPO, '--title', "Blake $tag", '--verify-tag')
           if (Test-Path -LiteralPath $notesFile) {
             $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
             $size = (Get-Item -LiteralPath $setup).Length.ToString('N0')
@@ -111,9 +113,10 @@ jobs:
           & gh @ghArgs
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)." }
           $asset = gh release view $tag --repo $env:REPO --json url,assets | ConvertFrom-Json
-          foreach ($want in @($versionedName, 'BlakeSetup.exe')) {
-            $remote = @($asset.assets | Where-Object { $_.name -eq $want })
-            if ($remote.Count -ne 1) { throw "$want is not attached to the release." }
-            Write-Host ("Asset {0}: {1} bytes  digest: {2}" -f $want, $remote[0].size, $remote[0].digest)
+          $exeAssets = @($asset.assets | Where-Object { $_.name -like '*.exe' })
+          if ($exeAssets.Count -ne 1 -or $exeAssets[0].name -ne $versionedName) {
+            throw "Expected exactly one installer asset named $versionedName; found: $((@($exeAssets | ForEach-Object { $_.name })) -join ', ')"
           }
+          $remote = $exeAssets[0]
+          Write-Host ("Asset {0}: {1} bytes  digest: {2}" -f $remote.name, $remote.size, $remote.digest)
           Write-Host ("Published {0}: {1}" -f $tag, $asset.url)
