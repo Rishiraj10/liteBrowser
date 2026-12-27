@@ -4585,7 +4585,6 @@ struct AppSettings {
     int delete_exit_mask = 15; // 1=history, 2=cookies/site, 4=cache, 8=downloads
     bool frameless = false;
     bool always_top_bar = false;
-    bool always_sidebar = true;
     bool auto_expand_tabs = false;
     bool ctrl_s_sidebar = true;
     std::wstring sidebar_pos = L"left";    // left | right
@@ -6372,6 +6371,7 @@ public:
     int CalcSidebarFullWidth() const;
     int CalcContentSidebarReserve() const;
     bool AddrFocusHold() const;
+    bool PinTopBar() const;
     bool ShouldShowTopBar() const;
     bool IsSidebarDocked() const;
     bool IsSidebarRail() const;
@@ -11425,9 +11425,15 @@ bool App::AddrFocusHold() const {
     return t != 0 && GetTickCount64() - t < 2500;
 }
 
+// "Always show the top bar" is an option of the non-vertical layouts only. Vertical layout always
+// uses the frameless auto-hide top bar, so the setting is ignored there.
+bool App::PinTopBar() const {
+    return settings_.always_top_bar && settings_.layout != L"vertical";
+}
+
 bool App::ShouldShowTopBar() const {
     if (fullscreen_) return false;
-    if (!settings_.frameless || settings_.always_top_bar || menu_visible_ || addr_focused_ || AddrFocusHold() || edge_top_revealed_ || tab_drag_active_) {
+    if (!settings_.frameless || PinTopBar() || menu_visible_ || addr_focused_ || AddrFocusHold() || edge_top_revealed_ || tab_drag_active_) {
         return true;
     }
     return false;
@@ -11435,13 +11441,13 @@ bool App::ShouldShowTopBar() const {
 
 bool App::IsSidebarRail() const {
     if (fullscreen_) return false;
-    return settings_.layout == L"vertical" && (!settings_.frameless || settings_.always_sidebar) &&
+    return settings_.layout == L"vertical" && !settings_.frameless &&
            (vertical_collapsed_ || settings_.auto_expand_tabs);
 }
 
 bool App::IsSidebarDocked() const {
     if (fullscreen_) return false;
-    return settings_.layout == L"vertical" && (!settings_.frameless || settings_.always_sidebar);
+    return settings_.layout == L"vertical" && !settings_.frameless;
 }
 
 bool App::ShouldShowSidebar() const {
@@ -11518,7 +11524,7 @@ int App::CalcChromeHeight() const {
 // revealed (hover) the toolbar is painted over the top strip of the page without moving or resizing
 // the page (see PageTopPx and FrameHoleRect).
 bool App::TopBarOverlay() const {
-    return settings_.frameless && !fullscreen_ && !settings_.always_top_bar;
+    return settings_.frameless && !fullscreen_ && !PinTopBar();
 }
 
 // Top edge of the page container in window client pixels. Shared with any overlay panel that has to
@@ -11592,7 +11598,7 @@ void App::OnDlPeekTimer() {
     if (!hwnd_) return;
     KillTimer(hwnd_, kTimerDlPeek);
     dl_peek_active_ = false;
-    if (!settings_.frameless || settings_.always_top_bar || menu_visible_ || submenu_visible_ || addr_focused_ || AddrFocusHold()) return;
+    if (!settings_.frameless || PinTopBar() || menu_visible_ || submenu_visible_ || addr_focused_ || AddrFocusHold()) return;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     POINT pt{};
@@ -11613,7 +11619,7 @@ void App::OnDlPeekTimer() {
 
 void App::OnEdgeTimer() {
     if (!hwnd_ || shutting_down_ || fullscreen_) return;
-    bool watch_top = settings_.frameless && !settings_.always_top_bar;
+    bool watch_top = settings_.frameless && !PinTopBar();
     bool rail_mode = IsSidebarRail() && settings_.auto_expand_tabs;
     bool watch_side = (settings_.layout == L"vertical" && (!IsSidebarDocked() || rail_mode));
     if (!watch_top && !watch_side) return;
@@ -12721,15 +12727,11 @@ void App::ClearSiteData(const std::wstring& site) {
 
 void App::ToggleVerticalSidebar() {
     if (settings_.layout != L"vertical") return;
-    if (!settings_.frameless || settings_.always_sidebar) {
-        if (vertical_collapsed_) {
-            vertical_collapsed_ = false;
-            edge_side_revealed_ = false;
-        } else {
-            vertical_collapsed_ = true;
-            edge_side_revealed_ = false;
-        }
+    if (!settings_.frameless) {
+        vertical_collapsed_ = !vertical_collapsed_;
+        edge_side_revealed_ = false;
     } else {
+        // Frameless vertical: the sidebar is hover-revealed, so this toggles the overlay.
         edge_side_revealed_ = !edge_side_revealed_;
     }
     UpdateFramelessTimer();
@@ -12785,14 +12787,14 @@ static UINT AppearanceChangedMessage() {
     return msg;
 }
 
-// Window chrome / layout settings (vertical sidebar pinning, frameless auto-hide bars, layout, ...).
+// Window chrome / layout settings (frameless auto-hide bars, vertical sidebar, layout, ...).
 // Every normal Blake window is its own process with its own copy of settings.txt, so a change is
 // broadcast to the other windows, which re-read these keys and re-apply them. Without this a second
-// window kept its docked sidebar rail or pinned top bar after "Always show the sidebar / top bar" was
-// turned off in another window, and its Settings page still showed the old switch states.
+// window kept its pinned top bar after "Always show the top bar" was turned off in another window,
+// and its Settings page still showed the old switch state.
 static bool IsWindowChromeSettingKey(const std::wstring& k) {
     return k == L"layout" || k == L"density" || k == L"frameless" || k == L"always_top_bar" ||
-           k == L"always_sidebar" || k == L"auto_expand_tabs" || k == L"sidebar_pos" ||
+           k == L"auto_expand_tabs" || k == L"sidebar_pos" ||
            k == L"rounded_frame" || k == L"centered_addr" || k == L"minimal_url" ||
            k == L"addr_progress" || k == L"show_home";
 }
@@ -12928,7 +12930,7 @@ void App::ReloadWindowChromeFromDisk() {
     if (incognito_ || !hwnd_ || !workspace_id_.empty()) return;
     std::string raw;
     if (!lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) return;
-    bool chan = false, c_frameless = false, c_top = false, c_side = false, c_auto = false, c_layout = false;
+    bool chan = false, c_frameless = false, c_top = false, c_auto = false, c_layout = false;
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t nl = raw.find('\n', pos);
@@ -12951,11 +12953,11 @@ void App::ReloadWindowChromeFromDisk() {
             if ((v == L"normal" || v == L"compact") && settings_.density != v) { settings_.density = v; chan = true; }
         } else if (k == L"sidebar_pos") {
             if ((v == L"left" || v == L"right") && settings_.sidebar_pos != v) { settings_.sidebar_pos = v; chan = true; }
-        } else if (k == L"frameless" || k == L"always_top_bar" || k == L"always_sidebar" || k == L"auto_expand_tabs" ||
+        } else if (k == L"frameless" || k == L"always_top_bar" || k == L"auto_expand_tabs" ||
                    k == L"rounded_frame" || k == L"centered_addr" || k == L"minimal_url" || k == L"addr_progress" || k == L"show_home") {
             if (!ParseBoolVal(v, &b)) continue;
             bool* dst = k == L"frameless" ? &settings_.frameless : k == L"always_top_bar" ? &settings_.always_top_bar
-                      : k == L"always_sidebar" ? &settings_.always_sidebar : k == L"auto_expand_tabs" ? &settings_.auto_expand_tabs
+                      : k == L"auto_expand_tabs" ? &settings_.auto_expand_tabs
                       : k == L"rounded_frame" ? &settings_.rounded_frame : k == L"centered_addr" ? &settings_.centered_addr
                       : k == L"minimal_url" ? &settings_.minimal_url : k == L"addr_progress" ? &settings_.addr_progress
                       : &settings_.show_home;
@@ -12964,7 +12966,6 @@ void App::ReloadWindowChromeFromDisk() {
                 chan = true;
                 if (k == L"frameless") c_frameless = true;
                 else if (k == L"always_top_bar") c_top = true;
-                else if (k == L"always_sidebar") c_side = true;
                 else if (k == L"auto_expand_tabs") c_auto = true;
             }
         }
@@ -12983,12 +12984,8 @@ void App::ReloadWindowChromeFromDisk() {
         KillTimer(hwnd_, kTimerDlPeek);
         edge_top_revealed_ = false;
     }
-    if (c_side) {
-        vertical_collapsed_ = false;
-        edge_side_revealed_ = false;
-    }
     if (c_auto) edge_side_revealed_ = false;
-    if (c_side || c_auto || c_frameless || c_layout) UpdateFramelessTimer();
+    if (c_auto || c_frameless || c_layout) UpdateFramelessTimer();
     if (settings_.layout == L"vertical" && env_) EnsureSidebarController();
     AfterSettingsChanged();
 }
@@ -13459,8 +13456,6 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         ok = ParseBoolVal(v, &b); if (ok) { settings_.frameless = b; vertical_collapsed_ = false; dl_peek_active_ = false; if (hwnd_) KillTimer(hwnd_, kTimerDlPeek); edge_top_revealed_ = false; edge_side_revealed_ = false; UpdateFramelessTimer(); }
     } else if (k == L"always_top_bar") {
         ok = ParseBoolVal(v, &b); if (ok) { settings_.always_top_bar = b; dl_peek_active_ = false; if (hwnd_) KillTimer(hwnd_, kTimerDlPeek); edge_top_revealed_ = false; }
-    } else if (k == L"always_sidebar") {
-        ok = ParseBoolVal(v, &b); if (ok) { settings_.always_sidebar = b; vertical_collapsed_ = false; edge_side_revealed_ = false; UpdateFramelessTimer(); }
     } else if (k == L"auto_expand_tabs") {
         ok = ParseBoolVal(v, &b); if (ok) { settings_.auto_expand_tabs = b; edge_side_revealed_ = false; UpdateFramelessTimer(); }
     } else if (k == L"ctrl_s_sidebar") {
@@ -13547,7 +13542,6 @@ std::string App::SettingsFileText() const {
     data += "delete_exit_mask=" + std::to_string(settings_.delete_exit_mask) + "\r\n";
     wb("frameless", settings_.frameless);
     wb("always_top_bar", settings_.always_top_bar);
-    wb("always_sidebar", settings_.always_sidebar);
     wb("auto_expand_tabs", settings_.auto_expand_tabs);
     wb("ctrl_s_sidebar", settings_.ctrl_s_sidebar);
     ws("sidebar_pos", settings_.sidebar_pos);
@@ -15100,7 +15094,6 @@ std::wstring App::SettingsJson() const {
            L",\"delete_exit_mask\":" + std::to_wstring(settings_.delete_exit_mask) +
            L",\"frameless\":" + jb(settings_.frameless) +
            L",\"always_top_bar\":" + jb(settings_.always_top_bar) +
-           L",\"always_sidebar\":" + jb(settings_.always_sidebar) +
            L",\"auto_expand_tabs\":" + jb(settings_.auto_expand_tabs) +
            L",\"ctrl_s_sidebar\":" + jb(settings_.ctrl_s_sidebar) +
            L",\"sidebar_pos\":\"" + JsonEscape(settings_.sidebar_pos) +
@@ -18367,7 +18360,7 @@ void App::MarkDownloadDone(DownloadItem& d) {
     std::wstring fn = d.file;
     ReleaseDownloadOp(d);
     SaveDownloads();
-    if (settings_.frameless && !settings_.always_top_bar && hwnd_) {
+    if (settings_.frameless && !PinTopBar() && hwnd_) {
         dl_peek_active_ = true;
         edge_top_revealed_ = true;
         edge_side_revealed_ = false; // one hover overlay at a time in frameless
@@ -19969,7 +19962,7 @@ void App::FocusAddressUi() {
     // while it is pending the auto-hidden bar is held open, so the edge timer cannot collapse it in
     // the gap between revealing it and the input taking focus.
     addr_focus_tick_ = GetTickCount64();
-    if (settings_.frameless && !settings_.always_top_bar) {
+    if (settings_.frameless && !PinTopBar()) {
         edge_top_revealed_ = true;
         edge_side_revealed_ = false; // frameless hover shows the top bar or the sidebar, never both
         Layout();
@@ -21513,7 +21506,7 @@ void App::OnUiMessage(const std::wstring& raw) {
     } else if (cmd == L"addrfocus") {
         addr_focus_tick_ = 0; // the address bar answered (focused or blurred): the hold is over
         addr_focused_ = (arg == L"1");
-        if (!addr_focused_ && settings_.frameless && !settings_.always_top_bar) {
+        if (!addr_focused_ && settings_.frameless && !PinTopBar()) {
             edge_top_revealed_ = false;
             Layout();
             ScheduleState(); // the chrome page hides/sets top-hidden from the pushed state, not from the hole

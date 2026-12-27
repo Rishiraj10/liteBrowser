@@ -72,7 +72,7 @@ body.incognito #btnWorkspaces{display:none!important}
 .pavatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 #btnHome,#btnCollapseTabs,.extra-btn{display:none}
 body.show-home #btnHome{display:grid}
-body.layout-vertical:not(.frameless) #btnCollapseTabs,body.layout-vertical.frameless.always-sidebar #btnCollapseTabs{display:grid}
+body.layout-vertical:not(.frameless) #btnCollapseTabs{display:grid}
 .addr-sp{display:none;flex:1 1 0;min-width:0;height:100%}
 body.centered-addr:not(.layout-compact) .addr-sp{display:block}
 
@@ -1098,7 +1098,6 @@ function applyBody(){
   if(settings.show_home)cls.push('show-home');
   if(bmOn)cls.push('bm-visible');
   if(settings.frameless)cls.push('frameless');
-  if(settings.always_sidebar)cls.push('always-sidebar');
   if(state.sidebarDocked)cls.push('sb-docked');
   if(state.incognito)cls.push('incognito');
   if(state.fullscreen)cls.push('fullscreen');
@@ -1113,7 +1112,7 @@ function applyBody(){
   const map={back:$('#btnBack'),fwd:$('#btnFwd'),reload:$('#btnReload'),home:$('#btnHome'),shield:$('#btnShield'),ext:$('#btnExt'),profile:$('#btnProfile'),dl:$('#btnDl')};
   const setDisp=(el,v)=>{if(el&&el.style.display!==v)el.style.display=v;};
   Object.keys(map).forEach(k=>{if(!map[k])return;if(k==='home')setDisp(map[k],(settings.show_home&&!hidden.has('home'))?'grid':'none');else setDisp(map[k],hidden.has(k)?'none':'');});
-  const colBtn=$('#btnCollapseTabs');if(colBtn){const canCol=(layout==='vertical'&&!hidden.has('collapse')&&(!settings.frameless||!!settings.always_sidebar)&&!settings.auto_expand_tabs);setDisp(colBtn,canCol?'grid':'none');const ct=state.sidebarCollapsed?'Expand vertical tabs (Ctrl+S)':'Collapse vertical tabs (Ctrl+S)';if(colBtn.title!==ct)colBtn.title=ct;}
+  const colBtn=$('#btnCollapseTabs');if(colBtn){const canCol=(layout==='vertical'&&!hidden.has('collapse')&&!settings.frameless&&!settings.auto_expand_tabs);setDisp(colBtn,canCol?'grid':'none');const ct=state.sidebarCollapsed?'Expand vertical tabs (Ctrl+S)':'Collapse vertical tabs (Ctrl+S)';if(colBtn.title!==ct)colBtn.title=ct;}
   const ntBtn=$('#btnNewTab');if(ntBtn)setDisp(ntBtn,((layout==='compact'||layout==='dynamic')&&!hidden.has('newtab'))?'grid':'none');
   const ntBtn2=$('#btnNewTab2');if(ntBtn2)setDisp(ntBtn2,(layout==='classic'&&!hidden.has('newtab'))?'grid':'none');
   const exMap={split:$('#btnSplit'),bookmarks:$('#btnBm'),history:$('#btnHist'),deldata:$('#btnDelData'),incognito:$('#btnIncog'),print:$('#btnPrint'),copyurl:$('#btnCopyUrl')};
@@ -2965,7 +2964,6 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
           <div class="srow"><div class="lbl"><div class="t">Minimal URL in the address bar</div><div class="d">Show only the domain when unfocused</div></div><button class="sw" data-bool="minimal_url"></button></div>
           <div class="srow"><div class="lbl"><div class="t">Show loading progress in the address bar</div></div><button class="sw" data-bool="addr_progress"></button></div>
           <div class="srow"><div class="lbl"><div class="t">Frameless mode</div><div class="d">Automatically hide browser UI until you hover the window edge</div></div><button class="sw" data-bool="frameless"></button></div>
-          <div class="srow indent" id="rowAlwaysSide" style="display:none"><div class="lbl"><div class="t">Always show the sidebar</div></div><button class="sw" data-bool="always_sidebar"></button></div>
           <div class="srow indent" id="rowAlwaysTop" style="display:none"><div class="lbl"><div class="t">Always show the top bar</div></div><button class="sw" data-bool="always_top_bar"></button></div>
         </div>
 
@@ -4536,9 +4534,8 @@ function applyData(m){
   if(rAuto)rAuto.style.display=(lay==='vertical')?'flex':'none';
   if(rCenter)rCenter.style.display=(lay!=='compact')?'flex':'none';
   const swRS=$('#swRightSide');if(swRS)swRS.classList.toggle('on',s.sidebar_pos==='right');
-  const rTop=$('#rowAlwaysTop'),rSide=$('#rowAlwaysSide');
-  if(rTop)rTop.style.display=s.frameless?'flex':'none';
-  if(rSide)rSide.style.display=(s.frameless&&lay==='vertical')?'flex':'none';
+  const rTop=$('#rowAlwaysTop');
+  if(rTop)rTop.style.display=(s.frameless&&lay!=='vertical')?'flex':'none';
   if(document.activeElement!==$('#startupInp'))$('#startupInp').value=String(s.startup_urls||'').replace(/\|/g,', ');
   $('#zoomSel').value=String(Math.round(data.zoom||100));
   $('#swAdblock').classList.toggle('on',data.adblock!==false);
