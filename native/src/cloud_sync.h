@@ -107,6 +107,14 @@ extern const wchar_t* const kWsFileMutexName;
 unsigned ApplyMerged(const std::wstring& dataDir, const std::string& localSnapshot,
                      const std::string& mergedSnapshot, bool* skipped);
 
+// Guest mode: erases everything a signed-out (guest) session stored in dataDir - synced
+// collections and synced settings keys (WipeLocalCollections), the session/downloads/container
+// files, and, when includeBrowserProfile is true (no window is using it any more), the guest
+// workspace profile folders and the guest WebView2 profile (cookies, storage, cache). Account
+// profile archives under profiles\ and the cloud sync state are kept. Caller must make sure the
+// folder is not in use when includeBrowserProfile is true.
+void WipeGuestData(const std::wstring& dataDir, bool includeBrowserProfile);
+
 // Remembers that local history was cleared at or after now (seconds since epoch), so the clear
 // is propagated to the cloud on the next sync instead of old entries being merged back in.
 void NoteHistoryCleared(const std::wstring& dataDir);

@@ -3770,7 +3770,8 @@ bool CommitSignIn(const Config& cfg, const std::wstring& dataDir, State* s, cons
     ClearPendingSignInNow(dataDir);
     const std::string prevUid = s->lastUid;
     const std::string prevName = s->lastName;
-    const bool otherAccount = !prevUid.empty() && prevUid != p.uid;
+    const bool guestData = !IsSignedInState(*s); // the active local files belong to Guest, not an account
+    const bool otherAccount = !guestData && !prevUid.empty() && prevUid != p.uid;
     std::string log = "signed in";
     Meta cur = LoadMeta(dataDir);
     const std::string deviceId = cur.deviceId;
@@ -3780,14 +3781,27 @@ bool CommitSignIn(const Config& cfg, const std::wstring& dataDir, State* s, cons
         if (m.deviceId.empty()) m.deviceId = deviceId;
         return m;
     };
-    bool restoring = mode == kChoiceSeparate || (mode < 0 && otherAccount && HasProfileArchive(dataDir, p.uid));
+    bool restoring = mode == kChoiceSeparate || (mode < 0 && !guestData && otherAccount && HasProfileArchive(dataDir, p.uid));
     if (restoring && otherAccount) {
         // Keep both: the previous account's history and settings stay on this PC as its own profile.
         ArchiveActiveProfile(dataDir, prevUid, prevName);
         SyncLog(dataDir, "kept the previous account's history and settings aside as its own local profile");
         log += " with a separate profile";
     }
-    if (restoring) {
+    if (guestData) {
+        // Signing in from Guest: everything the guest session stored is erased right now (never
+        // archived, never merged). The account then starts from its own saved local profile when
+        // it has one, otherwise from its cloud copy (or clean defaults for a new account).
+        WipeGuestData(dataDir, false);
+        if (HasProfileArchive(dataDir, p.uid)) {
+            RestoreProfileArchive(dataDir, p.uid);
+            log += " (guest data erased, saved profile restored)";
+        } else {
+            Meta m = freshMeta();
+            SaveMeta(dataDir, m);
+            log += " (guest data erased)";
+        }
+    } else if (restoring) {
         if (HasProfileArchive(dataDir, p.uid)) {
             RestoreProfileArchive(dataDir, p.uid);
             log += " (saved profile restored)";
@@ -3864,8 +3878,11 @@ bool DoSignIn(const Config& cfg, const std::wstring& dataDir, State* s, std::str
     if (!DoSignInAuth(cfg, &p, message)) return false;
     if (gCancelSignIn.load()) { *message = "Sign-in cancelled."; return false; } // clicked while the tokens were being checked
     const std::string prevUid = s->lastUid;
-    const bool otherAccount = !prevUid.empty() && prevUid != p.uid;
-    if (otherAccount && !HasProfileArchive(dataDir, p.uid) && LocalDataExists(dataDir)) {
+    const bool guestMode = !IsSignedInState(*s);
+    const bool otherAccount = !guestMode && !prevUid.empty() && prevUid != p.uid;
+    // Guest data is never merged into an account: signing in from Guest always erases it (or
+    // restores this account's own saved local profile when it has one, see CommitSignIn).
+    if (!guestMode && otherAccount && !HasProfileArchive(dataDir, p.uid) && LocalDataExists(dataDir)) {
         // This PC still holds another account's history and settings: ask what should happen to
         // them before anything is changed. The tokens wait (sealed) until the user picks.
         if (!SavePendingSignIn(dataDir, p)) { *message = "Could not save the sign-in state to the data folder"; return false; }
@@ -3897,6 +3914,50 @@ bool DoSignInChoice(const Config& cfg, const std::wstring& dataDir, State* s, in
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+static void RemoveTreeNoFollow(const std::wstring& dir) {
+    if (dir.empty()) return;
+    DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(dir.c_str());
+        return;
+    }
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring full = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveTreeNoFollow(full);
+            else {
+                SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(full.c_str());
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (RemoveDirectoryW(dir.c_str())) break;
+        Sleep(80);
+    }
+}
+
+void WipeGuestData(const std::wstring& dataDir, bool includeBrowserProfile) {
+    if (dataDir.empty()) return;
+    WipeLocalCollections(dataDir);
+    const wchar_t* extras[] = {L"session.txt", L"downloads.txt", L"containers.txt"};
+    for (const wchar_t* f : extras) DeleteFileW((dataDir + L"\\" + f).c_str());
+    if (includeBrowserProfile) {
+        // Guest session is completely over: its workspace profiles and the guest browser profile
+        // (cookies, local storage, cache) go as well. Account archives in profiles\ stay.
+        RemoveTreeNoFollow(dataDir + L"\\workspaces");
+        RemoveTreeNoFollow(dataDir + L"\\WebView2");
+    }
+    SyncLog(dataDir, includeBrowserProfile ? "guest session data erased on exit" : "guest data erased on sign-in");
+}
+
 const wchar_t* const kWsFileMutexName = L"Local\\Blake.WorkspacesFile.v1";
 
 // Writes workspaces.txt in the canonical order the reader and Materialize use. Callers hold
@@ -3940,6 +4001,15 @@ int SignInSyncTotal() { return gSignInSyncTotal.load(); }
 void RunJob(Job* job) {
     if (!job) return;
     job->ok = false;
+    // Only one cloud job may read/modify the shared sync state at a time, across every window and
+    // the detached background sync process. If the owning process exits mid-job the lock is
+    // released as abandoned and the next job simply runs again from what is on disk.
+    HANDLE job_mutex = CreateMutexW(nullptr, FALSE, L"Local\\BlakeCloudSyncJob");
+    bool have_job_lock = false;
+    if (job_mutex) {
+        DWORD w = WaitForSingleObject(job_mutex, 120000);
+        have_job_lock = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+    }
     job->cancelled = false;
     job->dataChanged = false;
     Config cfg = LoadConfigFile(job->dataDir);
@@ -3948,9 +4018,32 @@ void RunJob(Job* job) {
     bool dataChanged = false;
     std::string ls, ms;
 
+    if (job_mutex && !have_job_lock) {
+        job->message = "Cloud sync is already running";
+        job->signedInAfter = IsSignedInState(state);
+        job->email = job->signedInAfter ? state.email : std::string();
+        CloseHandle(job_mutex);
+        return;
+    }
     if (job->kind == kJobSignOut) {
         ClearPendingSignInNow(job->dataDir); // a sign-in waiting for a choice is abandoned on sign-out
+        // Sync to the cloud while the account is still signed in, so signing out never loses local
+        // edits that were not uploaded yet. Local data stays on this PC even if the sync fails.
+        bool didSync = false;
+        bool syncOk = true;
+        std::string syncMsg;
+        if (cfg.configured && IsSignedInState(state)) {
+            bool syncChanged = false;
+            didSync = true;
+            syncOk = DoSync(cfg, job->dataDir, &state, &syncMsg, &syncChanged, &ls, &ms);
+            if (syncChanged) dataChanged = true;
+        }
         job->ok = DoSignOut(cfg, job->dataDir, &state, &message);
+        if (!syncOk) {
+            message = "Signed out, but the last sync failed: " + (syncMsg.empty() ? std::string("cloud sync failed") : syncMsg);
+        } else if (job->ok && didSync) {
+            message = "Synced and signed out";
+        }
     } else if (!cfg.configured) {
         if (cfg.loadError == "missing") message = "Cloud sync is not set up yet - add sync_config.json to your Blake data folder";
         else if (cfg.loadError == "invalid") message = "sync_config.json is not valid JSON";
@@ -3990,6 +4083,8 @@ void RunJob(Job* job) {
     job->mergedSnapshot = ms;
     job->signedInAfter = IsSignedInState(state);
     job->email = job->signedInAfter ? state.email : std::string();
+    if (have_job_lock) ReleaseMutex(job_mutex);
+    if (job_mutex) CloseHandle(job_mutex);
 }
 
 unsigned ApplyMerged(const std::wstring& dataDir, const std::string& localSnapshot,

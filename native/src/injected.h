@@ -8,6 +8,24 @@ namespace injected {
 // Runtime pieces of the find widget. Everything is created lazily on first
 // Ctrl+F, so idle pages carry only the two function stubs.
 static const wchar_t* kPageToolsJs = LR"LBFT((function () {
+  // Resize paint report: the host freezes a snapshot over the page while a docked sidebar toggle moves
+  // the page WebView, and lifts it once the resized page has painted its new layout (two animation
+  // frames after the resize event). Runs even while the find bar flag is set.
+  try {
+    if (window === window.top && !window.__lbResizePaint && window.chrome && chrome.webview && chrome.webview.postMessage) {
+      window.__lbResizePaint = true;
+      var lbRpRaf = 0;
+      window.addEventListener('resize', function () {
+        if (lbRpRaf) cancelAnimationFrame(lbRpRaf);
+        lbRpRaf = requestAnimationFrame(function () {
+          lbRpRaf = requestAnimationFrame(function () {
+            lbRpRaf = 0;
+            try { chrome.webview.postMessage('__lb_pagepainted ' + window.innerWidth + 'x' + window.innerHeight); } catch (x) {}
+          });
+        });
+      }, { passive: true });
+    }
+  } catch (e) {}
   if (window.__lbFindOpen) return;
   try {
     if (window === window.top && !document.getElementById('lb-thin-scroll')) {
@@ -42,6 +60,205 @@ static const wchar_t* kPageToolsJs = LR"LBFT((function () {
       }, true);
     }
   } catch (e) {}
+  // Floating search bar for the Vertical layout (Ctrl+Space or the host opens it): a centered
+  // address / search pill drawn in a closed Shadow DOM over the page. Lazy: created on first open.
+  // Double-click inside the bar selects the word; clicking outside or pressing Esc closes it.
+  var sbHost = null, sbShadow = null, sbBar = null, sbInput = null, sbSite = null, sbStar = null, sbZoom = null;
+  var sbOpen = false, sbHasSite = false;
+  var SB_IC_SEARCH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-3.8-3.8"/></svg>';
+  var SB_IC_TUNE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/></svg>';
+  var SB_IC_STAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m12 4.2 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8L12 4.2z"/></svg>';
+  var SB_IC_X = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+  // Overlay icons + cards are built as plain DOM nodes (no innerHTML): pages that enforce Trusted
+  // Types (YouTube, Google, ...) throw on innerHTML assignments, which used to keep the floating
+  // search and the find bar from opening on those sites.
+  var LB_NS = 'http://www.w3.org/2000/svg';
+  function lbSvg(sw, join, kids) {
+    var svg = document.createElementNS(LB_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', sw);
+    svg.setAttribute('stroke-linecap', 'round');
+    if (join) svg.setAttribute('stroke-linejoin', join);
+    kids.forEach(function (d) {
+      var el = document.createElementNS(LB_NS, d[0]);
+      for (var a in d[1]) el.setAttribute(a, d[1][a]);
+      svg.appendChild(el);
+    });
+    return svg;
+  }
+  function lbIcon(kind) {
+    if (kind === 'search') return lbSvg('1.9', '', [['circle', { cx: '11', cy: '11', r: '6.8' }], ['path', { d: 'm20 20-3.8-3.8' }]]);
+    if (kind === 'star') return lbSvg('1.8', 'round', [['path', { d: 'm12 4.2 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8L12 4.2z' }]]);
+    if (kind === 'x') return lbSvg('2.2', '', [['path', { d: 'M6 6l12 12M18 6 6 18' }]]);
+    if (kind === 'find') return lbSvg('2', '', [['circle', { cx: '11', cy: '11', r: '7' }], ['path', { d: 'm20 20-3.6-3.6' }]]);
+    if (kind === 'up') return lbSvg('2.2', 'round', [['path', { d: 'm6 15 6-6 6 6' }]]);
+    if (kind === 'down') return lbSvg('2.2', 'round', [['path', { d: 'm6 9 6 6 6-6' }]]);
+    return lbSvg('1.8', '', [['path', { d: 'M4 8h9M17 8h3M4 16h3M11 16h9' }], ['circle', { cx: '15', cy: '8', r: '2' }], ['circle', { cx: '9', cy: '16', r: '2' }]]);
+  }
+  function lbCss(styleText) {
+    var st = document.createElement('style');
+    st.textContent = styleText;
+    return st;
+  }
+
+  function sbMsg(m) { try { if (window.chrome && chrome.webview) chrome.webview.postMessage(m); } catch (x) {} }
+  function sbColor(name, fb) {
+    try {
+      var root = document.documentElement;
+      if (!root) return fb;
+      var v = (getComputedStyle(root).getPropertyValue(name) || '').trim();
+      if (v) return v;
+    } catch (x) {}
+    return fb;
+  }
+  function sbStop(e) { e.stopPropagation(); }
+
+  function sbBuild() {
+    sbHost = document.createElement('div');
+    sbHost.setAttribute('data-lb-search-host', '1');
+    sbHost.style.cssText = 'all:initial;position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483646;display:block;';
+    sbShadow = sbHost.attachShadow({ mode: 'open' });
+    var card = sbColor('--card', 'rgba(25,27,36,.94)');
+    var text = sbColor('--text', '#eef0f6');
+    var muted = sbColor('--muted', '#98a1b4');
+    var accent = sbColor('--accent', '#ffb694');
+    var surf = sbColor('--lb-surface', 'rgba(128,128,128,.16)');
+    var line = sbColor('--card-b', 'rgba(128,128,128,.34)');
+    sbShadow.appendChild(lbCss(
+      '.bd{position:absolute;left:0;top:0;right:0;bottom:0;background:transparent}' +
+      '.bar{position:absolute;left:50%;top:10px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;width:min(580px,calc(100vw - 28px));height:44px;padding:0 7px 0 8px;border-radius:14px;box-sizing:border-box;' +
+      'background:' + card + ';border:1px solid ' + line + ';color:' + text + ';' +
+      'box-shadow:0 18px 48px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.06);' +
+      'backdrop-filter:blur(22px) saturate(150%);-webkit-backdrop-filter:blur(22px) saturate(150%);' +
+      'font:13.5px/1.3 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;animation:lbsin .16s cubic-bezier(.2,.8,.2,1)}' +
+      '@keyframes lbsin{from{opacity:0;transform:translate(-50%,-8px) scale(.985)}to{opacity:1;transform:translate(-50%,0) scale(1)}}' +
+      'button{flex:0 0 auto;width:30px;height:30px;border:0;border-radius:9px;background:transparent;color:' + muted + ';display:grid;place-items:center;cursor:pointer;padding:0;transition:background .13s,color .13s}' +
+      'button:hover{background:' + surf + ';color:' + text + '}' +
+      'button:active{transform:scale(.93)}' +
+      'button svg{width:16px;height:16px;display:block}' +
+      'button.site{cursor:default}' +
+      'button.site.on{cursor:pointer}' +
+      'button.site.on:hover{color:' + accent + '}' +
+      'button.star.on{color:' + accent + '}' +
+      'button.star[hidden],.zoom[hidden]{display:none}' +
+      'input{flex:1;min-width:0;height:30px;border:0;outline:0;background:transparent;color:' + text + ';font:inherit;padding:0 4px;user-select:text;-webkit-user-select:text}' +
+      'input::placeholder{color:' + muted + '}' +
+      '.zoom{flex:0 0 auto;font-size:10.5px;font-weight:650;color:' + muted + ';padding:2px 6px;border-radius:999px;background:' + surf + ';cursor:pointer;white-space:nowrap}' +
+      '.zoom:hover{color:' + text + '}' +
+      '.sep{width:1px;height:20px;background:' + line + ';margin:0 2px;flex:0 0 auto}'
+    ));
+    var bd = document.createElement('div'); bd.className = 'bd'; sbShadow.appendChild(bd);
+    sbBar = document.createElement('div'); sbBar.className = 'bar'; sbBar.setAttribute('role', 'search'); sbShadow.appendChild(sbBar);
+    sbSite = document.createElement('button'); sbSite.className = 'site'; sbSite.title = 'Site controls'; sbSite.tabIndex = -1; sbBar.appendChild(sbSite);
+    sbInput = document.createElement('input'); sbInput.type = 'text'; sbInput.placeholder = 'Search or type URL'; sbInput.spellcheck = false; sbInput.setAttribute('autocomplete', 'off'); sbInput.setAttribute('aria-label', 'Search or type URL'); sbBar.appendChild(sbInput);
+    sbZoom = document.createElement('span'); sbZoom.className = 'zoom'; sbZoom.title = 'Reset zoom'; sbZoom.hidden = true; sbBar.appendChild(sbZoom);
+    sbStar = document.createElement('button'); sbStar.className = 'star'; sbStar.title = 'Bookmark (Ctrl+D)'; sbStar.tabIndex = -1; sbStar.hidden = true; sbStar.appendChild(lbIcon('star')); sbBar.appendChild(sbStar);
+    var sep = document.createElement('span'); sep.className = 'sep'; sbBar.appendChild(sep);
+    var closeBtn = document.createElement('button'); closeBtn.className = 'close'; closeBtn.title = 'Close (Esc)'; closeBtn.tabIndex = -1; closeBtn.appendChild(lbIcon('x')); sbBar.appendChild(closeBtn);
+    [bd, closeBtn, sbSite, sbStar, sbZoom].forEach(function (el) {
+      el.addEventListener('mousedown', function (e) { e.preventDefault(); sbStop(e); });
+    });
+    bd.addEventListener('click', function () { sbClose(true); });
+    closeBtn.addEventListener('click', function () { sbClose(true); });
+    sbSite.addEventListener('click', function () {
+      if (!sbHasSite) return;
+      var r = sbBar.getBoundingClientRect();
+      sbMsg('__lb_searchpop ' + Math.round(r.top + r.height / 2));
+    });
+    sbStar.addEventListener('click', function () { sbMsg('__lb_searchbookmark'); });
+    sbZoom.addEventListener('click', function () { sbMsg('__lb_searchzoom'); });
+    sbInput.addEventListener('keydown', function (e) {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        var v = sbInput.value.trim();
+        if (!v) { sbClose(true); return; }
+        sbMsg('__lb_searchnav ' + v);
+        sbClose(false);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        sbClose(true);
+      }
+    });
+    sbInput.addEventListener('keyup', sbStop);
+    sbInput.addEventListener('keypress', sbStop);
+    sbInput.addEventListener('input', sbStop);
+    (document.documentElement || document.body).appendChild(sbHost);
+  }
+
+  function sbRender(m) {
+    if (!sbShadow) return;
+    var kind = m.kind || 'web';
+    sbHasSite = kind === 'web';
+    var wantIcon = kind === 'newtab' ? 'search' : 'tune';
+    if (sbSite.getAttribute('data-ic') !== wantIcon) {
+      sbSite.setAttribute('data-ic', wantIcon);
+      while (sbSite.firstChild) sbSite.removeChild(sbSite.firstChild);
+      sbSite.appendChild(lbIcon(wantIcon));
+    }
+    sbSite.classList.toggle('on', sbHasSite);
+    sbSite.title = sbHasSite ? 'Site controls' : '';
+    sbStar.hidden = !sbHasSite;
+    sbStar.classList.toggle('on', !!m.bookmarked);
+    sbStar.title = m.bookmarked ? 'Remove bookmark (Ctrl+D)' : 'Bookmark (Ctrl+D)';
+    if (m.zoomed && m.zoom) { sbZoom.hidden = false; sbZoom.textContent = Math.round(m.zoom) + '%'; }
+    else { sbZoom.hidden = true; sbZoom.textContent = ''; }
+  }
+
+  function sbOpenWith(m) {
+    if (!document.documentElement && !document.body) return false;
+    if (!sbHost || !sbHost.isConnected) sbBuild();
+    sbRender(m);
+    sbInput.value = typeof m.value === 'string' ? m.value : '';
+    sbOpen = true;
+    try { sbInput.focus(); sbInput.select(); } catch (e) {}
+    return true;
+  }
+
+  function sbClose(notify) {
+    sbOpen = false;
+    if (sbHost && sbHost.parentNode) sbHost.parentNode.removeChild(sbHost);
+    sbHost = null; sbShadow = null; sbBar = null; sbInput = null; sbSite = null; sbStar = null; sbZoom = null;
+    if (notify) sbMsg('__lb_searchclose');
+  }
+
+  function sbOnMessage(m) {
+    if (m.open) {
+      if (sbOpen && sbHost) {
+        sbRender(m);
+        sbInput.value = typeof m.value === 'string' ? m.value : '';
+        try { sbInput.focus(); sbInput.select(); } catch (e) {}
+        return;
+      }
+      if (!sbOpenWith(m)) {
+        document.addEventListener('DOMContentLoaded', function () { if (m.open) sbOpenWith(m); }, { once: true });
+      }
+    } else {
+      sbClose(false);
+    }
+  }
+
+  if (window === window.top) {
+    try {
+      if (window.chrome && chrome.webview && chrome.webview.addEventListener) {
+        chrome.webview.addEventListener('message', function (ev) {
+          var m = ev.data;
+          if (m && m.type === '__lb_searchbar') sbOnMessage(m);
+        });
+      }
+    } catch (e) {}
+    document.addEventListener('keydown', function (e) {
+      if (!sbOpen || e.key !== 'Escape') return;
+      // Esc while focus is outside the bar (e.g. moved back to the page) still closes it.
+      var p = e.composedPath ? e.composedPath() : [];
+      if (p.length && p[0] === sbHost) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sbClose(true);
+    }, true);
+  }
   var hostEl = null, shadow = null, input = null, countEl = null;
   var ranges = [], idx = 0, lastQuery = '', timer = 0;
   var supportsHL = false;
@@ -219,8 +436,7 @@ static const wchar_t* kPageToolsJs = LR"LBFT((function () {
     hostEl.setAttribute('data-lb-find-host', '1');
     hostEl.style.cssText = 'all:initial;position:fixed;top:12px;right:18px;z-index:2147483647;display:block;';
     shadow = hostEl.attachShadow({ mode: 'open' });
-    shadow.innerHTML =
-      '<style>' +
+    shadow.appendChild(lbCss(
       '.bar{display:flex;align-items:center;gap:4px;height:42px;padding:0 6px 0 11px;border-radius:12px;' +
       'background:rgba(25,27,36,.93);border:1px solid rgba(255,255,255,.14);color:#eef0f6;' +
       'box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08);' +
@@ -236,22 +452,16 @@ static const wchar_t* kPageToolsJs = LR"LBFT((function () {
       'button:hover{background:rgba(255,255,255,.12);color:#fff}' +
       'button:active{transform:scale(.93)}' +
       'button:disabled{opacity:.35;pointer-events:none}' +
-      '.sep{width:1px;height:18px;background:rgba(255,255,255,.12);margin:0 2px;flex:0 0 auto}' +
-      '</style>' +
-      '<div class="bar" role="search">' +
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>' +
-      '<input type="text" placeholder="Find in page" spellcheck="false" autocomplete="off" aria-label="Find in page">' +
-      '<span class="cnt"></span>' +
-      '<button class="prev" title="Previous match (Shift+Enter)" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg></button>' +
-      '<button class="next" title="Next match (Enter)" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>' +
-      '<span class="sep"></span>' +
-      '<button class="close" title="Close (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>' +
-      '</div>';
-    input = shadow.querySelector('input');
-    countEl = shadow.querySelector('.cnt');
-    var prev = shadow.querySelector('.prev');
-    var next = shadow.querySelector('.next');
-    var closeBtn = shadow.querySelector('.close');
+      '.sep{width:1px;height:18px;background:rgba(255,255,255,.12);margin:0 2px;flex:0 0 auto}'
+    ));
+    var fbar = document.createElement('div'); fbar.className = 'bar'; fbar.setAttribute('role', 'search'); shadow.appendChild(fbar);
+    fbar.appendChild(lbIcon('find'));
+    input = document.createElement('input'); input.type = 'text'; input.placeholder = 'Find in page'; input.spellcheck = false; input.setAttribute('autocomplete', 'off'); input.setAttribute('aria-label', 'Find in page'); fbar.appendChild(input);
+    countEl = document.createElement('span'); countEl.className = 'cnt'; fbar.appendChild(countEl);
+    var prev = document.createElement('button'); prev.className = 'prev'; prev.title = 'Previous match (Shift+Enter)'; prev.disabled = true; prev.appendChild(lbIcon('up')); fbar.appendChild(prev);
+    var next = document.createElement('button'); next.className = 'next'; next.title = 'Next match (Enter)'; next.disabled = true; next.appendChild(lbIcon('down')); fbar.appendChild(next);
+    var fsep = document.createElement('span'); fsep.className = 'sep'; fbar.appendChild(fsep);
+    var closeBtn = document.createElement('button'); closeBtn.className = 'close'; closeBtn.title = 'Close (Esc)'; closeBtn.appendChild(lbIcon('x')); fbar.appendChild(closeBtn);
     prev.addEventListener('mousedown', stop);
     next.addEventListener('mousedown', stop);
     closeBtn.addEventListener('mousedown', stop);

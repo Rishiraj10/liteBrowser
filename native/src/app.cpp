@@ -53,14 +53,18 @@
 namespace {
 
 static void GetBorderMetrics(HWND hwnd, int* out_x, int* out_y);
+// Defined next to the WIC helpers below; snapshots the screen rect and returns a JPEG data: URL.
+static std::wstring UiCaptureBackdropUrl(int sx, int sy, int sw, int sh);
 
 const wchar_t kMainClass[] = L"LiteBrowser.MainWindow.V2";
 const wchar_t kMenuClass[] = L"LiteBrowser.PopupMenu.v1";
 const wchar_t kSidebarClass[] = L"LiteBrowser.VerticalSidebar.v1";
+const wchar_t kWinCtlClass[] = L"LiteBrowser.VerticalWinCtl.v1";
 const wchar_t kPanelClass[] = L"LiteBrowser.ShieldsPanel.v1";
 const wchar_t kPermClass[] = L"LiteBrowser.PermissionPrompt.v1";
 const wchar_t kPermBlockClass[] = L"LiteBrowser.PermissionClickBlock.v1";
 const wchar_t kFrameClass[] = L"LiteBrowser.FrameOverlay.v1";
+const wchar_t kSideMaskClass[] = L"LiteBrowser.SideMask.v1";
 const wchar_t kTabGhostClass[] = L"LiteBrowser.TabGhost.v1";
 const wchar_t kToastClass[] = L"LiteBrowser.Toast.v1";
 const wchar_t kCloseConfirmClass[] = L"LiteBrowser.CloseConfirm.v1";
@@ -92,6 +96,14 @@ const int kTimerIdle = 19;                     // Memory Saver: lower memory pri
 const int kTimerSidebarBackdrop = 20;          // re-capture the sidebar's over-the-page snapshot after the active page changes under it
 const int kTimerToastAnim = 21;                // toast popup slide/fade in and out
 const int kTimerDlWatch = 22;                  // download watchdog: settles downloads whose WebView2 state never changes
+const int kTimerWinctlReveal = 23;             // reveal the window-controls widget popup after its first painted frame (or fallback)
+const int kTimerSidebarRail = 24;              // fallback: collapse the sidebar rail even if the page never acks the rail layout
+const int kTimerSidebarAnim = 25;              // drives the docked sidebar popup width animation (rail <-> expanded)
+const int kTimerEdgeFast = 26;                 // fast edge polling while an auto-expand hover collapse waits for the rail paint ack
+const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
+const UINT kSideMaskSettleMs = 36;             // settle time after the resized page reports its paint before the mask is lifted
+const UINT kSideMaskFallbackMs = 160;          // fallback lift when the page never reports a paint (internal pages)
+const int kSidebarAnimMs = 170;                // full rail <-> expanded slide duration (shorter for partial distances)
 const ULONGLONG kBalancedSuspendDelayMs = 30000; // how long a hidden tab stays alive in Balanced before it may be suspended
 const ULONGLONG kIdleLowDelayMs = 30000;       // how long Blake must be unfocused or idle before Memory Saver lowers priority
 
@@ -5529,6 +5541,154 @@ std::wstring ResolveAppDataDir() {
     return base + L"\\LiteBrowser";
 }
 
+// --- Guest session tracking across Blake windows -------------------------------------------
+// Every Blake browser window is its own process. A shared registry (one named file mapping per
+// data folder) lists the PIDs of the open non-incognito windows. When the last one closes while
+// the profile is in Guest state (not signed in), all guest session data is erased.
+static std::wstring UiWinRegName() {
+    std::wstring dir = ResolveAppDataDir();
+    for (auto& c : dir) c = (wchar_t)towlower(c);
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t c : dir) { h ^= (unsigned long long)c; h *= 1099511628211ULL; }
+    wchar_t buf[96] = {};
+    swprintf_s(buf, L"Local\\BlakeUiWin_lock_%08llX", h);
+    return buf;
+}
+
+static std::wstring UiWinListPath() { return ResolveAppDataDir() + L"\\ui_windows.txt"; }
+
+static bool UiWinPidAlive(DWORD pid) {
+    if (!pid) return false;
+    if (pid == GetCurrentProcessId()) return true;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(p, &code) && code == STILL_ACTIVE;
+    CloseHandle(p);
+    return alive;
+}
+
+static std::vector<DWORD> UiWinReadPids() {
+    std::vector<DWORD> out;
+    std::string raw;
+    if (!lb::ReadFileUtf8(UiWinListPath(), &raw)) return out;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        if (nl == std::string::npos) nl = raw.size();
+        std::string line = raw.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.empty()) continue;
+        char* end = nullptr;
+        unsigned long v = strtoul(line.c_str(), &end, 10);
+        if (end && *end == '\0' && v > 0) out.push_back((DWORD)v);
+    }
+    return out;
+}
+
+static void UiWinWritePids(const std::vector<DWORD>& pids) {
+    std::string out;
+    for (DWORD pid : pids) out += std::to_string((unsigned long)pid) + "\r\n";
+    lb::WriteFileUtf8Atomic(UiWinListPath(), out);
+}
+
+static void UiWindowRegister() {
+    std::wstring lock_name = UiWinRegName();
+    HANDLE lock = CreateMutexW(nullptr, FALSE, lock_name.c_str());
+    if (lock) WaitForSingleObject(lock, 3000);
+    std::vector<DWORD> pids;
+    for (DWORD pid : UiWinReadPids()) if (UiWinPidAlive(pid)) pids.push_back(pid);
+    DWORD me = GetCurrentProcessId();
+    if (std::find(pids.begin(), pids.end(), me) == pids.end()) pids.push_back(me);
+    UiWinWritePids(pids);
+    if (lock) { ReleaseMutex(lock); CloseHandle(lock); }
+}
+
+// Removes this window from the registry and returns true when no other Blake window is open.
+static bool UiWindowUnregisterIsLast() {
+    std::wstring lock_name = UiWinRegName();
+    HANDLE lock = CreateMutexW(nullptr, FALSE, lock_name.c_str());
+    if (lock) WaitForSingleObject(lock, 3000);
+    DWORD me = GetCurrentProcessId();
+    std::vector<DWORD> remain;
+    for (DWORD pid : UiWinReadPids()) if (pid != me && UiWinPidAlive(pid)) remain.push_back(pid);
+    UiWinWritePids(remain);
+    bool last = remain.empty();
+    if (lock) { ReleaseMutex(lock); CloseHandle(lock); }
+    return last;
+}
+
+// Every browser window starts one detached watcher (--bg-watch <pid> <data dir>) that waits for
+// the window process to end - normal close, crash or force-kill - and, once no Blake window is
+// left, runs the final step from what is on disk: a cloud sync while signed in, or the guest
+// data wipe while in Guest state. Local data is written atomically on every change, so a killed
+// window never loses what it had saved, and the sync store is record/HLC based so re-running it
+// updates records in place instead of duplicating them locally or in the cloud.
+static void LaunchBgWatcher(const std::wstring& data_dir) {
+    wchar_t exe[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH || data_dir.empty()) return;
+    std::wstring cmd = L"\"" + std::wstring(exe, n) + L"\" --bg-watch " + std::to_wstring((unsigned long)GetCurrentProcessId()) +
+                      L" \"" + data_dir + L"\"";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+// Under the registry lock: prunes dead windows and, when none is left, lets exactly one watcher
+// claim the final cleanup of this close (so two windows closing together never both run it).
+static bool UiWinClaimFinalCleanup() {
+    std::wstring lock_name = UiWinRegName();
+    HANDLE lock = CreateMutexW(nullptr, FALSE, lock_name.c_str());
+    if (lock) WaitForSingleObject(lock, 5000);
+    std::vector<DWORD> alive;
+    for (DWORD pid : UiWinReadPids()) if (UiWinPidAlive(pid)) alive.push_back(pid);
+    UiWinWritePids(alive);
+    bool claim = false;
+    if (alive.empty()) {
+        std::wstring claim_path = ResolveAppDataDir() + L"\\ui_close_claim.txt";
+        std::string raw;
+        unsigned long long last = 0;
+        if (lb::ReadFileUtf8(claim_path, &raw)) last = _strtoui64(raw.c_str(), nullptr, 10);
+        unsigned long long now = GetTickCount64();
+        if (last == 0 || now < last || now - last > 3000) {
+            lb::WriteFileUtf8Atomic(claim_path, std::to_string(now));
+            claim = true;
+        }
+    }
+    if (lock) { ReleaseMutex(lock); CloseHandle(lock); }
+    return claim;
+}
+
+static void BgWatcherRun(DWORD target_pid, const std::wstring& data_dir) {
+    // Wait for the window process to end for any reason (closed, crashed, killed).
+    HANDLE target = OpenProcess(SYNCHRONIZE, FALSE, target_pid);
+    if (target) { WaitForSingleObject(target, INFINITE); CloseHandle(target); }
+    // Let the OS finish tearing the process down before looking at the registry / files.
+    Sleep(350);
+    if (!UiWinClaimFinalCleanup()) return;
+    if (!cloud::ReadStatus(data_dir).signedIn) {
+        // Guest window(s) all closed: erase everything the guest session stored.
+        cloud::WipeGuestData(data_dir, true);
+        return;
+    }
+    // Signed in: push whatever is saved on disk (including edits made just before a crash or
+    // kill). One job, serialized with any other sync through the cloud job lock; records are
+    // merged by key and HLC, so re-running after an interrupted sync never duplicates data.
+    cloud::Job job;
+    job.kind = cloud::kJobSync;
+    job.dataDir = data_dir;
+    job.hwnd = nullptr;
+    cloud::RunJob(&job);
+}
+
 static bool DeleteDirRecursive(const std::wstring& dir);
 
 // Every workspace keeps its whole profile (settings, history, bookmarks, pinned tabs, site
@@ -5831,7 +5991,7 @@ public:
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
     HBRUSH bg_brush_ = nullptr;
-    std::wstring data_dir_, ui_dir_, chrome_path_, newtab_path_, settings_path_, extensions_path_, menu_path_, submenu_path_, sidebar_path_, view_source_path_, chrome_url_, newtab_url_, settings_url_, extensions_url_, menu_url_, submenu_url_, sidebar_url_;
+    std::wstring data_dir_, ui_dir_, chrome_path_, newtab_path_, settings_path_, extensions_path_, menu_path_, submenu_path_, sidebar_path_, wctl_path_, view_source_path_, chrome_url_, newtab_url_, settings_url_, extensions_url_, menu_url_, submenu_url_, sidebar_url_, wctl_url_;
     std::wstring root_data_dir_; // shared root data folder: workspace registry + Blake Cloud Service state (data_dir_ is the workspace's own folder in a workspace window)
     std::wstring incognito_udf_;
     std::wstring initial_raw_;
@@ -5957,6 +6117,21 @@ public:
     bool sidebar_requested_ = false;
     bool sidebar_ready_ = false;
     bool sidebar_visible_ = false;
+    // Docked Vertical sidebar geometry: the popup width animates smoothly between the rail (42 CSS px)
+    // and the expanded panel (184 CSS px) while the WebView always stays laid out at 184px and is
+    // clipped by the popup. sidebar_rail_shown_ is the settled geometry (true = rail); while an
+    // animation or a pending collapse is in flight sidebar_w_px_ holds the current popup width.
+    bool sidebar_rail_shown_ = false;
+    int sidebar_w_px_ = 0;            // current docked popup width in physical px (0 = not initialized yet)
+    int sidebar_rail_ack_ = -1;       // last sidebarRail layout value the page reported painted (-1 = none / stale)
+    int sidebar_page_layout_ = -1;    // last railshown layout requested from the page (-1 = none yet)
+    bool sidebar_anim_active_ = false;   // popup width animation running
+    bool sidebar_anim_expand_ = false;   // running animation grows toward the expanded panel
+    bool sidebar_anim_pending_ = false;  // collapse requested: page is switching to the rail, popup waits for its ack
+    int sidebar_anim_from_px_ = 0;
+    int sidebar_anim_to_px_ = 0;
+    ULONGLONG sidebar_anim_t0_ = 0;
+    int sidebar_anim_dur_ = kSidebarAnimMs;
     // The freshly shown sidebar popup stays fully transparent (layered alpha 0, on-screen and
     // compositing, but invisible) until its WebView has
     // presented its first real frame, so the compositor's blank white surface never shows on screen.
@@ -5964,6 +6139,37 @@ public:
     bool sidebar_alpha_hidden_ = false;
     ULONGLONG sidebar_alpha_since_ = 0;    // tick when the popup was shown transparent; 0 while opaque
     bool vertical_collapsed_ = false;
+    // Vertical layout: a focus-address request arrived before the sidebar page was ready. It is
+    // posted as {"type":"focusaddr"} as soon as the page reports sidebarready.
+    bool sidebar_focus_addr_pending_ = false;
+    // Vertical layout floating search bar (Ctrl+Space): the active tab whose page currently shows the
+    // injected overlay, and whether the host believes it is open (toggled by shortcut / sidebar).
+    bool searchbar_open_ = false;
+    int searchbar_tab_ = 0;
+    // Vertical layout window-controls widget (top-right corner popup, separate from the sidebar).
+    HWND wctl_hwnd_ = nullptr;
+    ICoreWebView2Controller* wctl_controller_ = nullptr;
+    ICoreWebView2* wctl_webview_ = nullptr;
+    EventRegistrationToken wctl_msg_tok_{};
+    bool wctl_requested_ = false;
+    bool wctl_ready_ = false;
+    bool wctl_visible_ = false;
+    bool wctl_revealed_ = false;       // frameless Vertical: pointer is hovering the widget area
+    bool wctl_painted_ = false;
+    bool wctl_alpha_hidden_ = true;    // popup still transparent until its first real frame
+    ULONGLONG wctl_alpha_since_ = 0;
+    bool wctl_z_dirty_ = false;
+    bool wctl_rgn_on_ = false;
+    RECT last_wctl_win_rc_{};
+    RECT last_wctl_rgn_{};
+    RECT last_wctl_ctl_rc_{};
+    int last_wctl_rgn_rad_ = 0;
+    bool has_last_wctl_ctl_ = false;
+    std::wstring last_wctl_state_msg_;
+    // Vertical layout popup anchor: CSS px of the button inside the sidebar panel (relative to its
+    // top-left, sent by the sidebar page right before a popup command). -1 = default (top of panel).
+    int vert_anchor_x_ = -1;
+    int vert_anchor_y_ = -1;
 
     // Shields panel (popup WebView opened from the toolbar shield icon).
     ICoreWebView2Controller* panel_controller_ = nullptr;
@@ -6019,6 +6225,7 @@ public:
     bool close_requested_ = false;
     bool close_ready_ = false;
     bool close_confirmed_ = false;         // user already answered "Close all" in the popup for this close
+    std::wstring close_modal_bg_url_;       // frosted backdrop snapshot shown behind the modal close-all dialog
     std::wstring close_path_;
     std::wstring close_url_;
     // Tab dropped onto another Blake window (this window is the target of the offer).
@@ -6056,6 +6263,8 @@ public:
     std::wstring sidebar_backdrop_url_;      // data: URL of the last page snapshot (empty = none)
     std::wstring last_sidebar_backdrop_msg_; // last lb-backdrop message posted to the sidebar page
     bool sidebar_backdrop_is_page_ = false;  // snapshot is a full capture of the active page WebView (anchored to its bounds)
+    bool sidebar_backdrop_fixed_ = false;    // width-animation snapshot: keep the pre-captured page strip anchored at its screen rect
+    RECT sidebar_backdrop_fixed_scr_{};      // screen rect of that pre-captured strip
     unsigned sidebar_backdrop_gen_ = 0;      // generation of the async page capture, so late results are dropped
     int sidebar_backdrop_tab_ = 0;           // tab id the snapshot depicts (it is dropped as soon as another tab is active)
     bool sidebar_over_page_ = false;         // the shown panel currently overlaps the content page (a page snapshot belongs under it)
@@ -6067,6 +6276,15 @@ public:
     RECT last_sidebar_rgn_{};
     int last_sidebar_rgn_rad_ = 0;
     RECT last_content_rc_{};
+    // Freeze-frame mask over the page WebView while a docked sidebar toggle moves it. WebView2 keeps
+    // presenting its previous frame anchored at the new top-left for a few frames after put_Bounds,
+    // leaving a dark strip where the page used to be; a snapshot of the old page area covers the old
+    // rect (and the chrome backdrop covers the strip) until the resized page has painted again.
+    HWND side_mask_hwnd_ = nullptr;
+    bool side_mask_active_ = false;
+    int side_mask_tab_ = 0;
+    RECT side_mask_rc_{};      // client rect of the page before the move (held as the frame hole while active)
+    RECT side_mask_new_rc_{};  // client rect of the page after the move
     RECT last_ui_rc_{};
     bool last_ui_vis_ = false;
     bool has_last_ui_rc_ = false;
@@ -6143,6 +6361,8 @@ public:
     void FindUiChildHwnd();
     void RaiseUiChild();
     void ApplyUiHoleRegion(int w, int h);
+    void MaybeBeginSideMask(const RECT& new_rc);
+    void EndSideMask(bool apply_hole);
     bool FrameBackdropOn() const;
     RECT FrameHoleRect() const;
     std::wstring CssPx(int px) const;
@@ -6367,6 +6587,13 @@ public:
     int SidebarGapPx() const;
     int PageTopPx() const;
     int SidebarTopPx() const;
+    bool DesiredSidebarRail() const;
+    int DockedSidebarWidthPx(bool rail) const;
+    void StartSidebarWidthAnim(bool expand, int from_px);
+    void OnSidebarAnimTimer();
+    void FinishSidebarWidthAnim();
+    void RefreshSidebarRailShown(bool force);
+    bool CloseConfirmActive() const;
     int CalcSidebarWidth() const;
     int CalcSidebarFullWidth() const;
     int CalcContentSidebarReserve() const;
@@ -6408,6 +6635,7 @@ public:
     void SweepCookies(Tab* t, const std::wstring& site);
     void ClearSiteData(const std::wstring& site);
     void PositionSidebarPopup();
+    void HideSidebarPopupNow();
     void ClearSidebarBackdrop();
     void ScheduleSidebarBackdropRefresh(int delay_ms);
     void ArmSidebarBackdropRetry();
@@ -6415,6 +6643,15 @@ public:
     void OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url);
     void RevealSidebar();
     void OnSidebarController(HRESULT hr, ICoreWebView2Controller* c);
+    bool WinCtlShouldShow() const;
+    void WinCtlBox(int win_w, int win_h, int* x, int* y, int* w, int* h) const;
+    void EnsureWinCtlController();
+    void PositionWinCtlPopup();
+    void HideWinCtlPopupNow();
+    void RevealWinCtl();
+    void OnWinCtlController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnWinCtlMessage(const std::wstring& raw);
+    void PushWinCtlState();
     void OnPanelController(HRESULT hr, ICoreWebView2Controller* c);
     void OnSidebarMessage(const std::wstring& raw);
     void ToggleVerticalSidebar();
@@ -6449,6 +6686,8 @@ public:
     void SetMinimizedState(bool min);
     void PositionMenuPopup();
     void PositionSubmenuPopup();
+    void SetVertPopupAnchor(const std::wstring& arg);
+    bool VerticalPopupPos(int w, int h, UINT dpi, int* out_x, int* out_y);
     void PinTab(int id, bool pin);
     void ReturnTabToPinnedUrl(int id);
     void UpdatePinnedUrl(int id);
@@ -6690,6 +6929,11 @@ public:
     void Layout();
     void FocusActiveContent();
     void FocusAddressUi();
+    void OpenFloatingSearch();
+    void CloseFloatingSearch(bool focus_content);
+    void ToggleFloatingSearch();
+    void PushFloatingSearchState();
+    std::wstring FloatingSearchJson();
     void OpenExternal(const std::wstring& raw);
     void ScheduleState();
     void SendStateNow();
@@ -6743,6 +6987,7 @@ void ZoomManager::SetZoom(int pct) {
         ApplyToController(t->controller, current_zoom_pct_);
     }
     app->ScheduleState();
+    if (app->searchbar_open_) app->PushFloatingSearchState();
 }
 
 void ZoomManager::StepZoom(int direction) {
@@ -6901,6 +7146,7 @@ struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompleted
         else if (id == -1) app->OnMenuController(hr, c);
         else if (id == -2) app->OnSubmenuController(hr, c);
         else if (id == -3) app->OnSidebarController(hr, c);
+        else if (id == -13) app->OnWinCtlController(hr, c);
         else if (id == -4) app->OnExtPopupController(hr, c);
         else if (id == -9) app->OnPanelController(hr, c);
         else if (id == -10) app->OnPermController(hr, c);
@@ -8999,6 +9245,10 @@ void App::SyncEnginePerms() {
 // ---------------------------------------------------------------------------
 void App::RequestCloseWindow() {
     if (shutting_down_ || !hwnd_) return;
+    // Closing starts now: pull this window's owned popups off screen at once so they can never sit
+    // frozen over the desktop while the close confirmation / teardown runs. Cancel restores them.
+    HideSidebarPopupNow();
+    HideWinCtlPopupNow();
     // A workspace window closes straight away: its tabs are kept in the workspace's saved set, so
     // there is nothing to lose and no "Close all tabs?" prompt.
     if (!workspace_id_.empty()) {
@@ -9017,6 +9267,13 @@ void App::RequestCloseWindow() {
 void App::CloseWindowNow() {
     if (shutting_down_) return;
     HWND h = hwnd_;
+    // Everything is saved locally as it changes; save the remaining window state (session or
+    // workspace tabs) right now so the cloud hand-off below syncs exactly what is open.
+    if (workspace_id_.empty()) SaveSession();
+    else WorkspaceSyncTabs();
+    // Final cloud upload and (in Guest state) the guest data wipe are done by this window's
+    // detached watcher process as soon as this process is gone - whether it closed normally,
+    // crashed or was force-killed. Shutdown flushes all local data first.
     Shutdown();
     if (h) DestroyWindow(h);
 }
@@ -9051,31 +9308,51 @@ void App::ShowCloseConfirm() {
     if (shutting_down_ || tabs_.size() <= 1) return;
     EnsureCloseConfirm();
     if (!close_hwnd_) { CloseWindowNow(); return; } // no prompt possible: never trap the user in a window that won't close
+    // Modal frosted backdrop: snapshot the whole client area as it looks right now (sidebar and
+    // window-controls popups included) BEFORE they hide, so the overlay can frost the real window
+    // behind the dialog. Capturing after showing the overlay would only photograph the overlay.
+    close_modal_bg_url_.clear();
+    if (hwnd_) {
+        RECT rc{}; GetClientRect(hwnd_, &rc);
+        POINT tl{0, 0}; ClientToScreen(hwnd_, &tl);
+        int cw = (int)(rc.right - rc.left), ch = (int)(rc.bottom - rc.top);
+        if (cw >= 8 && ch >= 8) close_modal_bg_url_ = UiCaptureBackdropUrl(tl.x, tl.y, cw, ch);
+    }
     PositionCloseConfirm();
     PushCloseState();
     ShowWindow(close_hwnd_, SW_SHOW);
-    PositionCloseConfirm(); // raise above the page webviews
+    Layout();                // now that the dialog is visible: sidebar/wctl hide, overlay covers all
+    PositionCloseConfirm();  // raise above the page webviews
     if (close_controller_) close_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
 
 void App::HideCloseConfirm() {
+    bool was_visible = close_hwnd_ && IsWindowVisible(close_hwnd_);
     if (close_hwnd_) ShowWindow(close_hwnd_, SW_HIDE);
+    close_modal_bg_url_.clear();
+    // The modal overlay hid the sidebar and window-controls popups; bring them back for the layout.
+    if (was_visible && hwnd_ && !shutting_down_ && !fullscreen_) Layout();
 }
 
 void App::PositionCloseConfirm() {
     if (!hwnd_ || !close_hwnd_) return;
     UINT dpi = GetDpiForWindow(hwnd_); if (!dpi) dpi = 96;
-    int w = MulDiv(408, dpi, 96), h = MulDiv(186, dpi, 96);
-    // Centered in the page area; child coordinates are main-window client coordinates.
-    RECT cr = last_content_rc_;
-    if (cr.right - cr.left < 8 || cr.bottom - cr.top < 8) {
-        RECT rc{}; GetClientRect(hwnd_, &rc);
-        cr = rc;
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    int w = std::max(1, (int)(rc.right - rc.left));
+    int h = std::max(1, (int)(rc.bottom - rc.top));
+    // Full client-area overlay: it blocks clicks to every WebView below it (chrome UI, pages) while
+    // the sidebar and window-controls popups are hidden by the modal state. The dialog card itself
+    // is centered inside this overlay by its HTML. Clip to the window's rounded frame when enabled.
+    bool rf = settings_.rounded_frame && !fullscreen_;
+    if (rf) {
+        int rad = MulDiv(16, dpi, 96);
+        HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
+        if (rgn && !SetWindowRgn(close_hwnd_, rgn, TRUE)) DeleteObject(rgn);
+    } else {
+        SetWindowRgn(close_hwnd_, nullptr, TRUE);
     }
-    int x = cr.left + std::max(0, ((int)(cr.right - cr.left) - w) / 2);
-    int y = cr.top + std::max(0, ((int)(cr.bottom - cr.top) - h) / 2);
-    RoundDialogChild(close_hwnd_, w, h, dpi);
-    SetWindowPos(close_hwnd_, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+    SetWindowPos(close_hwnd_, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE);
     if (close_controller_) {
         RECT b{0, 0, w, h};
         close_controller_->put_Bounds(b);
@@ -9084,7 +9361,8 @@ void App::PositionCloseConfirm() {
 
 void App::PushCloseState() {
     if (!close_webview_ || !close_ready_) return;
-    std::wstring j = L"{\"type\":\"clcstate\",\"tabs\":" + std::to_wstring(tabs_.size()) + L"}";
+    std::wstring j = L"{\"type\":\"clcstate\",\"tabs\":" + std::to_wstring(tabs_.size()) +
+                     L",\"bg\":\"" + close_modal_bg_url_ + L"\"}";
     close_webview_->PostWebMessageAsJson(j.c_str());
 }
 
@@ -9160,7 +9438,7 @@ static HWND BlakeMainWindowAtPoint(POINT pt) {
     if (!root) return nullptr;
     wchar_t cls[64] = {};
     if (!GetClassNameW(root, cls, 64)) return nullptr;
-    if (wcscmp(cls, kSidebarClass) == 0) {
+    if (wcscmp(cls, kSidebarClass) == 0 || wcscmp(cls, kWinCtlClass) == 0) {
         root = GetWindow(root, GW_OWNER);
         if (!root) return nullptr;
         if (!GetClassNameW(root, cls, 64)) return nullptr;
@@ -9401,7 +9679,10 @@ void App::PositionRestorePrompt() {
     }
     int margin = MulDiv(10, dpi, 96);
     int x = (int)cr.right - w - margin;
-    int y = (int)cr.top + MulDiv(8, dpi, 96);
+    // Vertical layout has no top bar: its window-controls widget sits in the top-right corner of the
+    // window (y = 2..36 logical px), so push the dialog below it instead of overlapping the buttons.
+    int top_off = (settings_.layout == L"vertical") ? 48 : 8;
+    int y = (int)cr.top + MulDiv(top_off, dpi, 96);
     if (x + w > cr.right) x = cr.right - w;
     if (x < cr.left) x = cr.left;
     if (y + h > cr.bottom) y = cr.bottom - h;
@@ -11227,6 +11508,7 @@ bool App::OnCreate() {
     menu_path_ = ui_dir_ + L"\\menu.html";
     submenu_path_ = ui_dir_ + L"\\submenu.html";
     sidebar_path_ = ui_dir_ + L"\\sidebar.html";
+    wctl_path_ = ui_dir_ + L"\\winctl.html";
     view_source_path_ = data_dir_ + L"\\view-source.html";
     chrome_url_ = FileUrlFromPath(chrome_path_);
     newtab_url_ = FileUrlFromPath(newtab_path_);
@@ -11235,6 +11517,7 @@ bool App::OnCreate() {
     menu_url_ = FileUrlFromPath(menu_path_);
     submenu_url_ = FileUrlFromPath(submenu_path_);
     sidebar_url_ = FileUrlFromPath(sidebar_path_);
+    wctl_url_ = FileUrlFromPath(wctl_path_);
     perm_path_ = ui_dir_ + L"\\perm.html";
     perm_url_ = FileUrlFromPath(perm_path_);
     close_path_ = ui_dir_ + L"\\closeconfirm.html";
@@ -11313,6 +11596,7 @@ void App::WriteUiFiles() {
     WriteUtf8File(menu_path_, ui::kMenuHtml);
     WriteUtf8File(submenu_path_, ui::kSubmenuHtml);
     WriteUtf8File(sidebar_path_, ui::kSidebarHtml);
+    WriteUtf8File(wctl_path_, ui::kWinCtlHtml);
     WriteUtf8File(perm_path_, ui::kPermHtml);
     WriteUtf8File(close_path_, ui::kCloseConfirmHtml);
     WriteUtf8File(restore_path_, ui::kRestoreHtml);
@@ -11433,6 +11717,8 @@ bool App::PinTopBar() const {
 
 bool App::ShouldShowTopBar() const {
     if (fullscreen_) return false;
+    // Vertical layout has no top bar: the sidebar panel carries all of the browser chrome.
+    if (settings_.layout == L"vertical") return false;
     if (!settings_.frameless || PinTopBar() || menu_visible_ || addr_focused_ || AddrFocusHold() || edge_top_revealed_ || tab_drag_active_) {
         return true;
     }
@@ -11450,8 +11736,13 @@ bool App::IsSidebarDocked() const {
     return settings_.layout == L"vertical" && !settings_.frameless;
 }
 
+bool App::CloseConfirmActive() const {
+    return close_hwnd_ && IsWindowVisible(close_hwnd_) && !shutting_down_;
+}
+
 bool App::ShouldShowSidebar() const {
     if (fullscreen_ || settings_.layout != L"vertical") return false;
+    if (CloseConfirmActive()) return false; // the close-all dialog owns the whole window until answered
     if (IsSidebarDocked()) return true;
     if (edge_side_revealed_) return true;
     // A drag that started inside the revealed sidebar keeps it on screen until the drag ends, so the
@@ -11459,21 +11750,237 @@ bool App::ShouldShowSidebar() const {
     return tab_drag_active_ && tab_drag_owner_ == 2 && sidebar_visible_;
 }
 
+// True when the sidebar should currently be shown as the narrow rail (collapsed docked panel, or the
+// auto-expand rail at rest).
+bool App::DesiredSidebarRail() const {
+    return IsSidebarRail() && !edge_side_revealed_;
+}
+
+int App::DockedSidebarWidthPx(bool rail) const {
+    UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
+    if (!dpi) dpi = 96;
+    return MulDiv(rail ? 42 : 184, dpi, 96);
+}
+
+void App::StartSidebarWidthAnim(bool expand, int from_px) {
+    if (!hwnd_) return;
+    int to_px = DockedSidebarWidthPx(!expand);
+    sidebar_anim_active_ = true;
+    sidebar_anim_expand_ = expand;
+    sidebar_anim_from_px_ = from_px;
+    sidebar_anim_to_px_ = to_px;
+    sidebar_anim_t0_ = GetTickCount64();
+    sidebar_w_px_ = from_px;
+    int full = std::max(1, std::abs(DockedSidebarWidthPx(false) - DockedSidebarWidthPx(true)));
+    int dist = std::abs(to_px - from_px);
+    sidebar_anim_dur_ = std::max(70, std::min(kSidebarAnimMs, (int)((long long)kSidebarAnimMs * dist / full)));
+    sidebar_backdrop_fixed_ = false;
+    if (expand && sidebar_hwnd_ && last_content_rc_.right > last_content_rc_.left) {
+        // Target panel rect (fully expanded) against the page as it is laid out right now (rail reserve).
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        int w = std::max(1, (int)(rc.right - rc.left));
+        int h = std::max(1, (int)(rc.bottom - rc.top));
+        POINT tl{0, 0};
+        ClientToScreen(hwnd_, &tl);
+        UINT dpi = GetDpiForWindow(hwnd_);
+        if (!dpi) dpi = 96;
+        bool inset = SidebarInset();
+        int pad = inset ? MulDiv(5, dpi, 96) : 0;
+        int top = std::min(SidebarTopPx(), h);
+        int target_w = std::min(to_px, std::max(40, w - 2 * pad));
+        bool right_side = (settings_.sidebar_pos == L"right");
+        int px = right_side ? (tl.x + w - pad - target_w) : (tl.x + pad);
+        int py = tl.y + top;
+        int ph = std::max(40, h - top - pad);
+        RECT page_scr{tl.x + last_content_rc_.left, tl.y + last_content_rc_.top,
+                      tl.x + last_content_rc_.right, tl.y + last_content_rc_.bottom};
+        RECT panel_scr{px, py, px + target_w, py + ph};
+        RECT ov{};
+        if (IntersectRect(&ov, &page_scr, &panel_scr) && (ov.right - ov.left) >= 8 && (ov.bottom - ov.top) >= 8) {
+            std::wstring url = UiCaptureBackdropUrl(ov.left, ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
+            if (!url.empty()) {
+                sidebar_backdrop_url_ = url;
+                sidebar_backdrop_tab_ = active_id_;
+                sidebar_backdrop_is_page_ = false;
+                sidebar_backdrop_fixed_scr_ = ov;
+                sidebar_backdrop_fixed_ = true;
+                sidebar_over_page_ = true;
+            }
+        }
+    }
+    KillTimer(hwnd_, kTimerEdgeFast);
+    SetTimer(hwnd_, kTimerSidebarAnim, 15, nullptr);
+}
+
+void App::OnSidebarAnimTimer() {
+    if (!hwnd_) return;
+    if (!sidebar_anim_active_) { KillTimer(hwnd_, kTimerSidebarAnim); return; }
+    ULONGLONG now = GetTickCount64();
+    double t = sidebar_anim_dur_ > 0 ? (double)(now - sidebar_anim_t0_) / (double)sidebar_anim_dur_ : 1.0;
+    if (t >= 1.0) { FinishSidebarWidthAnim(); return; }
+    if (t < 0.0) t = 0.0;
+    double inv = 1.0 - t;
+    double e = 1.0 - inv * inv * inv; // easeOutCubic
+    double delta = (double)(sidebar_anim_to_px_ - sidebar_anim_from_px_) * e;
+    int wpx = sidebar_anim_from_px_ + (int)(delta + (delta >= 0.0 ? 0.5 : -0.5));
+    if (wpx != sidebar_w_px_) {
+        sidebar_w_px_ = wpx;
+        sidebar_w_ = CalcSidebarWidth();
+        PositionSidebarPopup();
+    }
+}
+
+void App::FinishSidebarWidthAnim() {
+    if (!hwnd_) { sidebar_anim_active_ = false; sidebar_anim_expand_ = false; return; }
+    KillTimer(hwnd_, kTimerSidebarAnim);
+    bool was_expand = sidebar_anim_expand_;
+    sidebar_anim_active_ = false;
+    sidebar_anim_expand_ = false;
+    sidebar_rail_shown_ = !was_expand;
+    sidebar_w_px_ = sidebar_anim_to_px_;
+    // Layout() applies the final content reserve (184 only now that the expanding panel fully covers
+    // the page, so the page's resize/reflow stays hidden underneath it) and repositions the popup.
+    Layout();
+    if (sidebar_backdrop_fixed_) {
+        // Overlay reveal (auto-expand hover): the pre-captured page strip is now exactly under the
+        // fully shown panel. Drop the fixed flag and let the regular logic keep that snapshot.
+        sidebar_backdrop_fixed_ = false;
+        PositionSidebarPopup();
+    }
+    // A docked toggle never leaves a page snapshot behind: once the slide is over the panel sits
+    // beside the page, so any snapshot still cached is dropped here. This keeps the glass from ever
+    // showing old page pixels (ghost text) under it after an interrupted or re-targeted slide.
+    if (!sidebar_over_page_) ClearSidebarBackdrop();
+    ScheduleState();
+}
+
+// Keep the docked sidebar popup width (rail 42 <-> expanded 184 CSS px), the sidebar page layout and
+// the content reserve in sync without any visible jump:
+//  - Expanding: the page is told to paint the expanded layout and the popup slides open at once
+//    (the still-unpainted first pixels are card background, then the expanded panel is revealed).
+//    The content reserve stays at 42 for the whole slide and only switches to 184 once the popup
+//    fully covers the page.
+//  - Collapsing: the content reserve switches to 42 immediately (the page grows underneath the still
+//    wide popup), the page paints the rail layout and acks; only then does the popup slide shut over
+//    the page. kTimerSidebarRail force-finishes the slide if the ack never arrives.
+// When the panel is hidden or the window cannot paint, geometry snaps to the target instead.
+void App::RefreshSidebarRailShown(bool force) {
+    bool want_rail = DesiredSidebarRail();
+    bool docked = IsSidebarDocked();
+    int rail_px = DockedSidebarWidthPx(true);
+    int full_px = DockedSidebarWidthPx(false);
+    auto tell_page = [&](bool rail) {
+        int v = rail ? 1 : 0;
+        if (sidebar_page_layout_ == v) return;
+        sidebar_page_layout_ = v;
+        sidebar_rail_ack_ = -1; // any earlier ack describes the previous layout
+        if (sidebar_webview_ && sidebar_ready_)
+            sidebar_webview_->PostWebMessageAsJson(rail ? L"{\"type\":\"railshown\",\"rail\":true}"
+                                                        : L"{\"type\":\"railshown\",\"rail\":false}");
+    };
+    auto stop_anim = [&]() {
+        if (sidebar_anim_active_ && hwnd_) KillTimer(hwnd_, kTimerSidebarAnim);
+        sidebar_anim_active_ = false;
+        sidebar_anim_expand_ = false;
+        sidebar_backdrop_fixed_ = false;
+    };
+    auto stop_pending = [&]() {
+        sidebar_anim_pending_ = false;
+        if (hwnd_) { KillTimer(hwnd_, kTimerSidebarRail); KillTimer(hwnd_, kTimerEdgeFast); }
+    };
+    auto settle = [&](bool rail) {
+        stop_anim();
+        stop_pending();
+        sidebar_rail_shown_ = rail;
+        sidebar_w_px_ = rail ? rail_px : full_px;
+        tell_page(rail);
+    };
+    if (!hwnd_ || shutting_down_) {
+        stop_anim();
+        stop_pending();
+        sidebar_rail_shown_ = want_rail;
+        sidebar_w_px_ = want_rail ? rail_px : full_px;
+        return;
+    }
+    bool page_live = docked && sidebar_ready_ && sidebar_visible_ && sidebar_webview_ &&
+                     IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && !pending_show_ && !fullscreen_ &&
+                     !CloseConfirmActive();
+    if (!docked || force || !page_live || !SystemAnimationsEnabled()) {
+        settle(docked ? want_rail : false);
+        return;
+    }
+
+    if (want_rail) {
+        // Target: rail (42px).
+        if (sidebar_rail_shown_ && !sidebar_anim_active_ && !sidebar_anim_pending_) {
+            sidebar_w_px_ = rail_px;
+            return;
+        }
+        if (sidebar_anim_pending_) return; // already waiting for the rail paint ack
+        int cur = sidebar_anim_active_ ? sidebar_w_px_ : (sidebar_rail_shown_ ? rail_px : full_px);
+        if (sidebar_anim_active_) {
+            if (hwnd_) KillTimer(hwnd_, kTimerSidebarAnim);
+            sidebar_anim_active_ = false;
+            sidebar_anim_expand_ = false;
+            sidebar_backdrop_fixed_ = false;
+        }
+        sidebar_w_px_ = cur;
+        tell_page(true);
+        if (cur <= rail_px) {
+            sidebar_rail_shown_ = true;
+            sidebar_w_px_ = rail_px;
+            return;
+        }
+        if (sidebar_rail_ack_ == 1) {
+            StartSidebarWidthAnim(false, cur);
+            return;
+        }
+        sidebar_anim_pending_ = true;
+        SetTimer(hwnd_, kTimerSidebarRail, 180, nullptr);
+        return;
+    }
+
+    // Target: expanded (184px).
+    if (!sidebar_rail_shown_ && !sidebar_anim_active_ && !sidebar_anim_pending_) {
+        sidebar_w_px_ = full_px;
+        return;
+    }
+    if (sidebar_anim_active_ && sidebar_anim_expand_) return; // already sliding open
+    int cur = (sidebar_anim_active_ || sidebar_anim_pending_) ? sidebar_w_px_
+                                                              : (sidebar_rail_shown_ ? rail_px : full_px);
+    stop_anim();
+    stop_pending();
+    sidebar_w_px_ = cur;
+    tell_page(false);
+    if (cur >= full_px) {
+        sidebar_rail_shown_ = false;
+        sidebar_w_px_ = full_px;
+        return;
+    }
+    StartSidebarWidthAnim(true, cur);
+}
+
 int App::CalcContentSidebarReserve() const {
     if (!IsSidebarDocked()) return 0;
     UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
     if (!dpi) dpi = 96;
-    // Embedded beside content page: 184px when expanded, 42px when minimized or in
-    // auto-expand rail mode (hovering in auto-expand mode floats to 184px OVER the page).
-    return MulDiv(IsSidebarRail() ? 42 : 184, dpi, 96);
+    // Embedded beside content page: 42px in auto-expand rail mode (hovering floats the panel over the
+    // page), while collapsed, and while an expand slide is still running (the page only moves once the
+    // fully expanded panel covers it). 184px only when docked expanded and idle.
+    bool rail_reserve = settings_.auto_expand_tabs || vertical_collapsed_ ||
+                        (sidebar_anim_active_ && sidebar_anim_expand_);
+    return MulDiv(rail_reserve ? 42 : 184, dpi, 96);
 }
 
 int App::CalcSidebarWidth() const {
     if (!ShouldShowSidebar()) return 0;
     UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
     if (!dpi) dpi = 96;
-    if (IsSidebarRail() && !edge_side_revealed_) return MulDiv(42, dpi, 96);
-    return MulDiv(184, dpi, 96);
+    int rail_px = MulDiv(42, dpi, 96), full_px = MulDiv(184, dpi, 96);
+    if (!IsSidebarDocked()) return full_px;
+    if (sidebar_anim_active_ || sidebar_anim_pending_) return std::max(1, std::min(sidebar_w_px_, full_px));
+    return sidebar_rail_shown_ ? rail_px : full_px;
 }
 
 // Width the sidebar WebView is always laid out at (the expanded panel). The popup window itself is
@@ -11524,7 +12031,7 @@ int App::CalcChromeHeight() const {
 // revealed (hover) the toolbar is painted over the top strip of the page without moving or resizing
 // the page (see PageTopPx and FrameHoleRect).
 bool App::TopBarOverlay() const {
-    return settings_.frameless && !fullscreen_ && !PinTopBar();
+    return settings_.layout != L"vertical" && settings_.frameless && !fullscreen_ && !PinTopBar();
 }
 
 // Top edge of the page container in window client pixels. Shared with any overlay panel that has to
@@ -11598,6 +12105,7 @@ void App::OnDlPeekTimer() {
     if (!hwnd_) return;
     KillTimer(hwnd_, kTimerDlPeek);
     dl_peek_active_ = false;
+    if (settings_.layout == L"vertical") return; // no download-peeking top bar in the vertical layout
     if (!settings_.frameless || PinTopBar() || menu_visible_ || submenu_visible_ || addr_focused_ || AddrFocusHold()) return;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
@@ -11619,7 +12127,8 @@ void App::OnDlPeekTimer() {
 
 void App::OnEdgeTimer() {
     if (!hwnd_ || shutting_down_ || fullscreen_) return;
-    bool watch_top = settings_.frameless && !PinTopBar();
+    if (CloseConfirmActive()) return; // modal close-all dialog: no hover reveals behind it
+    bool watch_top = settings_.layout != L"vertical" && settings_.frameless && !PinTopBar();
     bool rail_mode = IsSidebarRail() && settings_.auto_expand_tabs;
     bool watch_side = (settings_.layout == L"vertical" && (!IsSidebarDocked() || rail_mode));
     if (!watch_top && !watch_side) return;
@@ -11650,6 +12159,9 @@ void App::OnEdgeTimer() {
     bool hold_ui = menu_visible_ || submenu_visible_ || tabctx_mode_ || dl_peek_active_ || tab_drag_active_;
     // A focus-address request holds the bar exactly like a focused address bar until it lands (or expires).
     bool addr_hold = addr_focused_ || AddrFocusHold();
+    // In the vertical layout the address bar lives in the sidebar panel, so an edited address (or a
+    // pending focus-address request) holds the revealed panel open just like a popup does.
+    bool hold_side = hold_ui || addr_hold;
     if (watch_top) {
         if (inside) {
             if (!edge_top_revealed_) {
@@ -11674,10 +12186,10 @@ void App::OnEdgeTimer() {
                 if (in_y && (right_side ? (pt.x >= rc.right - trig_px) : (pt.x <= trig_px))) want_side = true;
             } else {
                 if (right_side ? (pt.x < rc.right - leave_px) : (pt.x > leave_px)) {
-                    if (!hold_ui) want_side = false;
+                    if (!hold_side) want_side = false;
                 }
             }
-        } else if (!hold_ui) {
+        } else if (!hold_side) {
             want_side = false;
         }
     } else {
@@ -11705,8 +12217,23 @@ void App::OnEdgeTimer() {
         else if (edge_side_revealed_ && !edge_top_revealed_) want_top = false;
         else want_side = false;
     }
+    // Frameless Vertical: the window-controls widget in the page top-right corner is revealed by
+    // hovering near it and hides again when the pointer leaves its area.
+    bool wctl_changed = false;
+    if (settings_.layout == L"vertical" && settings_.frameless) {
+        int bx = 0, by = 0, bw = 0, bh = 0;
+        WinCtlBox((int)(rc.right - rc.left), (int)(rc.bottom - rc.top), &bx, &by, &bw, &bh);
+        bool in_wctl = inside && pt.x >= bx - pad_px && pt.x <= bx + bw + pad_px &&
+                       pt.y >= by - pad_px && pt.y <= by + bh + pad_px;
+        bool want_wctl = inside ? in_wctl : false;
+        if (want_wctl != wctl_revealed_) {
+            wctl_revealed_ = want_wctl;
+            wctl_changed = true;
+            if (wctl_revealed_ && !wctl_requested_) EnsureWinCtlController();
+        }
+    }
     if (want_side && !sidebar_requested_) EnsureSidebarController();
-    if (want_top != edge_top_revealed_ || want_side != edge_side_revealed_) {
+    if (want_top != edge_top_revealed_ || want_side != edge_side_revealed_ || wctl_changed) {
         edge_top_revealed_ = want_top;
         edge_side_revealed_ = want_side;
         Layout();
@@ -11724,6 +12251,19 @@ void App::OnEdgeTimer() {
             RevealSidebar();
         }
     }
+    // Same safety net for the frameless window-controls widget while it is hovered.
+    if (settings_.layout == L"vertical" && settings_.frameless && wctl_revealed_ && wctl_ready_ && !fullscreen_) {
+        if (!wctl_visible_) {
+            PositionWinCtlPopup();
+        } else if (wctl_alpha_hidden_ && wctl_alpha_since_ &&
+                   GetTickCount64() - wctl_alpha_since_ > 300) {
+            RevealWinCtl();
+        }
+    }
+    // An auto-expand hover collapse waits for the rail paint ack before sliding shut; poll quickly
+    // while the pointer is still over the panel so the collapse starts the moment the ack lands
+    // instead of on the next slow edge tick.
+    if (sidebar_anim_pending_ && want_side && hwnd_) SetTimer(hwnd_, kTimerEdgeFast, 15, nullptr);
 }
 
 // Safety net for the floating tab pill: if the page that started a drag stops reporting (its WebView
@@ -11863,6 +12403,7 @@ void App::ShowShieldsPanel(const std::wstring& page_url) {
     }
     KillTimer(panel_hwnd_, kTimerPanelHide);
     panel_visible_ = true;
+    ScheduleState(); // the sidebar highlights its Shields button while the panel is open
     PositionShieldsPanel();
     ShowWindow(panel_hwnd_, SW_SHOW);
     SetForegroundWindow(panel_hwnd_);
@@ -11881,6 +12422,7 @@ void App::HideShieldsPanel() {
     if (panel_hwnd_) KillTimer(panel_hwnd_, kTimerPanelHide);
     if (!panel_visible_) return;
     panel_visible_ = false;
+    ScheduleState();
     panel_pending_url_.clear();
     if (panel_hwnd_) ShowWindow(panel_hwnd_, SW_HIDE);
     if (panel_controller_) panel_controller_->put_IsVisible(FALSE);
@@ -11895,6 +12437,17 @@ void App::PositionShieldsPanel() {
     int gap = MulDiv(8, dpi, 96);
     int top = rc.top + ShieldPanelTopOffset(hwnd_, chrome_h_) + gap;
     int x = rc.right - w - gap;
+    if (settings_.layout == L"vertical") {
+        // Vertical layout: the Shields button lives in the sidebar header, so the panel opens on the
+        // sidebar's side of the page, right beside the sidebar (left sidebar -> left, right -> right).
+        const bool right_side = (settings_.sidebar_pos == L"right");
+        int sb_w = CalcSidebarWidth();
+        if (sidebar_hwnd_ && IsWindowVisible(sidebar_hwnd_)) {
+            RECT sr{};
+            if (GetWindowRect(sidebar_hwnd_, &sr)) sb_w = std::max(sb_w, (int)(sr.right - sr.left));
+        }
+        x = right_side ? (rc.right - sb_w - gap - w) : (rc.left + sb_w + gap);
+    }
     int y = top;
     RECT wa = rc;
     HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
@@ -11913,9 +12466,6 @@ void App::PositionShieldsPanel() {
     }
 }
 
-// Defined next to the WIC helpers below; snapshots the screen rect and returns a JPEG data: URL.
-static std::wstring UiCaptureBackdropUrl(int sx, int sy, int sw, int sh);
-
 // Physical px -> CSS px in tenths, formatted by hand (no locale-dependent %f in swprintf). Negative
 // values are valid JSON numbers ("-12.5").
 static std::wstring TenthsOfPx(long long px, UINT dpi) {
@@ -11925,19 +12475,53 @@ static std::wstring TenthsOfPx(long long px, UINT dpi) {
     return std::wstring(neg ? L"-" : L"") + std::to_wstring(v / 10) + L"." + std::to_wstring(v % 10);
 }
 
+// True while the foreground window is our owner window itself or a popup it owns (the shield
+// panel, a menu, this window's own controls). Owned popups must only ever be on screen while
+// their own browser window is the active window; if another app (or another Blake window) is in
+// front they have to be hidden instead of floating over it.
+static bool ForegroundIsOwnedBy(HWND owner) {
+    if (!owner) return false;
+    HWND cur = GetForegroundWindow();
+    if (!cur) return false;
+    for (int i = 0; i < 12 && cur; ++i) {
+        if (cur == owner) return true;
+        HWND p = GetParent(cur);
+        if (p) { cur = p; continue; }
+        cur = GetWindow(cur, GW_OWNER);
+    }
+    return false;
+}
+
+void App::HideSidebarPopupNow() {
+    bool was = sidebar_visible_ || (sidebar_hwnd_ && IsWindowVisible(sidebar_hwnd_));
+    if (sidebar_hwnd_ && IsWindowVisible(sidebar_hwnd_)) ShowWindow(sidebar_hwnd_, SW_HIDE);
+    if (was) {
+        if (sidebar_controller_) sidebar_controller_->put_IsVisible(FALSE);
+        sidebar_over_page_ = false;
+        sidebar_alpha_since_ = 0;
+        ClearSidebarBackdrop();
+    }
+    sidebar_visible_ = false;
+}
+
+void App::HideWinCtlPopupNow() {
+    bool was = wctl_visible_ || (wctl_hwnd_ && IsWindowVisible(wctl_hwnd_));
+    if (wctl_hwnd_ && IsWindowVisible(wctl_hwnd_)) ShowWindow(wctl_hwnd_, SW_HIDE);
+    if (was && wctl_controller_) wctl_controller_->put_IsVisible(FALSE);
+    wctl_visible_ = false;
+}
+
 void App::PositionSidebarPopup() {
     if (!hwnd_ || !sidebar_hwnd_) return;
     bool main_visible = IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
     // While the main window is still fully transparent waiting for its first reveal (pending_show_)
     // the popup is shown too (layered alpha 0 at its final spot), so its WebView renders and
     // composites real frames out of sight and the sidebar is complete the instant the window appears.
-    bool show = !shutting_down_ && ShouldShowSidebar() && (main_visible || pending_show_);
+    bool show = !shutting_down_ && ShouldShowSidebar() && ((main_visible && ForegroundIsOwnedBy(hwnd_)) || pending_show_);
     if (!show || !sidebar_ready_) {
-        if (sidebar_visible_) {
-            ShowWindow(sidebar_hwnd_, SW_HIDE);
-            if (sidebar_controller_) sidebar_controller_->put_IsVisible(FALSE);
-            sidebar_visible_ = false;
-        }
+        // Hidden, minimized, inactive or closing: take the popup off screen immediately (also when
+        // the cached flag disagrees with the real window state, so no detached popup can linger).
+        HideSidebarPopupNow();
         // Hidden (or never shown): drop the page snapshot so the next reveal captures the page fresh.
         sidebar_over_page_ = false;
         sidebar_alpha_since_ = 0;
@@ -11998,45 +12582,72 @@ void App::PositionSidebarPopup() {
         bool has_ov = IntersectRect(&ov, &page_screen, &panel) != FALSE &&
                       (ov.right - ov.left) >= 8 && (ov.bottom - ov.top) >= 8;
         sidebar_over_page_ = has_ov;
-        if (has_ov) {
-            // The snapshot must never show a page that is no longer under the panel: the moment
-            // another tab becomes active, forget the picture of the previous one (the sidebar drops
-            // it right away instead of keeping the old page behind the glass while the new page is
-            // captured). The capture trigger re-captures the active page from its own WebView.
-            if (!sidebar_backdrop_url_.empty() && sidebar_backdrop_tab_ != active_id_) ClearSidebarBackdrop();
-            // Already covered by the visible popup (re-layout with the panel in the same spot):
-            // keep the snapshot taken when the panel opened; it is re-stretched to the new box.
-            // A page capture (sidebar_backdrop_is_page_) is anchored to the active page WebView and
-            // is refreshed when that page changes, so it is never replaced by a screen grab here.
-            bool covered = sidebar_visible_ && last_sidebar_win_rc_.right > last_sidebar_win_rc_.left &&
-                           last_sidebar_win_rc_.left <= ov.left && last_sidebar_win_rc_.top <= ov.top &&
-                           last_sidebar_win_rc_.right >= ov.right && last_sidebar_win_rc_.bottom >= ov.bottom;
-            if (!covered && !sidebar_backdrop_is_page_ && main_visible && !pending_show_ && !IsIconic(hwnd_)) {
-                std::wstring url = UiCaptureBackdropUrl((int)ov.left, (int)ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
-                if (!url.empty()) {
-                    sidebar_backdrop_url_ = url;
-                    sidebar_backdrop_tab_ = active_id_;
-                }
-            }
-        } else {
-            sidebar_backdrop_url_.clear();
-            sidebar_backdrop_tab_ = 0;
-            sidebar_backdrop_is_page_ = false;
-        }
-        if (sidebar_backdrop_url_.empty()) {
+        if (!has_ov && !(sidebar_backdrop_fixed_ && sidebar_anim_active_ && sidebar_anim_expand_)) {
+            // The panel is beside the page: nothing belongs under the glass. Drop any snapshot still
+            // cached (e.g. left over from an interrupted slide) right here, so the glass can never
+            // keep showing old page pixels under it.
+            sidebar_backdrop_fixed_ = false;
             ClearSidebarBackdrop();
-        } else if (sidebar_webview_ && sidebar_ready_) {
-            // Snapshot box in the sidebar page's CSS px, relative to the panel's top-left. A screen
-            // snapshot covers exactly the overlap; a page capture covers the whole active page
-            // WebView, so the sidebar places it at the page's own spot (possibly outside the panel,
-            // where the panel's own bounds clip it).
-            RECT box = ov;
-            if (sidebar_backdrop_is_page_) {
-                RECT wr = last_content_rc_;
-                Tab* at = ActiveTab();
-                if (at && at->has_bounds) wr = at->last_bounds;
-                box = {tl.x + wr.left, tl.y + wr.top, tl.x + wr.right, tl.y + wr.bottom};
+        }
+        bool fixed_hold = sidebar_backdrop_fixed_ && !sidebar_backdrop_url_.empty();
+        bool send_backdrop = false;
+        RECT box{};
+        if (fixed_hold && has_ov) {
+            // Expanding slide: the page strip captured before the popup started to move is already the
+            // exact area under the fully open panel. Keep it anchored at its original screen position
+            // (the popup window clips it while it grows) instead of re-capturing the popup's own pixels.
+            sidebar_over_page_ = true;
+            box = {sidebar_backdrop_fixed_scr_.left - x, sidebar_backdrop_fixed_scr_.top - y,
+                   sidebar_backdrop_fixed_scr_.right - x, sidebar_backdrop_fixed_scr_.bottom - y};
+            send_backdrop = true;
+        } else if (!fixed_hold || !sidebar_anim_active_) {
+            if (has_ov) {
+                // The snapshot must never show a page that is no longer under the panel: the moment
+                // another tab becomes active, forget the picture of the previous one (the sidebar drops
+                // it right away instead of keeping the old page behind the glass while the new page is
+                // captured). The capture trigger re-captures the active page from its own WebView.
+                if (!sidebar_backdrop_url_.empty() && sidebar_backdrop_tab_ != active_id_) ClearSidebarBackdrop();
+                // Already covered by the visible popup (re-layout with the panel in the same spot):
+                // keep the snapshot taken when the panel opened; it is re-stretched to the new box.
+                // A page capture (sidebar_backdrop_is_page_) is anchored to the active page WebView and
+                // is refreshed when that page changes, so it is never replaced by a screen grab here.
+                bool covered = sidebar_visible_ && last_sidebar_win_rc_.right > last_sidebar_win_rc_.left &&
+                               last_sidebar_win_rc_.left <= ov.left && last_sidebar_win_rc_.top <= ov.top &&
+                               last_sidebar_win_rc_.right >= ov.right && last_sidebar_win_rc_.bottom >= ov.bottom;
+                // While a collapse waits for the rail paint or slides shut, never take a fresh screen
+                // grab: the area under the still-wide popup would capture the popup itself.
+                if (!covered && !sidebar_backdrop_is_page_ && main_visible && !pending_show_ && !IsIconic(hwnd_) &&
+                    !sidebar_anim_pending_ && !sidebar_anim_active_) {
+                    std::wstring url = UiCaptureBackdropUrl((int)ov.left, (int)ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
+                    if (!url.empty()) {
+                        sidebar_backdrop_url_ = url;
+                        sidebar_backdrop_tab_ = active_id_;
+                    }
+                }
+                if (!sidebar_backdrop_url_.empty()) {
+                    // Snapshot box in the sidebar page's CSS px, relative to the panel's top-left. A screen
+                    // snapshot covers exactly the overlap; a page capture covers the whole active page
+                    // WebView, so the sidebar places it at the page's own spot (possibly outside the panel,
+                    // where the panel's own bounds clip it).
+                    box = ov;
+                    if (sidebar_backdrop_is_page_) {
+                        RECT wr = last_content_rc_;
+                        Tab* at = ActiveTab();
+                        if (at && at->has_bounds) wr = at->last_bounds;
+                        box = {tl.x + wr.left, tl.y + wr.top, tl.x + wr.right, tl.y + wr.bottom};
+                    }
+                    send_backdrop = true;
+                } else {
+                    ClearSidebarBackdrop();
+                }
+            } else {
+                sidebar_backdrop_url_.clear();
+                sidebar_backdrop_tab_ = 0;
+                sidebar_backdrop_is_page_ = false;
+                ClearSidebarBackdrop();
             }
+        }
+        if (send_backdrop && sidebar_webview_ && sidebar_ready_) {
             std::wstring msg = L"{\"type\":\"lb-backdrop\",\"x\":" + TenthsOfPx(box.left - x, dpi) +
                                L",\"y\":" + TenthsOfPx(box.top - y, dpi) +
                                L",\"w\":" + TenthsOfPx(box.right - box.left, dpi) +
@@ -12059,8 +12670,11 @@ void App::PositionSidebarPopup() {
     HWND above_owner = GetWindow(hwnd_, GW_HWNDPREV);
     HWND z_after = (above_owner == sidebar_hwnd_) ? GetWindow(sidebar_hwnd_, GW_HWNDPREV) : above_owner;
     RECT win_rc{x, y, x + sb_w, y + sb_h};
-    bool was_visible = sidebar_visible_;
-    bool pos_changed = !EqualRect(&win_rc, &last_sidebar_win_rc_) || sidebar_z_dirty_ || !was_visible;
+    bool was_visible = sidebar_visible_ && IsWindowVisible(sidebar_hwnd_);
+    RECT actual_rc{};
+    bool actual_ok = GetWindowRect(sidebar_hwnd_, &actual_rc) != FALSE;
+    bool pos_changed = !EqualRect(&win_rc, &last_sidebar_win_rc_) || sidebar_z_dirty_ || !was_visible ||
+                       !actual_ok || !EqualRect(&actual_rc, &win_rc);
     if (pos_changed) {
         SetWindowPos(sidebar_hwnd_, z_after, x, y, sb_w, sb_h, SWP_NOACTIVATE);
         last_sidebar_win_rc_ = win_rc;
@@ -12205,6 +12819,227 @@ void App::OnSidebarController(HRESULT hr, ICoreWebView2Controller* c) {
     // is held so pointerup is never swallowed.
     { auto* h = new ScriptAddedCb(); sidebar_webview_->AddScriptToExecuteOnDocumentCreated(kNoDragSelectJs, h); h->Release(); }
     sidebar_webview_->Navigate(sidebar_url_.c_str());
+}
+
+// ---- Vertical layout window-controls widget -----------------------------------------------
+// Owned popup WebView in the page container's top-right corner. In non-frameless Vertical it is
+// always shown; in frameless Vertical it is revealed by hovering near it. It hosts the
+// minimize / maximize-restore / close buttons that used to live inside the sidebar panel.
+bool App::WinCtlShouldShow() const {
+    if (fullscreen_ || settings_.layout != L"vertical") return false;
+    if (CloseConfirmActive()) return false; // the close-all dialog owns the whole window until answered
+    return !settings_.frameless || wctl_revealed_;
+}
+
+void App::WinCtlBox(int win_w, int win_h, int* x, int* y, int* w, int* h) const {
+    UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
+    if (!dpi) dpi = 96;
+    int ww = MulDiv(102, dpi, 96);
+    int wh = MulDiv(34, dpi, 96);
+    int margin = MulDiv(8, dpi, 96);
+    bool rf = settings_.rounded_frame && !fullscreen_;
+    int pad = rf ? MulDiv(5, dpi, 96) : 0;
+    int px = win_w - pad - margin - ww;
+    // Hug the top edge of the window (Vertical has no top bar): the widget sits in the top-right
+    // corner above the page content instead of inside the page (where it covered page headers
+    // such as the Settings search field).
+    int py = MulDiv(2, dpi, 96);
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    if (px + ww > win_w) ww = std::max(1, win_w - px);
+    if (py + wh > win_h) wh = std::max(1, win_h - py);
+    if (x) *x = px;
+    if (y) *y = py;
+    if (w) *w = ww;
+    if (h) *h = wh;
+}
+
+void App::EnsureWinCtlController() {
+    if (!env_ || wctl_requested_ || settings_.layout != L"vertical") return;
+    wctl_requested_ = true;
+    if (!wctl_hwnd_) {
+        // WS_EX_LAYERED: shown fully transparent (alpha 0) until its WebView has presented a real
+        // frame, then made opaque via SetLayeredWindowAttributes (same anti-flash trick as the sidebar).
+        wctl_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kWinCtlClass, L"",
+                                     WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                     0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (wctl_hwnd_) {
+            SetLayeredWindowAttributes(wctl_hwnd_, 0, 0, LWA_ALPHA);
+            wctl_alpha_hidden_ = true;
+            SetWindowLongPtrW(wctl_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            int pref = 1; // DWMWCP_DONOTROUND
+            DwmSetWindowAttribute(wctl_hwnd_, 33, &pref, sizeof(pref));
+            COLORREF bcol = (COLORREF)0xFFFFFFFE; // DWMWA_COLOR_NONE
+            DwmSetWindowAttribute(wctl_hwnd_, 34, &bcol, sizeof(bcol));
+            SetWindowRgn(wctl_hwnd_, nullptr, FALSE);
+        }
+    }
+    if (!wctl_hwnd_) {
+        wctl_requested_ = false;
+        return;
+    }
+    auto* cb = new ControllerCb(this, -13);
+    CreateControllerWithBg(env_, wctl_hwnd_, nullptr, ControllerBg(2), cb);
+    cb->Release();
+}
+
+void App::PositionWinCtlPopup() {
+    if (!hwnd_) return;
+    // Pre-create the hidden popup + WebView in Vertical so the very first hover reveal is instant.
+    if (settings_.layout == L"vertical" && !fullscreen_ && env_ && !wctl_requested_) EnsureWinCtlController();
+    if (!wctl_hwnd_) return;
+    bool main_visible = IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+    bool show = !shutting_down_ && WinCtlShouldShow() && ((main_visible && ForegroundIsOwnedBy(hwnd_)) || pending_show_);
+    if (!show || !wctl_ready_) {
+        // Never leave the controls capsule floating over another window or a detached old position.
+        HideWinCtlPopupNow();
+        return;
+    }
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    int w = std::max(1, (int)(rc.right - rc.left));
+    int h = std::max(1, (int)(rc.bottom - rc.top));
+    POINT tl{0, 0};
+    ClientToScreen(hwnd_, &tl);
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    int bx = 0, by = 0, bw = 0, bh = 0;
+    WinCtlBox(w, h, &bx, &by, &bw, &bh);
+    int x = tl.x + bx, y = tl.y + by;
+    // No DWM rounding/border on the window itself; the rounded pill comes from a window region.
+    int corner = 1; // DWMWCP_DONOTROUND
+    DwmSetWindowAttribute(wctl_hwnd_, 33, &corner, sizeof(corner));
+    COLORREF bcol = (COLORREF)0xFFFFFFFE; // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(wctl_hwnd_, 34, &bcol, sizeof(bcol));
+    int rad = std::max(1, bh / 2); // full capsule: the window controls read as a floating glass pill
+    RECT want_rgn{0, 0, bw, bh};
+    if (!wctl_rgn_on_ || last_wctl_rgn_rad_ != rad || !EqualRect(&want_rgn, &last_wctl_rgn_)) {
+        HRGN rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, rad * 2, rad * 2);
+        if (rgn) {
+            SetWindowRgn(wctl_hwnd_, rgn, TRUE); // the window owns the region now
+            wctl_rgn_on_ = true;
+            last_wctl_rgn_ = want_rgn;
+            last_wctl_rgn_rad_ = rad;
+        }
+    }
+    // Sit directly above the owner window (and above the sidebar popup when both are shown).
+    HWND z_after = GetWindow(hwnd_, GW_HWNDPREV);
+    while (z_after && (z_after == wctl_hwnd_ || z_after == sidebar_hwnd_)) z_after = GetWindow(z_after, GW_HWNDPREV);
+    RECT win_rc{x, y, x + bw, y + bh};
+    bool was_visible = wctl_visible_ && IsWindowVisible(wctl_hwnd_);
+    RECT actual_rc{};
+    bool actual_ok = GetWindowRect(wctl_hwnd_, &actual_rc) != FALSE;
+    bool pos_changed = !EqualRect(&win_rc, &last_wctl_win_rc_) || wctl_z_dirty_ || !was_visible ||
+                       !actual_ok || !EqualRect(&actual_rc, &win_rc);
+    if (pos_changed) {
+        SetWindowPos(wctl_hwnd_, z_after, x, y, bw, bh, SWP_NOACTIVATE);
+        last_wctl_win_rc_ = win_rc;
+        wctl_z_dirty_ = false;
+    }
+    RECT ctl_rc{0, 0, bw, bh};
+    if (wctl_controller_ && (!has_last_wctl_ctl_ || !EqualRect(&ctl_rc, &last_wctl_ctl_rc_) || !was_visible)) {
+        wctl_controller_->put_Bounds(ctl_rc);
+        wctl_controller_->put_IsVisible(TRUE);
+        last_wctl_ctl_rc_ = ctl_rc;
+        has_last_wctl_ctl_ = true;
+    }
+    if (!was_visible) {
+        // Any first show happens while the popup window is still at alpha 0 (it has never been
+        // opaque yet): keep it transparent while WebView2 presents a real frame and arm the
+        // fallback timer; wctlpainted (or the timer) reveals it through RevealWinCtl.
+        if (wctl_alpha_hidden_) {
+            SetLayeredWindowAttributes(wctl_hwnd_, 0, 0, LWA_ALPHA);
+            wctl_alpha_since_ = GetTickCount64();
+            SetTimer(hwnd_, kTimerWinctlReveal, 1200, nullptr);
+        }
+        ShowWindow(wctl_hwnd_, SW_SHOWNOACTIVATE);
+        // Showing can bring the popup to the front of the z-order: put it back right above the owner.
+        HWND prev_now = GetWindow(hwnd_, GW_HWNDPREV);
+        while (prev_now && (prev_now == wctl_hwnd_ || prev_now == sidebar_hwnd_)) prev_now = GetWindow(prev_now, GW_HWNDPREV);
+        SetWindowPos(wctl_hwnd_, prev_now, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        wctl_z_dirty_ = false;
+        wctl_visible_ = true;
+        // Already painted while hidden: hold a short present delay before going opaque instead of
+        // flipping in the same call that first shows the window.
+        if (wctl_alpha_hidden_ && wctl_painted_ && !pending_show_) {
+            SetTimer(hwnd_, kTimerWinctlReveal, 60, nullptr);
+        }
+    }
+}
+
+void App::RevealWinCtl() {
+    if (!wctl_alpha_hidden_ || !wctl_hwnd_ || !wctl_visible_) return;
+    // Only reveal the popup once the main window itself is on screen (see RevealSidebar).
+    if (pending_show_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
+    if (hwnd_) KillTimer(hwnd_, kTimerWinctlReveal);
+    wctl_painted_ = true;
+    SetLayeredWindowAttributes(wctl_hwnd_, 0, 255, LWA_ALPHA);
+    wctl_alpha_hidden_ = false;
+    wctl_alpha_since_ = 0;
+}
+
+void App::OnWinCtlController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_ || FAILED(hr) || !c) { wctl_requested_ = false; return; }
+    wctl_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&wctl_webview_)) || !wctl_webview_) return;
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(wctl_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->put_IsZoomControlEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, wctl_webview_);
+    auto* cb = new MessageCb(this, -13);
+    wctl_webview_->add_WebMessageReceived(cb, &wctl_msg_tok_);
+    cb->Release();
+    // Small size until the page reports ready (PositionWinCtlPopup gives it its real box).
+    RECT cr{0, 0, 10, 10};
+    c->put_Bounds(cr);
+    c->put_IsVisible(TRUE);
+    wctl_webview_->Navigate(wctl_url_.c_str());
+}
+
+void App::OnWinCtlMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"wctlready") {
+        wctl_ready_ = true;
+        PushWinCtlState();
+        PositionWinCtlPopup();
+    } else if (msg == L"wctlpainted") {
+        wctl_painted_ = true;
+        if (pending_show_) {
+            TryRevealWindow();
+        } else if (wctl_alpha_hidden_) {
+            SetTimer(hwnd_, kTimerWinctlReveal, 60, nullptr);
+        }
+    } else if (msg == L"winmin") {
+        if (hwnd_) ShowWindow(hwnd_, SW_MINIMIZE);
+    } else if (msg == L"winmax") {
+        if (hwnd_) ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+    } else if (msg == L"winclose") {
+        if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+}
+
+void App::PushWinCtlState() {
+    if (!wctl_webview_) return;
+    const UiPalette p = CurrentPalette();
+    bool maxed = hwnd_ && IsZoomed(hwnd_);
+    std::wstring msg = std::wstring(L"{\"type\":\"wctlstate\",\"maximized\":") + (maxed ? L"true" : L"false") +
+                       L",\"dark\":" + (p.dark ? L"true" : L"false") +
+                       L",\"bg\":\"" + UiHex(p.cardBase) + L"\"" +
+                       L",\"text\":\"" + UiHex(p.text) + L"\"" +
+                       L",\"line\":\"" + UiHex(UiMix(p.line, p.cardBase, 0.45)) + L"\"" +
+                       L",\"textRgb\":\"" + UiRgbStr(p.text) + L"\"}";
+    if (msg == last_wctl_state_msg_) return;
+    last_wctl_state_msg_ = msg;
+    wctl_webview_->PostWebMessageAsJson(msg.c_str());
 }
 
 void App::OnPanelController(HRESULT hr, ICoreWebView2Controller* c) {
@@ -12728,8 +13563,13 @@ void App::ClearSiteData(const std::wstring& site) {
 void App::ToggleVerticalSidebar() {
     if (settings_.layout != L"vertical") return;
     if (!settings_.frameless) {
-        vertical_collapsed_ = !vertical_collapsed_;
-        edge_side_revealed_ = false;
+        if (settings_.auto_expand_tabs) {
+            // Auto-expand rail: hovering the rail floats the panel open; this toggles that reveal.
+            edge_side_revealed_ = !edge_side_revealed_;
+        } else {
+            vertical_collapsed_ = !vertical_collapsed_;
+            edge_side_revealed_ = false;
+        }
     } else {
         // Frameless vertical: the sidebar is hover-revealed, so this toggles the overlay.
         edge_side_revealed_ = !edge_side_revealed_;
@@ -12978,6 +13818,7 @@ void App::ReloadWindowChromeFromDisk() {
         KillTimer(hwnd_, kTimerDlPeek);
         edge_top_revealed_ = false;
         edge_side_revealed_ = false;
+        wctl_revealed_ = false;
     }
     if (c_top) {
         dl_peek_active_ = false;
@@ -13018,6 +13859,7 @@ static const wchar_t* const kShortcutDefaults[][2] = {
     {L"bookmarkall", L"Ctrl+Shift+D"},
     {L"opensettings", L"Ctrl+Shift+O"},
     {L"sidebar", L"Ctrl+S"},
+    {L"searchbar", L"Ctrl+Space"},
 };
 
 static bool ShortcutActionKnown(const std::wstring& a) {
@@ -13190,7 +14032,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         else if (v == L"double") v = L"classic";
         if (v == L"compact" || v == L"classic" || v == L"dynamic" || v == L"vertical") {
             settings_.layout = v;
-            if (v == L"vertical") { vertical_collapsed_ = false; if (env_) EnsureSidebarController(); }
+            if (v == L"vertical") { vertical_collapsed_ = false; wctl_revealed_ = false; if (env_) EnsureSidebarController(); }
             UpdateFramelessTimer();
         }
         else ok = false;
@@ -13453,7 +14295,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"delete_exit_mask") {
         settings_.delete_exit_mask = std::max(0, std::min(15, _wtoi(v.c_str())));
     } else if (k == L"frameless") {
-        ok = ParseBoolVal(v, &b); if (ok) { settings_.frameless = b; vertical_collapsed_ = false; dl_peek_active_ = false; if (hwnd_) KillTimer(hwnd_, kTimerDlPeek); edge_top_revealed_ = false; edge_side_revealed_ = false; UpdateFramelessTimer(); }
+        ok = ParseBoolVal(v, &b); if (ok) { settings_.frameless = b; vertical_collapsed_ = false; dl_peek_active_ = false; if (hwnd_) KillTimer(hwnd_, kTimerDlPeek); edge_top_revealed_ = false; edge_side_revealed_ = false; wctl_revealed_ = false; UpdateFramelessTimer(); }
     } else if (k == L"always_top_bar") {
         ok = ParseBoolVal(v, &b); if (ok) { settings_.always_top_bar = b; dl_peek_active_ = false; if (hwnd_) KillTimer(hwnd_, kTimerDlPeek); edge_top_revealed_ = false; }
     } else if (k == L"auto_expand_tabs") {
@@ -14077,6 +14919,13 @@ void App::RevealWindow() {
         sidebar_alpha_since_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerSidebarReveal);
     }
+    // Same for the always-shown window-controls widget (non-frameless Vertical).
+    if (wctl_hwnd_ && wctl_alpha_hidden_ && wctl_painted_ && wctl_visible_) {
+        SetLayeredWindowAttributes(wctl_hwnd_, 0, 255, LWA_ALPHA);
+        wctl_alpha_hidden_ = false;
+        wctl_alpha_since_ = 0;
+        if (hwnd_) KillTimer(hwnd_, kTimerWinctlReveal);
+    }
     // Since startup the window has been on screen at its intended rect but fully transparent
     // (layered alpha 0), so DWM composited it and WebView2 presented its painted frames while the
     // user saw nothing. Making the window opaque now reveals that already-composed, complete frame:
@@ -14095,6 +14944,9 @@ void App::RevealWindow() {
     // not been reported yet), keep the reveal timer running so it becomes opaque as soon as possible.
     if (sidebar_hwnd_ && sidebar_alpha_hidden_ && sidebar_visible_) {
         SetTimer(hwnd_, kTimerSidebarReveal, 400, nullptr);
+    }
+    if (wctl_hwnd_ && wctl_alpha_hidden_ && wctl_visible_) {
+        SetTimer(hwnd_, kTimerWinctlReveal, 400, nullptr);
     }
     if (restore_offer_ && ui_ready_) ShowRestorePrompt();
 }
@@ -14143,6 +14995,7 @@ void App::ApplyWindowTheme() {
     SetPalControllerBg(submenu_controller_, 1);
     SetPalControllerBg(sidebar_controller_, 0);
     SetPalControllerBg(panel_controller_, 2);
+    SetPalControllerBg(wctl_controller_, 2);
     SetPalControllerBg(extview_controller_, 1);
     auto set_border = [&](HWND w) { if (w) DwmSetWindowAttribute(w, 34, &border, sizeof(border)); };
     set_border(menu_hwnd_);
@@ -14153,6 +15006,7 @@ void App::ApplyWindowTheme() {
     if (bg_changed) InvalidateRect(hwnd_, nullptr, FALSE);
     UpdateFrameOverlay();
     if (toast_hwnd_ && toast_visible_) InvalidateRect(toast_hwnd_, nullptr, FALSE);
+    PushWinCtlState();
 }
 
 void App::ApplyDpiScaleAll() {
@@ -14163,6 +15017,7 @@ void App::ApplyDpiScaleAll() {
     ApplyControllerScale(submenu_controller_, hwnd_);
     ApplyControllerScale(extview_controller_, hwnd_);
     ApplyControllerScale(panel_controller_, hwnd_);
+    ApplyControllerScale(wctl_controller_, hwnd_);
     for (auto& t : tabs_) {
         if (t->controller) {
             ApplyControllerScale(t->controller, hwnd_);
@@ -15148,7 +16003,10 @@ std::wstring App::CssPx(int px) const {
 // the page container underneath stays where it is (see PageTopPx). When the bar is hidden chrome_h_
 // is 0 and the hole starts at the page's own top margin.
 RECT App::FrameHoleRect() const {
-    RECT hr = last_content_rc_;
+    // While the freeze-frame mask covers a page that a docked sidebar toggle just moved, the hole
+    // stays on the old page rect so the chrome backdrop (not a stale WebView frame) fills the strip
+    // the page is about to cover and the chrome page clip does not jump before the page is ready.
+    RECT hr = (side_mask_active_ && side_mask_rc_.right > side_mask_rc_.left) ? side_mask_rc_ : last_content_rc_;
     if (hr.bottom > hr.top) {
         int hy = std::max((int)hr.top, (int)chrome_h_);
         if (hy > (int)hr.bottom) hy = (int)hr.bottom;
@@ -15730,6 +16588,53 @@ void App::OnSubmenuController(HRESULT hr, ICoreWebView2Controller* c) {
     submenu_webview_->Navigate(submenu_url_.c_str());
 }
 
+// Vertical layout popup anchoring. The sidebar page sends "<x> <y>" (CSS px of the button inside the
+// sidebar panel, relative to the panel's top-left) right before a popup command. Menus, submenus and
+// the extension / downloads / workspaces / site / main menu popups then open beside the expanded
+// sidebar panel, top-aligned with that button and clamped to the monitor work area.
+void App::SetVertPopupAnchor(const std::wstring& arg) {
+    vert_anchor_x_ = -1;
+    vert_anchor_y_ = -1;
+    int x = -1, y = -1;
+    if (swscanf(arg.c_str(), L"%d %d", &x, &y) >= 1) {
+        vert_anchor_x_ = x;
+        vert_anchor_y_ = y;
+    }
+}
+
+bool App::VerticalPopupPos(int w, int h, UINT dpi, int* out_x, int* out_y) {
+    if (settings_.layout != L"vertical" || !hwnd_ || !out_x || !out_y) return false;
+    if (!dpi) dpi = 96;
+    RECT cr{};
+    if (!GetClientRect(hwnd_, &cr)) return false;
+    POINT tl{0, 0};
+    ClientToScreen(hwnd_, &tl);
+    int cw = std::max(1, (int)(cr.right - cr.left));
+    int chh = std::max(1, (int)(cr.bottom - cr.top));
+    int pad = SidebarInset() ? MulDiv(5, dpi, 96) : 0;
+    // The expanded panel is always 184 CSS px wide, even while the popup window is clipped to the rail.
+    int panel_w = std::min(MulDiv(184, dpi, 96), std::max(40, cw - 2 * pad));
+    bool right_side = (settings_.sidebar_pos == L"right");
+    int panel_left = right_side ? (tl.x + cw - pad - panel_w) : (tl.x + pad);
+    int panel_top = tl.y + std::min(SidebarTopPx(), chh);
+    int gap = MulDiv(6, dpi, 96);
+    int x = right_side ? (panel_left - gap - w) : (panel_left + panel_w + gap);
+    int anchor_y = vert_anchor_y_ >= 0 ? vert_anchor_y_ : 40;
+    int y = panel_top + MulDiv(anchor_y, dpi, 96);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+        int m = MulDiv(6, dpi, 96);
+        if (x < mi.rcWork.left + m) x = mi.rcWork.left + m;
+        if (x + w > mi.rcWork.right - m) x = mi.rcWork.right - m - w;
+        if (y + h > mi.rcWork.bottom - m) y = mi.rcWork.bottom - m - h;
+        if (y < mi.rcWork.top + m) y = mi.rcWork.top + m;
+    }
+    *out_x = x;
+    *out_y = y;
+    return true;
+}
+
 void App::PositionMenuPopup() {
     if (!hwnd_ || !menu_hwnd_) return;
     UINT dpi = GetDpiForWindow(hwnd_);
@@ -15746,8 +16651,11 @@ void App::PositionMenuPopup() {
     int h = std::min(MulDiv(menu_logical_h_, dpi, 96), max_h);
     bool caption_in_bar = !fullscreen_ && settings_.layout != L"classic" && settings_.layout != L"double";
     int right_off = caption_in_bar ? MulDiv(128, dpi, 96) : MulDiv(8, dpi, 96);
-    int x = tr.x - w - right_off;
-    int y = tr.y + chrome_h_ + MulDiv(4, dpi, 96);
+    int x = 0, y = 0;
+    if (!VerticalPopupPos(w, h, dpi, &x, &y)) {
+        x = tr.x - w - right_off;
+        y = tr.y + chrome_h_ + MulDiv(4, dpi, 96);
+    }
     if (x < mi.rcWork.left + 4) x = mi.rcWork.left + 4;
     if (x + w > mi.rcWork.right - 4) x = mi.rcWork.right - w - 4;
     if (y + h > mi.rcWork.bottom - 4) y = std::max((int)mi.rcWork.top + 4, (int)mi.rcWork.bottom - h - 4);
@@ -15775,31 +16683,35 @@ void App::PositionSubmenuPopup() {
     int h = std::min(MulDiv(std::max(40, submenu_logical_h_), dpi, 96), max_h);
     int x = 0, y = 0;
     if (sitepop_mode_) {
-        // Anchored under the site controls icon in the address bar (left edge passed as CSS px).
-        RECT crc{};
-        GetClientRect(hwnd_, &crc);
-        POINT tl{crc.left, crc.top};
-        ClientToScreen(hwnd_, &tl);
-        x = tl.x + MulDiv(std::max(0, sitepop_left_), dpi, 96);
-        y = tl.y + chrome_h_ + MulDiv(4, dpi, 96);
-        if (x < mi.rcWork.left + 6) x = mi.rcWork.left + 6;
-        if (x + w > mi.rcWork.right - 6) x = mi.rcWork.right - w - 6;
-        if (y + h > mi.rcWork.bottom - 6) y = std::max((int)mi.rcWork.top + 6, (int)mi.rcWork.bottom - h - 6);
+        if (!VerticalPopupPos(w, h, dpi, &x, &y)) {
+            // Anchored under the site controls icon in the address bar (left edge passed as CSS px).
+            RECT crc{};
+            GetClientRect(hwnd_, &crc);
+            POINT tl{crc.left, crc.top};
+            ClientToScreen(hwnd_, &tl);
+            x = tl.x + MulDiv(std::max(0, sitepop_left_), dpi, 96);
+            y = tl.y + chrome_h_ + MulDiv(4, dpi, 96);
+            if (x < mi.rcWork.left + 6) x = mi.rcWork.left + 6;
+            if (x + w > mi.rcWork.right - 6) x = mi.rcWork.right - w - 6;
+            if (y + h > mi.rcWork.bottom - 6) y = std::max((int)mi.rcWork.top + 6, (int)mi.rcWork.bottom - h - 6);
+        }
     } else if (extpop_mode_ || dlpop_mode_ || wspop_mode_) {
-        RECT crc{};
-        GetClientRect(hwnd_, &crc);
-        POINT tr{crc.right, 0};
-        ClientToScreen(hwnd_, &tr);
-        bool caption_in_bar = !fullscreen_ && settings_.layout != L"classic" && settings_.layout != L"double";
-        int right_off = dlpop_mode_
-            ? MulDiv(std::max(8, dlpop_right_off_), dpi, 96)
-            : wspop_mode_ ? MulDiv(std::max(8, wspop_right_off_), dpi, 96)
-            : (caption_in_bar ? MulDiv(162, dpi, 96) : MulDiv(42, dpi, 96));
-        x = tr.x - w - right_off;
-        y = tr.y + chrome_h_ + MulDiv(4, dpi, 96);
-        if (x < mi.rcWork.left + 6) x = mi.rcWork.left + 6;
-        if (x + w > mi.rcWork.right - 6) x = mi.rcWork.right - w - 6;
-        if (y + h > mi.rcWork.bottom - 6) y = std::max((int)mi.rcWork.top + 6, (int)mi.rcWork.bottom - h - 6);
+        if (!VerticalPopupPos(w, h, dpi, &x, &y)) {
+            RECT crc{};
+            GetClientRect(hwnd_, &crc);
+            POINT tr{crc.right, 0};
+            ClientToScreen(hwnd_, &tr);
+            bool caption_in_bar = !fullscreen_ && settings_.layout != L"classic" && settings_.layout != L"double";
+            int right_off = dlpop_mode_
+                ? MulDiv(std::max(8, dlpop_right_off_), dpi, 96)
+                : wspop_mode_ ? MulDiv(std::max(8, wspop_right_off_), dpi, 96)
+                : (caption_in_bar ? MulDiv(162, dpi, 96) : MulDiv(42, dpi, 96));
+            x = tr.x - w - right_off;
+            y = tr.y + chrome_h_ + MulDiv(4, dpi, 96);
+            if (x < mi.rcWork.left + 6) x = mi.rcWork.left + 6;
+            if (x + w > mi.rcWork.right - 6) x = mi.rcWork.right - w - 6;
+            if (y + h > mi.rcWork.bottom - 6) y = std::max((int)mi.rcWork.top + 6, (int)mi.rcWork.bottom - h - 6);
+        }
     } else if (tabctx_mode_) {
         x = tabctx_screen_x_ + MulDiv(4, dpi, 96);
         y = tabctx_screen_y_ + MulDiv(2, dpi, 96);
@@ -16272,6 +17184,155 @@ void App::ApplyUiHoleRegion(int w, int h) {
     }
     if (full) DeleteObject(full);
     if (hole) DeleteObject(hole);
+}
+
+// --- Sidebar toggle freeze-frame mask --------------------------------------------------------------
+// A docked sidebar toggle moves the page WebView sideways (reserve 42 <-> 184 CSS px). WebView2 is a
+// windowed child: right after put_Bounds it presents its previous frame anchored at the new
+// top-left, leaving a dark strip where the page used to be until the resized page paints. Before the
+// page is moved, grab what is on screen over the old page rect into a layered child window inserted
+// directly below the chrome layer (above the page WebViews, below the rounded frame backdrop), hold
+// the frame hole at the old rect, and keep the mask up until the resized page reports that it painted
+// (two animation frames after its resize event, plus a short settle).
+static HBITMAP g_side_mask_paint_bmp = nullptr;
+
+LRESULT CALLBACK SideMaskWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        if (dc && g_side_mask_paint_bmp) {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            HDC mem = CreateCompatibleDC(dc);
+            if (mem) {
+                HGDIOBJ ob = SelectObject(mem, g_side_mask_paint_bmp);
+                BitBlt(dc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, ob);
+                DeleteDC(mem);
+            }
+        }
+        if (dc) EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void App::MaybeBeginSideMask(const RECT& new_rc) {
+    if (side_mask_active_) {
+        if (EqualRect(&new_rc, &side_mask_new_rc_)) return;
+        EndSideMask(false);
+    }
+    if (!hwnd_ || !ui_child_ || !FrameBackdropOn() || !settings_.rounded_frame) return;
+    if (settings_.layout != L"vertical" || !IsSidebarDocked()) return;
+    if (fullscreen_ || minimized_ || pending_show_ || shutting_down_) return;
+    if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
+    if (CloseConfirmActive()) return;
+    if (split_other_id_ > 0 && split_other_id_ != active_id_ && FindTab(split_other_id_)) return;
+    Tab* t = ActiveTab();
+    if (!t || !t->controller || !t->visible || !t->has_bounds || t->id != active_id_) return;
+    const RECT ob = last_content_rc_;
+    if (!EqualRect(&ob, &t->last_bounds)) return;
+    const int mw = (int)(ob.right - ob.left), mh = (int)(ob.bottom - ob.top);
+    if (mw < 64 || mh < 64 || mw > 8192 || mh > 8192) return;
+    if (ob.top != new_rc.top || ob.bottom != new_rc.bottom) return;
+    const bool right_side = (settings_.sidebar_pos == L"right");
+    if (right_side) {
+        if (ob.left != new_rc.left || ob.right == new_rc.right) return;
+    } else {
+        if (ob.right != new_rc.right || ob.left == new_rc.left) return;
+    }
+    // Snapshot the old page area from the screen while the page is still there. The expanded sidebar
+    // panel never reaches the old page rect (it ends at the gap before the page), so the snapshot
+    // cannot pick up the panel itself.
+    POINT sp{ob.left, ob.top};
+    if (!ClientToScreen(hwnd_, &sp)) return;
+    HDC scr = GetDC(nullptr);
+    if (!scr) return;
+    HDC mem = CreateCompatibleDC(scr);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = mw;
+    bmi.bmiHeader.biHeight = -mh; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = mem ? CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, scr);
+        return;
+    }
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, mw, mh, scr, sp.x, sp.y, SRCCOPY | CAPTUREBLT);
+
+    if (!side_mask_hwnd_ || !IsWindow(side_mask_hwnd_)) {
+        side_mask_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                                          kSideMaskClass, L"", WS_CHILD | WS_CLIPSIBLINGS,
+                                          0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+    }
+    bool shown = false;
+    if (side_mask_hwnd_) {
+        SetWindowPos(side_mask_hwnd_, ui_child_, ob.left, ob.top, mw, mh, SWP_NOACTIVATE);
+        SIZE sz{mw, mh};
+        POINT zsrc{0, 0};
+        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, 0};
+        if (UpdateLayeredWindow(side_mask_hwnd_, scr, nullptr, &sz, mem, &zsrc, 0, &bf, ULW_ALPHA)) {
+            SetWindowPos(side_mask_hwnd_, ui_child_, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            shown = IsWindowVisible(side_mask_hwnd_) != FALSE;
+        }
+        if (!shown) {
+            // UpdateLayeredWindow unavailable for this child: fall back to a plain painted child.
+            DestroyWindow(side_mask_hwnd_);
+            side_mask_hwnd_ = nullptr;
+        }
+    }
+    SelectObject(mem, old_bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, scr);
+    if (!shown) {
+        if (g_side_mask_paint_bmp) DeleteObject(g_side_mask_paint_bmp);
+        g_side_mask_paint_bmp = bmp;
+        side_mask_hwnd_ = CreateWindowExW(0, kSideMaskClass, L"", WS_CHILD | WS_CLIPSIBLINGS,
+                                          ob.left, ob.top, mw, mh, hwnd_, nullptr, hinst_, nullptr);
+        if (!side_mask_hwnd_) {
+            DeleteObject(g_side_mask_paint_bmp);
+            g_side_mask_paint_bmp = nullptr;
+            return;
+        }
+        SetWindowPos(side_mask_hwnd_, ui_child_, ob.left, ob.top, mw, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(side_mask_hwnd_, nullptr, FALSE);
+        UpdateWindow(side_mask_hwnd_);
+    } else {
+        DeleteObject(bmp);
+    }
+    side_mask_active_ = true;
+    side_mask_tab_ = t->id;
+    side_mask_rc_ = ob;
+    side_mask_new_rc_ = new_rc;
+    // Fallback lift: a page that never reports its resize paint (internal pages) still gets the mask
+    // lifted shortly after the move. A web page report restarts this timer with the short settle.
+    SetTimer(hwnd_, kTimerSideMask, kSideMaskFallbackMs, nullptr);
+}
+
+void App::EndSideMask(bool apply_hole) {
+    if (hwnd_) KillTimer(hwnd_, kTimerSideMask);
+    const bool was = side_mask_active_;
+    side_mask_active_ = false;
+    side_mask_tab_ = 0;
+    if (side_mask_hwnd_ && IsWindow(side_mask_hwnd_)) ShowWindow(side_mask_hwnd_, SW_HIDE);
+    if (!was || !apply_hole || !hwnd_) return;
+    RECT rc{};
+    if (GetClientRect(hwnd_, &rc)) {
+        ApplyUiHoleRegion(std::max(1, (int)(rc.right - rc.left)), std::max(1, (int)(rc.bottom - rc.top)));
+    }
+    std::wstring hs = FrameHoleJson();
+    if (hs != last_hole_sig_) {
+        last_hole_sig_ = hs;
+        ScheduleState();
+    }
 }
 
 void App::HideFrameOverlay() {
@@ -18093,6 +19154,58 @@ void App::FocusFind() {
     if (!overlay_open_ && t->controller) t->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
 
+// Vertical layout floating search bar: an address / search pill drawn by the injected page script
+// (injected.h) over the active tab. The host owns open/closed state and sends the data to show.
+std::wstring App::FloatingSearchJson() {
+    Tab* t = ActiveTab();
+    if (!t) return L"";
+    bool web = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
+    std::wstring kind = t->is_newtab ? L"newtab" : (web ? L"web" : L"internal");
+    std::wstring value = t->is_newtab ? L"" : (t->is_extensions ? L"lite://extensions" : (t->is_settings ? L"lite://settings" : t->url));
+    int zoom = zoom_mgr_.GetZoom();
+    bool zoomed = settings_.zoom_indicator && zoom != kZoomDefault;
+    bool marked = web && IsBookmarked(t->url);
+    return L"{\"type\":\"__lb_searchbar\",\"open\":true,\"kind\":\"" + kind + L"\",\"value\":\"" + JsonEscape(value) +
+           L"\",\"zoom\":" + std::to_wstring(zoom) + L",\"zoomed\":" + (zoomed ? L"true" : L"false") +
+           L",\"bookmarked\":" + (marked ? L"true" : L"false") + L"}";
+}
+
+void App::PushFloatingSearchState() {
+    if (!searchbar_open_) return;
+    Tab* t = FindTab(searchbar_tab_);
+    if (!t || !t->webview) return;
+    std::wstring j = FloatingSearchJson();
+    if (!j.empty()) t->webview->PostWebMessageAsJson(j.c_str());
+}
+
+void App::OpenFloatingSearch() {
+    if (settings_.layout != L"vertical") return;
+    Tab* t = ActiveTab();
+    if (!t || !t->webview) return;
+    HideMenu();
+    searchbar_open_ = true;
+    searchbar_tab_ = t->id;
+    std::wstring j = FloatingSearchJson();
+    if (!j.empty()) t->webview->PostWebMessageAsJson(j.c_str());
+    if (!overlay_open_ && t->controller) t->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+void App::CloseFloatingSearch(bool focus_content) {
+    if (searchbar_open_) {
+        Tab* t = FindTab(searchbar_tab_);
+        if (t && t->webview) t->webview->PostWebMessageAsJson(L"{\"type\":\"__lb_searchbar\",\"open\":false}");
+    }
+    searchbar_open_ = false;
+    searchbar_tab_ = 0;
+    if (focus_content) FocusActiveContent();
+}
+
+void App::ToggleFloatingSearch() {
+    if (settings_.layout != L"vertical") return;
+    if (searchbar_open_ && searchbar_tab_ == active_id_) CloseFloatingSearch(true);
+    else OpenFloatingSearch();
+}
+
 void App::OpenDevTools() {
     Tab* t = ActiveTab();
     if (!t || !t->webview) return;
@@ -19004,7 +20117,7 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
         }
     }
     CreateUiController();
-    if (settings_.layout == L"vertical") EnsureSidebarController();
+    if (settings_.layout == L"vertical") { EnsureSidebarController(); EnsureWinCtlController(); }
     UpdateFramelessTimer();
     if (settings_.keep_pinned_tabs && !incognito_ && workspace_id_.empty()) {
         auto pinned_urls = LoadPinnedTabs();
@@ -19275,6 +20388,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
 // >0 = insert just before that tab (used when a tab is dropped beside existing tabs).
 void App::NewTab(const std::wstring& initial, int before_id, const std::wstring& container) {
     HideShieldsPanel();
+    if (searchbar_open_) CloseFloatingSearch(false);
     auto t = std::make_unique<Tab>();
     t->id = next_id_++;
     t->container = container;
@@ -19334,12 +20448,14 @@ void App::ReorderTab(int id, int before_id) {
 }
 
 void App::CloseTab(int id, bool remember) {
+    if (side_mask_active_) EndSideMask(false);
     HideShieldsPanel();
     size_t idx = tabs_.size();
     for (size_t i = 0; i < tabs_.size(); ++i) {
         if (tabs_[i]->id == id) { idx = i; break; }
     }
     if (idx == tabs_.size()) return;
+    if (searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
     Tab* t = tabs_[idx].get();
     // Workspace windows: remember this page was open here, so a sync never re-opens a tab that
     // the user closed on purpose.
@@ -19512,6 +20628,8 @@ void App::SendEditKey(WORD vk) {
 
 void App::SwitchTab(int id) {
     if (!FindTab(id) || active_id_ == id) return;
+    if (side_mask_active_) EndSideMask(false);
+    if (searchbar_open_) CloseFloatingSearch(false);
     HideShieldsPanel();
     if (split_other_id_ == id) {
         split_other_id_ = active_id_;
@@ -19617,6 +20735,7 @@ void App::PushWallMetrics() {
 
 void App::Layout() {
     if (!hwnd_) return;
+    RefreshSidebarRailShown(false);
     chrome_h_ = CalcChromeHeight();
     sidebar_w_ = CalcSidebarWidth();
     RECT rc{};
@@ -19637,7 +20756,7 @@ void App::Layout() {
     // child window is known (so the page can be cut out of its input region) do we switch to the
     // full-window layer; until then it stays a plain top strip.
     if (!ui_child_ && ui_controller_) FindUiChildHwnd();
-    bool ui_full = ui_child_ != nullptr && settings_.rounded_frame && !fullscreen_ && (top > 0 || overlay_top);
+    bool ui_full = ui_child_ != nullptr && settings_.rounded_frame && !fullscreen_ && (top > 0 || overlay_top || settings_.layout == L"vertical");
     if (ui_controller_) {
         if (!minimized_ && (chrome_h_ > 0 || ui_full)) {
             RECT ur{0, 0, w, ui_full ? h : top};
@@ -19681,6 +20800,10 @@ void App::Layout() {
     int c_right = docked_right ? std::max(c_left + 1, w - pad - sb_reserve - sb_gap) : std::max(c_left + 1, w - pad);
     int page_top = PageTopPx();
     RECT cr{c_left, page_top, c_right, std::max(page_top, h - bot_pad)};
+    // A mask from a previous toggle is dropped if the page geometry changed again (window resize);
+    // otherwise a sidebar-toggle move of the page gets the freeze-frame mask before the page moves.
+    if (side_mask_active_ && !EqualRect(&cr, &side_mask_new_rc_)) EndSideMask(false);
+    MaybeBeginSideMask(cr);
     if (!EqualRect(&cr, &last_content_rc_)) {
         last_content_rc_ = cr;
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -19689,6 +20812,7 @@ void App::Layout() {
     // (and the page rectangle is cut out of its input region), or the fallback corner overlay does.
     UpdateFrameOverlay();
     PositionSidebarPopup();
+    PositionWinCtlPopup();
     PushWallMetrics();
     ApplyUiHoleRegion(w, h);
     {
@@ -19769,6 +20893,16 @@ void App::Layout() {
     if (ui_raise_pending_) {
         ui_raise_pending_ = false;
         RaiseUiChild();
+    }
+    PushWinCtlState();
+    // A freshly created WebView that stayed hidden while its first page loaded can drop keyboard
+    // focus back to the host window when it is finally shown (Ctrl+T): if nothing inside the
+    // window holds focus anymore, hand it to the active page so shortcuts and typing keep working.
+    if (GetFocus() == hwnd_) {
+        Tab* at = ActiveTab();
+        if (at && at->controller && at->visible && !overlay_open_) {
+            at->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
     }
 }
 
@@ -19919,6 +21053,11 @@ void App::SetMinimizedState(bool min) {
             sidebar_visible_ = false;
         }
         if (sidebar_visible_) sidebar_visible_ = false;
+        if (wctl_hwnd_ && wctl_visible_) {
+            ShowWindow(wctl_hwnd_, SW_HIDE);
+            if (wctl_controller_) wctl_controller_->put_IsVisible(FALSE);
+            wctl_visible_ = false;
+        }
         SetWebViewMemoryLow(sidebar_webview_, true);
         // Memory Saver level "Maximum": hibernate every tab while the window is minimized (the active
         // page included; it was just hidden above and Layout() resumes it on restore). Tabs playing
@@ -19962,6 +21101,12 @@ void App::FocusAddressUi() {
     // while it is pending the auto-hidden bar is held open, so the edge timer cannot collapse it in
     // the gap between revealing it and the input taking focus.
     addr_focus_tick_ = GetTickCount64();
+    if (settings_.layout == L"vertical") {
+        // Vertical layout has no address bar in the sidebar: Ctrl+L / F6 / the rail search button open
+        // the floating search bar over the active page instead.
+        OpenFloatingSearch();
+        return;
+    }
     if (settings_.frameless && !PinTopBar()) {
         edge_top_revealed_ = true;
         edge_side_revealed_ = false; // frameless hover shows the top bar or the sidebar, never both
@@ -20035,6 +21180,7 @@ std::wstring App::BuildStateJson() {
                      L",\"extPopOpen\":" + std::wstring((extpop_mode_ && submenu_visible_) ? L"true" : L"false") +
                      L",\"dlPopOpen\":" + std::wstring((dlpop_mode_ && submenu_visible_) ? L"true" : L"false") +
                      L",\"sitepopOpen\":" + std::wstring((sitepop_mode_ && submenu_visible_) ? L"true" : L"false") +
+                     L",\"shieldOpen\":" + std::wstring(panel_visible_ ? L"true" : L"false") +
                      L",\"sitepop\":" + SitePopJson(ActiveTab()) +
                      L",\"wsPopOpen\":" + std::wstring((wspop_mode_ && submenu_visible_) ? L"true" : L"false") +
                      L",\"workspacesEnabled\":" + std::wstring(!incognito_ ? L"true" : L"false") +
@@ -20042,7 +21188,7 @@ std::wstring App::BuildStateJson() {
                      L",\"wsError\":\"" + JsonEscape(wspop_error_) + L"\"" +
                      L",\"workspaces\":[" + ws_json + L"]" +
                      L",\"sidebarCollapsed\":" + std::wstring(vertical_collapsed_ ? L"true" : L"false") +
-                     L",\"sidebarRail\":" + std::wstring((IsSidebarRail() && !edge_side_revealed_) ? L"true" : L"false") +
+                     L",\"sidebarRail\":" + std::wstring(DesiredSidebarRail() ? L"true" : L"false") +
                      L",\"sidebarDocked\":" + std::wstring(IsSidebarDocked() ? L"true" : L"false") +
                      L",\"topHidden\":" + std::wstring(chrome_h_ == 0 ? L"true" : L"false") +
                      L",\"splitOtherId\":" + std::to_wstring(split_other_id_) +
@@ -20152,6 +21298,7 @@ void App::UpdateNavState(Tab* t, ICoreWebView2* wv) {
 void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) {
     Tab* t = FindTab(id);
     if (!t || !args) return;
+    if (searchbar_open_ && searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
     HideShieldsPanel();
     LPWSTR uri = nullptr;
     args->get_Uri(&uri);
@@ -20909,6 +22056,7 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     else if (id == -1) OnMenuMessage(msg);
     else if (id == -2) OnSubmenuMessage(msg);
     else if (id == -3) OnSidebarMessage(msg);
+    else if (id == -13) OnWinCtlMessage(msg);
     else if (id == -9) OnPanelMessage(msg);
     else if (id == -10) OnPermMessage(msg);
     else if (id == -11) OnCloseConfirmMessage(msg);
@@ -20932,8 +22080,15 @@ void App::OnSidebarMessage(const std::wstring& raw) {
     }
     if (cmd == L"sidebarready") {
         sidebar_ready_ = true;
+        sidebar_page_layout_ = -1; // fresh page instance: it learns the layout from the pushed state
         SendStateNow();
         PositionSidebarPopup();
+        if (sidebar_focus_addr_pending_) {
+            // A focus-address request arrived while the page was still loading: hand it over now.
+            sidebar_focus_addr_pending_ = false;
+            if (sidebar_webview_) sidebar_webview_->PostWebMessageAsJson(L"{\"type\":\"focusaddr\"}");
+            if (sidebar_controller_) sidebar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
     } else if (cmd == L"sidebarpainted") {
         // The sidebar page composited real frames: reveal the (until now cloaked) popup window.
         sidebar_painted_ = true;
@@ -20943,6 +22098,24 @@ void App::OnSidebarMessage(const std::wstring& raw) {
         } else if (sidebar_alpha_hidden_) {
             // Later first shows: let the browser present the painted frame before going opaque.
             SetTimer(hwnd_, kTimerSidebarReveal, 80, nullptr);
+        }
+    } else if (cmd == L"sidebarrail") {
+        // The sidebar page painted the rail / expanded layout it was asked for. A pending collapse
+        // (docked toggle or auto-expand hover leave) starts its popup slide-shut now that the rail
+        // layout is really on screen, so no frame ever shows clipped expanded content or a slab.
+        sidebar_rail_ack_ = (arg == L"1") ? 1 : (arg == L"0" ? 0 : -1);
+        if (sidebar_anim_pending_ && sidebar_rail_ack_ == 1 && DesiredSidebarRail() && hwnd_) {
+            sidebar_anim_pending_ = false;
+            KillTimer(hwnd_, kTimerSidebarRail);
+            KillTimer(hwnd_, kTimerEdgeFast);
+            int rail_px = DockedSidebarWidthPx(true);
+            if (sidebar_w_px_ > rail_px) {
+                StartSidebarWidthAnim(false, sidebar_w_px_);
+            } else {
+                sidebar_rail_shown_ = true;
+                sidebar_w_px_ = rail_px;
+                Layout();
+            }
         }
     } else if (cmd == L"switch") {
         SwitchTab(_wtoi(arg.c_str()));
@@ -20965,6 +22138,11 @@ void App::OnSidebarMessage(const std::wstring& raw) {
         OpenSettingsTab(arg);
     } else if (cmd == L"openext") {
         OpenExtensionsTab();
+    } else {
+        // Everything else (navigate, back/forward/reload/stop/home, edit commands, window controls,
+        // popup toggles, zoom/shortcut actions, openmenusub, hidemenu, __lb_focusaddr, addrfocus,
+        // focuscontent, ...) uses the same handlers as the chrome page.
+        OnUiMessage(msg);
     }
 }
 
@@ -20976,6 +22154,8 @@ void App::ExecuteMenuAction(const std::wstring& cmd, const std::wstring& arg) {
     else if (cmd == L"copyurl") { HideMenu(); CopyActiveUrl(); }
     else if (cmd == L"print") { HideMenu(); PrintPage(); }
     else if (cmd == L"find") { HideMenu(); FocusFind(); }
+    else if (cmd == L"searchbar") { if (settings_.layout == L"vertical") ToggleFloatingSearch(); }
+    else if (cmd == L"searchopen") { if (settings_.layout == L"vertical") OpenFloatingSearch(); }
     else if (cmd == L"devtools") { HideMenu(); OpenDevTools(); }
     else if (cmd == L"viewsource") { HideMenu(); RequestViewSource(ActiveTab()); }
     else if (cmd == L"reopenclosed") { HideMenu(); ReopenClosed(); }
@@ -21329,13 +22509,18 @@ void App::OnUiMessage(const std::wstring& raw) {
     } else if (cmd == L"openext") {
         OpenExtensionsTab();
     } else if (cmd == L"toggleextpop") {
+        if (settings_.layout == L"vertical") SetVertPopupAnchor(arg);
         ToggleExtensionsPopup();
     } else if (cmd == L"toggledlpop") {
-        ToggleDownloadsPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
+        // Vertical sidebar: "toggledlpop <x> <y>" carries the panel-relative anchor; other layouts use <right_off>.
+        if (settings_.layout == L"vertical") { SetVertPopupAnchor(arg); ToggleDownloadsPopup(-1); }
+        else ToggleDownloadsPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
     } else if (cmd == L"togglesitepop") {
-        ToggleSiteControlsPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
+        if (settings_.layout == L"vertical") { SetVertPopupAnchor(arg); ToggleSiteControlsPopup(-1); }
+        else ToggleSiteControlsPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
     } else if (cmd == L"togglewspop") {
-        ToggleWorkspacesPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
+        if (settings_.layout == L"vertical") { SetVertPopupAnchor(arg); ToggleWorkspacesPopup(-1); }
+        else ToggleWorkspacesPopup(arg.empty() ? -1 : _wtoi(arg.c_str()));
     } else if (cmd == L"sitepop_clear") {
         Tab* st = ActiveTab();
         std::wstring site = st ? st->tab_site : std::wstring();
@@ -21371,6 +22556,8 @@ void App::OnUiMessage(const std::wstring& raw) {
         OpenSiteSettings(at ? SiteKeyOfUrl(at->url) : std::wstring());
     } else if (cmd == L"__lb_focusaddr") {
         FocusAddressUi();
+    } else if (cmd == L"focuscontent") {
+        FocusActiveContent();
     } else if (cmd == L"dlopen") {
         OpenDownloadedFile(_wtoi(arg.c_str()));
     } else if (cmd == L"dlfolder") {
@@ -21422,9 +22609,17 @@ void App::OnUiMessage(const std::wstring& raw) {
     } else if (cmd == L"overlay") {
         // Legacy no-op: menu now floats in its own WS_POPUP window over live tabs.
     } else if (cmd == L"togglemenu") {
+        if (settings_.layout == L"vertical") SetVertPopupAnchor(arg);
         ToggleMenuPopup();
     } else if (cmd == L"openmenusub") {
-        OpenMenuSub(arg);
+        if (settings_.layout == L"vertical") {
+            // Sidebar form: "openmenusub <sub> [<x> <y>]" (the optional anchor places the menu beside the panel).
+            size_t sp2 = arg.find(L' ');
+            if (sp2 == std::wstring::npos) { SetVertPopupAnchor(std::wstring()); OpenMenuSub(arg); }
+            else { SetVertPopupAnchor(arg.substr(sp2 + 1)); OpenMenuSub(arg.substr(0, sp2)); }
+        } else {
+            OpenMenuSub(arg);
+        }
     } else if (cmd == L"hidemenu") {
         HideMenu();
     } else if (cmd == L"tabctx") {
@@ -21505,6 +22700,19 @@ void App::OnUiMessage(const std::wstring& raw) {
         }
     } else if (cmd == L"addrfocus") {
         addr_focus_tick_ = 0; // the address bar answered (focused or blurred): the hold is over
+        if (settings_.layout == L"vertical") {
+            // Vertical layout: the address input lives in the sidebar popup (a WS_EX_NOACTIVATE window),
+            // so give its WebView keyboard focus explicitly, and reveal the panel if it is hidden.
+            addr_focused_ = (arg == L"1");
+            if (addr_focused_) {
+                if (!IsSidebarDocked() && !edge_side_revealed_) {
+                    edge_side_revealed_ = true;
+                    Layout();
+                    ScheduleState();
+                }
+                if (sidebar_controller_) sidebar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        } else {
         addr_focused_ = (arg == L"1");
         if (!addr_focused_ && settings_.frameless && !PinTopBar()) {
             edge_top_revealed_ = false;
@@ -21516,6 +22724,7 @@ void App::OnUiMessage(const std::wstring& raw) {
             // back in line with the now-focused bar so the address input is visible while being edited.
             Layout();
             ScheduleState();
+        }
         }
     } else if (cmd == L"togglesidebar") {
         ToggleVerticalSidebar();
@@ -21668,15 +22877,46 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
         }
         return;
     }
+    // --- Vertical layout floating search bar (injected overlay in the active tab) ---
+    if (StartsWithI(msg, L"__lb_search")) {
+        if (id != active_id_ || !t) return;
+        if (StartsWithI(msg, L"__lb_searchnav ")) {
+            std::wstring q = Trim(msg.substr(15));
+            if (searchbar_open_ && searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
+            if (!q.empty()) { HideMenu(); NavigateActive(q); }
+        } else if (msg == L"__lb_searchclose") {
+            if (searchbar_open_ && searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; FocusActiveContent(); }
+        } else if (msg == L"__lb_searchbookmark") {
+            if (searchbar_open_ && searchbar_tab_ == id) { ToggleBookmark(); PushFloatingSearchState(); }
+        } else if (msg == L"__lb_searchzoom") {
+            if (searchbar_open_ && searchbar_tab_ == id) { SetZoom(kZoomDefault); PushFloatingSearchState(); }
+        } else if (StartsWithI(msg, L"__lb_searchpop ")) {
+            if (settings_.layout == L"vertical") {
+                int y = _wtoi(Trim(msg.substr(15)).c_str());
+                SetVertPopupAnchor(L"8 " + std::to_wstring(y));
+                ToggleSiteControlsPopup(-1);
+            }
+        }
+        return;
+    }
     if (StartsWithI(msg, L"__lb_adblocked ")) {
         long long n = wcstoll(msg.substr(14).c_str(), nullptr, 10);
         blocked_ += n > 0 ? n : 1;
         ScheduleState();
         return;
     }
+    if (StartsWithI(msg, L"__lb_pagepainted")) {
+        // The resized page painted its new layout (two animation frames after its resize event):
+        // drop the freeze-frame mask over the old page rect after a short settle, once the page's own
+        // fresh frame is on screen.
+        if (side_mask_active_ && id == side_mask_tab_ && hwnd_) SetTimer(hwnd_, kTimerSideMask, kSideMaskSettleMs, nullptr);
+        return;
+    }
     if (StartsWithI(msg, L"__lb_focusaddr")) {
         // "/" pressed inside a web page (injected script) or an internal page: focus the address bar.
-        if (t->id == active_id_) FocusAddressUi();
+        // Vertical layout has no "/" shortcut: the floating search bar replaced it, so only the
+        // other layouts route this request to the top bar.
+        if (settings_.layout != L"vertical" && t->id == active_id_) FocusAddressUi();
         return;
     }
     if (StartsWithI(msg, L"__lb_install_cws ")) {
@@ -22059,6 +23299,9 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
         if (vk == VK_ESCAPE) { HideExtPopup(); args->put_Handled(TRUE); }
         return;
     }
+    // Any accelerator that opens a popup anchors it at the default spot (not at a stale sidebar button).
+    vert_anchor_x_ = -1;
+    vert_anchor_y_ = -1;
     // Settings > System > Keyboard shortcuts is recording a new binding: let every key reach the
     // page so the capture listener sees the real key stroke (Ctrl+T, F11, Ctrl+F, ... included).
     if (shortcut_capture_tab_ != 0 && id == shortcut_capture_tab_) return;
@@ -22095,6 +23338,11 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
         else if (act == L"sidebar") {
             if (settings_.layout == L"vertical" && settings_.ctrl_s_sidebar) ToggleVerticalSidebar();
             else handled = false;
+        } else if (act == L"searchbar") {
+            // Vertical layout only: the floating search bar. Other layouts leave the key to the page,
+            // so Ctrl+Space keeps working for web apps and IME input switching there.
+            if (settings_.layout == L"vertical") ToggleFloatingSearch();
+            else handled = false;
         } else handled = false;
     }
     // 2) Fixed keys: never rebindable, so tab cycling, zoom and stop always work.
@@ -22102,7 +23350,12 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     else if (ctrl && !alt && (vk == VK_OEM_PLUS || vk == VK_ADD || vk == 0xBB)) StepZoom(1);
     else if (ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT || vk == 0xBD)) StepZoom(-1);
     else if (ctrl && !alt && vk == '0') SetZoom(kZoomDefault);
-    else if (!ctrl && !alt && vk == VK_ESCAPE) Stop();
+    else if (!ctrl && !alt && vk == VK_ESCAPE) {
+        // While the floating search bar is open, Esc closes it (and goes back to the page)
+        // instead of being swallowed as Stop before the page can see the key.
+        if (searchbar_open_) CloseFloatingSearch(true);
+        else Stop();
+    }
     // 3) Classic aliases, active only while the action still uses its default binding.
     else if (!ctrl && !alt && !shift && vk == VK_F5 && !ShortcutOverridden(settings_.shortcuts, L"reload")) Reload();
     else if (!ctrl && !alt && !shift && vk == VK_F6 && !ShortcutOverridden(settings_.shortcuts, L"focusaddr")) FocusAddressUi();
@@ -22147,6 +23400,10 @@ void App::Shutdown() {
     if (workspace_id_.empty()) SaveSession();
     else WorkspaceSyncTabs();
     shutting_down_ = true;
+    // Hide the owned popup windows first: WebView teardown below can take a moment, and the popups
+    // must vanish together with their own browser window, not linger on screen during Shutdown.
+    HideSidebarPopupNow();
+    HideWinCtlPopupNow();
     if (incognito_) {
         history_.clear();
         bookmarks_.clear();
@@ -22183,6 +23440,12 @@ void App::Shutdown() {
     if (sidebar_controller_) { sidebar_controller_->Release(); sidebar_controller_ = nullptr; }
     if (sidebar_hwnd_) { DestroyWindow(sidebar_hwnd_); sidebar_hwnd_ = nullptr; }
     sidebar_visible_ = false;
+    if (wctl_hwnd_) KillTimer(hwnd_, kTimerWinctlReveal);
+    if (wctl_controller_) { wctl_controller_->Close(); }
+    if (wctl_webview_) { wctl_webview_->Release(); wctl_webview_ = nullptr; }
+    if (wctl_controller_) { wctl_controller_->Release(); wctl_controller_ = nullptr; }
+    if (wctl_hwnd_) { DestroyWindow(wctl_hwnd_); wctl_hwnd_ = nullptr; }
+    wctl_visible_ = false;
     if (panel_hwnd_) KillTimer(panel_hwnd_, kTimerPanelHide);
     if (panel_controller_) { panel_controller_->Close(); }
     if (panel_webview_) { panel_webview_->Release(); panel_webview_ = nullptr; }
@@ -22338,10 +23601,10 @@ LRESULT CALLBACK SidebarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLOSE:
-            if (app) app->ToggleVerticalSidebar();
+            if (app && hwnd != app->wctl_hwnd_) app->ToggleVerticalSidebar();
             return 0;
         case WM_DPICHANGED:
-            if (app) app->PositionSidebarPopup();
+            if (app) { if (hwnd == app->wctl_hwnd_) app->PositionWinCtlPopup(); else app->PositionSidebarPopup(); }
             return 0;
         default:
             break;
@@ -22656,27 +23919,50 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->panel_visible_) app->PositionShieldsPanel();
             return 0;
         }
-        case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE && app->panel_visible_) {
-                HWND other = reinterpret_cast<HWND>(lp);
+        case WM_ACTIVATE: {
+            HWND other = reinterpret_cast<HWND>(lp);
+            bool activating = LOWORD(wp) != WA_INACTIVE;
+            if (!activating && app->panel_visible_) {
                 if (other != app->panel_hwnd_) app->HideShieldsPanel();
             }
-            if (app->sidebar_hwnd_ && app->sidebar_visible_) {
-                // Activation reorders the top-level windows: re-anchor the popup directly above this
-                // window so it can never sit above the window that is now in front.
+            // A foreground window that is this browser window itself or one of its own popups
+            // (shield panel, menu, child WebView) keeps the shell popups alive; anything else means
+            // another app or another window is in front, so these popups must not float over it.
+            bool ours = other && (other == app->hwnd_ || WindowOwnedByOrSelf(other, app->hwnd_));
+            if (!activating && !ours) {
+                app->HideSidebarPopupNow();
+                app->HideWinCtlPopupNow();
+            } else if (app->sidebar_hwnd_) {
+                // Activation / deactivation reorders top-level windows: re-show if needed and
+                // re-anchor the popup directly above this, its own owner window.
                 app->sidebar_z_dirty_ = true;
                 app->PositionSidebarPopup();
+                if (app->wctl_hwnd_) {
+                    app->wctl_z_dirty_ = true;
+                    app->PositionWinCtlPopup();
+                }
+            } else if (app->wctl_hwnd_) {
+                app->wctl_z_dirty_ = true;
+                app->PositionWinCtlPopup();
             }
             break;
+        }
         case WM_WINDOWPOSCHANGED: {
             // A pure z-order change (another window raised over this one, or this one raised) sends no
             // WM_MOVE/WM_SIZE: re-anchor the sidebar popup above its owner. Window moves and resizes are
             // tracked by WM_MOVE / WM_SIZE (which reposition it with the window).
             auto* wpos = reinterpret_cast<const WINDOWPOS*>(lp);
-            if (app->sidebar_hwnd_ && app->sidebar_visible_ && wpos &&
+            // Re-sync unconditionally (not only when the cached "visible" flag says so): a popup
+            // whose real window is on screen at an old spot gets hidden or pulled back to its owner.
+            if (app->sidebar_hwnd_ && wpos &&
                 (wpos->flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) {
                 app->sidebar_z_dirty_ = true;
                 app->PositionSidebarPopup();
+            }
+            if (app->wctl_hwnd_ && wpos &&
+                (wpos->flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) {
+                app->wctl_z_dirty_ = true;
+                app->PositionWinCtlPopup();
             }
             break;
         }
@@ -22684,15 +23970,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->panel_visible_) app->HideShieldsPanel();
             if (app->menu_visible_) app->HideMenu();
             if (app->frame_hwnd_ && app->frame_visible_) app->MoveFrameOverlay();
-            if (app->sidebar_hwnd_ && app->sidebar_visible_) app->PositionSidebarPopup();
+            // Always sync the owned popups with the owner's new position, even if a cached flag
+            // was stale; Position* hides them when the owner is not the active window.
+            if (app->sidebar_hwnd_) app->PositionSidebarPopup();
+            if (app->wctl_hwnd_) app->PositionWinCtlPopup();
             if (app->toast_hwnd_ && app->toast_visible_) app->PositionToastPopup();
             if (app->perm_hwnd_ && IsWindowVisible(app->perm_hwnd_)) app->PositionPermPrompt();
             return 0;
+        case WM_SHOWWINDOW:
+            if (!wp) {
+                app->HideSidebarPopupNow();
+                app->HideWinCtlPopupNow();
+            } else if (app->sidebar_hwnd_) {
+                app->PositionSidebarPopup();
+                if (app->wctl_hwnd_) app->PositionWinCtlPopup();
+            }
+            break;
         case WM_SIZE:
             if (app->panel_visible_) app->HideShieldsPanel();
             if (app->menu_visible_) app->HideMenu();
             if (wp == SIZE_MINIMIZED) {
                 app->SetMinimizedState(true);
+                // Also handles the case where minimized_ was already true (early return above):
+                // the popups must never stay visible over the taskbar/desktop.
+                app->HideSidebarPopupNow();
+                app->HideWinCtlPopupNow();
                 EmptyWorkingSet(GetCurrentProcess());
                 return 0;
             }
@@ -22842,6 +24144,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->RevealSidebar();
                 return 0;
             }
+            if (wp == kTimerWinctlReveal) {
+                // Same reveal / fallback logic as the sidebar popup, for the window-controls widget.
+                if (!app || !app->wctl_alpha_hidden_ || !app->wctl_hwnd_) {
+                    KillTimer(hwnd, kTimerWinctlReveal);
+                    return 0;
+                }
+                if (app->pending_show_) return 0; // startup: RevealWindow makes the widget opaque
+                if (!app->wctl_visible_) {
+                    KillTimer(hwnd, kTimerWinctlReveal);
+                    return 0;
+                }
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                    SetTimer(hwnd, kTimerWinctlReveal, 100, nullptr);
+                    return 0;
+                }
+                KillTimer(hwnd, kTimerWinctlReveal);
+                app->RevealWinCtl();
+                return 0;
+            }
             if (wp == kTimerTrim) {
                 KillTimer(hwnd, kTimerTrim);
                 EmptyWorkingSet(GetCurrentProcess());
@@ -22920,6 +24241,41 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kTimerSidebarBackdrop) {
                 KillTimer(hwnd, kTimerSidebarBackdrop);
                 app->CaptureSidebarBackdropFromPage();
+                return 0;
+            }
+            if (wp == kTimerSidebarRail) {
+                // The sidebar page never acked the rail layout: finish the collapse anyway so the
+                // sidebar can never stay stuck at the wide width.
+                KillTimer(hwnd, kTimerSidebarRail);
+                if (app->sidebar_anim_pending_ && app->DesiredSidebarRail()) {
+                    app->sidebar_anim_pending_ = false;
+                    KillTimer(hwnd, kTimerEdgeFast);
+                    int rail_px = app->DockedSidebarWidthPx(true);
+                    if (app->sidebar_w_px_ > rail_px) {
+                        app->StartSidebarWidthAnim(false, app->sidebar_w_px_);
+                    } else {
+                        app->sidebar_rail_shown_ = true;
+                        app->sidebar_w_px_ = rail_px;
+                        app->Layout();
+                    }
+                } else {
+                    app->sidebar_anim_pending_ = false;
+                    app->RefreshSidebarRailShown(true);
+                    app->Layout();
+                }
+                return 0;
+            }
+            if (wp == kTimerSidebarAnim) {
+                app->OnSidebarAnimTimer(); // keeps its 15 ms timer while the slide is running
+                return 0;
+            }
+            if (wp == kTimerSideMask) {
+                app->EndSideMask(true);
+                return 0;
+            }
+            if (wp == kTimerEdgeFast) {
+                KillTimer(hwnd, kTimerEdgeFast);
+                app->OnEdgeTimer();
                 return 0;
             }
             break;
@@ -23034,6 +24390,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::wstring arg = ExtractFirstArgument();
     std::wstring cmdline = GetCommandLineW();
+    if (cmdline.find(L"--bg-watch") != std::wstring::npos) {
+        // Detached per-window watcher: waits for its window process to end (close, crash or kill)
+        // and then, as the last window, syncs to the cloud or wipes guest data.
+        DWORD target_pid = 0;
+        std::wstring dir;
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(cmdline.c_str(), &argc);
+        if (argv) {
+            for (int i = 1; i + 2 < argc; ++i) {
+                if (argv[i] && std::wstring(argv[i]) == L"--bg-watch" && argv[i + 1] && argv[i + 2]) {
+                    target_pid = (DWORD)wcstoul(argv[i + 1], nullptr, 10);
+                    dir = argv[i + 2];
+                    break;
+                }
+            }
+            LocalFree(argv);
+        }
+        if (target_pid && !dir.empty()) BgWatcherRun(target_pid, dir);
+        if (SUCCEEDED(co)) CoUninitialize();
+        return 0;
+    }
     bool incognito = cmdline.find(L"--incognito") != std::wstring::npos;
     // --workspace=<id> opens a workspace's dedicated window (always its own process/window).
     std::wstring ws_id = ExtractWorkspaceArg(cmdline);
@@ -23097,6 +24474,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     swc.hbrBackground = CreateSolidBrush(RGB(18, 13, 10));
     swc.lpszClassName = kSidebarClass;
     RegisterClassExW(&swc);
+    WNDCLASSEXW wcc{};
+    wcc.cbSize = sizeof(wcc);
+    wcc.style = CS_HREDRAW | CS_VREDRAW;
+    wcc.lpfnWndProc = SidebarWndProc;
+    wcc.hInstance = hInst;
+    wcc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wcc.hbrBackground = CreateSolidBrush(RGB(18, 13, 10));
+    wcc.lpszClassName = kWinCtlClass;
+    RegisterClassExW(&wcc);
     WNDCLASSEXW fwc{};
     fwc.cbSize = sizeof(fwc);
     fwc.lpfnWndProc = DefWindowProcW;
@@ -23104,6 +24490,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     fwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     fwc.lpszClassName = kFrameClass;
     RegisterClassExW(&fwc);
+    WNDCLASSEXW smwc{};
+    smwc.cbSize = sizeof(smwc);
+    smwc.lpfnWndProc = SideMaskWndProc;
+    smwc.hInstance = hInst;
+    smwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    smwc.lpszClassName = kSideMaskClass;
+    RegisterClassExW(&smwc);
     WNDCLASSEXW gwc{};
     gwc.cbSize = sizeof(gwc);
     gwc.lpfnWndProc = DefWindowProcW;
@@ -23217,6 +24610,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (SUCCEEDED(co)) CoUninitialize();
         return 1;
     }
+    if (!incognito) {
+        UiWindowRegister();
+        LaunchBgWatcher(ResolveAppDataDir());
+    }
     // The window is shown right away at its off-screen parking spot: WebView2 (chrome layer, sidebar,
     // pages) renders and composites real frames as if the window were on screen, while the user sees
     // nothing yet. The chrome page reports when it has really painted its first state ("uipainted",
@@ -23257,6 +24654,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
             Sleep(150);
         }
     }
+    // The window's detached watcher (see LaunchBgWatcher) does the final cloud sync or guest
+    // wipe once this process is gone, so it also covers crashes and force-kills where this
+    // graceful path never runs.
+    if (!incognito) UiWindowUnregisterIsLast();
     if (mutex) CloseHandle(mutex);
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
