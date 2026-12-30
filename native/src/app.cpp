@@ -49,6 +49,13 @@
 #include "shields_bridge.h"
 #include "cloud_sync.h"
 #include "browser_reg.h"
+#include <mmsystem.h>
+#include "audio_engine.h"
+#include "split_layout.h"
+#include "theme_palette.h"
+#include "recolor_script.h"
+#include "peek_script.h"
+#include "keyping_script.h"
 
 namespace {
 
@@ -66,6 +73,7 @@ const wchar_t kPermBlockClass[] = L"LiteBrowser.PermissionClickBlock.v1";
 const wchar_t kFrameClass[] = L"LiteBrowser.FrameOverlay.v1";
 const wchar_t kSideMaskClass[] = L"LiteBrowser.SideMask.v1";
 const wchar_t kTabGhostClass[] = L"LiteBrowser.TabGhost.v1";
+const wchar_t kSplitPreviewClass[] = L"LiteBrowser.SplitPreview.v1";
 const wchar_t kToastClass[] = L"LiteBrowser.Toast.v1";
 const wchar_t kCloseConfirmClass[] = L"LiteBrowser.CloseConfirm.v1";
 const wchar_t kRestoreClass[] = L"LiteBrowser.RestorePrompt.v1";
@@ -100,6 +108,7 @@ const int kTimerSidebarRail = 24;              // fallback: collapse the sidebar
 const int kTimerSidebarAnim = 25;              // drives the docked sidebar popup width animation (rail <-> expanded)
 const int kTimerEdgeFast = 26;                 // fast edge polling while an auto-expand hover collapse waits for the rail paint ack
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
+const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
 const UINT kSideMaskSettleMs = 36;             // settle time after the resized page reports its paint before the mask is lifted
 const UINT kSideMaskFallbackMs = 160;          // fallback lift when the page never reports a paint (internal pages)
 const int kSidebarAnimMs = 170;                // full rail <-> expanded slide duration (shorter for partial distances)
@@ -116,6 +125,7 @@ bool SystemAnimationsEnabled() {
 const UINT WM_APP_SHIELD_JOB = WM_APP + 9;
 const UINT WM_APP_SITE_CERT = WM_APP + 10;
 const UINT WM_APP_CLOUD = cloud::kMsgCloudJob; // lParam: finished cloud::Job*, or 0 for a sign-in progress update
+const UINT WM_APP_THEME_PAL = WM_APP + 14;     // wallpaper-theme worker finished: wParam = job generation, lParam = PaletteJob*
 const UINT WM_APP_UPDATE = WM_APP + 12;        // Settings > About updater: lParam = App::UpdateJob*
 const int kUpdEvtProgress = 1;                 // WM_APP_UPDATE wParam: download progress, lParam = job* (not owned)
 const int kUpdEvtCheckDone = 2;                // WM_APP_UPDATE wParam: update check finished, lParam = job* (owned by the handler)
@@ -4174,6 +4184,20 @@ struct AppSettings {
     std::wstring wallpaper_shuffle = L"0";
     std::wstring wallpaper_tints = L"";   // name=#HEX|name=#HEX (tint sampled from each imported image)
     std::wstring wallpaper_last = L"0";   // unix seconds of the last slideshow advance (shared across windows)
+    // Wallpaper theme + page recoloring + see-through (Settings > Appearance > Theme).
+    bool wallpaper_theme = false;          // build the browser colours from the wallpaper's dominant colours
+    bool recolor_pages = false;            // recolor web pages to match the theme
+    std::wstring recolor_exceptions;       // pipe-separated hostnames that keep their own colours
+    bool see_through = false;              // see-through window transparency
+    int see_through_alpha = 215;           // window opacity 120..245 while see-through is on
+    // Keyboard sounds + background music (Settings > Appearance > Sound). Off by default.
+    bool key_sounds = false;
+    int key_sounds_volume = 60;
+    bool bg_music = false;
+    int bg_music_volume = 70;
+    std::wstring bg_music_tracks;          // pipe-separated track paths
+    int bg_music_index = 0;
+    bool bg_music_loop = true;
 };
 
 // Default look of a workspace window: the Forest colors in the Dark theme with Smooth motion, in the
@@ -5028,7 +5052,7 @@ struct Tab {
     std::vector<std::pair<std::wstring, std::wstring>> ext_scripts; // file -> WebView2 script id
     ICoreWebView2Controller* controller = nullptr;
     ICoreWebView2* webview = nullptr;
-    EventRegistrationToken t_nav{}, t_done{}, t_title{}, t_hist{}, t_src{}, t_newwin{}, t_res{}, t_msg{}, t_key{}, t_dl{}, t_close{}, t_audio{}, t_muted{}, t_fs{}, t_zoom{}, t_perm{};
+    EventRegistrationToken t_nav{}, t_done{}, t_title{}, t_hist{}, t_src{}, t_newwin{}, t_res{}, t_msg{}, t_key{}, t_dl{}, t_close{}, t_audio{}, t_muted{}, t_fs{}, t_panefocus{}, t_zoom{}, t_perm{};
     std::wstring tab_site;      // registrable domain of the top-level page (Shields site key)
     std::string tab_cosmetic;   // JSON of per-URL cosmetic resources for the current navigation
     std::wstring fp_script_id;  // document-created script applying this site's fingerprinting flags
@@ -5036,6 +5060,7 @@ struct Tab {
     int fp_gen = 0;             // bumped per registration so late script-added callbacks can be discarded
     long long tab_blocked = 0;  // items blocked on this page (resets on navigation/reload)
     unsigned long long wall_m_gen = 0; // last window-box wallpaper-metrics generation pushed to this page
+    std::wstring recolor_applied;      // last page-recolor script sent to this tab (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
 };
 
@@ -5581,6 +5606,7 @@ public:
     bool menu_pending_show_ = false;
     bool submenu_pending_show_ = false;
     bool tabctx_mode_ = false;
+    std::wstring tabctx_key_ = L"tabctx";   // "tabctx" (tab menu) or "pane" (pane footer menu)
     bool extpop_mode_ = false;
     bool dlpop_mode_ = false;
     bool sitepop_mode_ = false;
@@ -5888,6 +5914,7 @@ public:
     bool ui_raise_pending_ = false;
     bool ui_region_on_ = false;
     RECT ui_region_rc_{};
+    std::vector<RECT> ui_region_rcs_;   // every hole cut out of the chrome layer (one per pane)
     int ui_region_rad_ = 0;
     std::wstring last_hole_sig_;
     void FindUiChildHwnd();
@@ -5904,10 +5931,81 @@ public:
     std::vector<std::unique_ptr<Tab>> tabs_;
     std::vector<TabGroup> groups_;
     int active_id_ = 0;
-    int split_other_id_ = 0;
-    float split_ratio_ = 0.5f;
-    bool split_dragging_ = false;
-    RECT split_div_rc_{};
+    // Split View: up to 4 panes in one layout tree, each showing one tab. The focused pane's tab
+    // is active_id_. panes_/split_dividers_/split_hole_rcs_ cache the client-pixel geometry that
+    // Layout() computes from the tree (panes_ is in tree order; hole = the page rectangle).
+    lbsplit::Layout split_layout_;
+    int split_focus_ = 0;                 // pane that last had focus (tab id)
+    struct PaneGeom { int tab = 0; lbsplit::Rect hole{}; lbsplit::Rect cell{}; };
+    std::vector<PaneGeom> panes_;
+    std::vector<lbsplit::Divider> split_dividers_;
+    std::vector<RECT> split_hole_rcs_;
+    int split_div_node_ = -1;             // divider being dragged (node index in the layout tree)
+    bool split_div_horiz_ = true;         // that divider splits horizontally (vertical bar -> SIZEWE)
+    bool split_div_drag_ = false;
+    bool split_drop_consumed_ = false;    // the tab that just finished dragging became a pane
+    int split_drag_tab_ = 0;              // tab id carried by a running tab drag (0 = unknown)
+    int split_drop_target_ = 0;           // pane under the drag, and the edge it would split at
+    int split_drop_edge_ = -1;
+    bool split_reflowed_ = false;         // 4 columns/rows displayed as a 2x2 grid (display only)
+    // Pane-handle drag (moves a pane or drops it out of the split).
+    int split_pane_drag_tab_ = 0;
+    int split_pane_drag_target_ = 0;
+    int split_pane_drag_edge_ = -1;
+    HWND split_preview_hwnd_ = nullptr;   // layered drop preview (tab drag and pane drag)
+    RECT split_preview_rc_{};
+    bool split_preview_on_ = false;
+    bool split_drag_from_pane_ = false;   // the running drag came from a pane handle, not the tab strip
+    std::wstring split_saved_sig_;        // last split tree written to split_restore.txt
+    void SplitEnsure();
+    bool SplitOn() const;
+    bool SplitHasTab(int id) const;
+    int SplitOtherId() const;
+    bool SplitAddPane(int newTab, int targetTab, int edge);
+    void SplitRemovePane(int id);
+    void SplitFocusPane(int id, bool focus_content);
+    void SplitApplyPreset(int preset);
+    std::wstring PanesJson() const;
+    void SplitSaveState();
+    void SplitTryRestore();
+    std::wstring SplitRestorePath() const;
+    void SplitUpdateDropPreview(int sx, int sy);
+    void SplitHideDropPreview();
+    void SplitDropTabOnPane(int tabId, int targetTab, int edge, bool from_pane_drag);
+    int SplitHitPane(POINT pt_client) const;
+    int SplitEdgeAt(int paneIndex, POINT pt_client) const;
+    std::vector<RECT> SplitHoleRectsForRegion() const;
+    // Keyboard sounds + background music (audio.log records device/track failures).
+    lbaudio::KeySoundPlayer key_sounds_;
+    lbaudio::MusicPlayer music_;
+    bool key_sounds_failed_logged_ = false;
+    bool music_paused_by_watcher_ = false;  // true only when the media watcher paused the music
+    // Wallpaper-derived theme store: one palette per current wallpaper, built on a worker thread
+    // (one job at a time; rapid wallpaper/slideshow changes coalesce to the newest picture).
+    lbtheme::Palette theme_pal_;
+    std::wstring theme_token_;              // wallpaper token theme_pal_ was built for
+    bool theme_pal_ready_ = false;
+    bool theme_job_running_ = false;
+    std::wstring theme_job_token_;
+    unsigned theme_job_gen_ = 0;
+    std::wstring theme_pub_key_;            // palette + flags last pushed to pages (avoid repeat broadcasts)
+    void RequestThemePalette();
+    void OnThemePaletteJob(unsigned gen, void* job);
+    void ApplyThemePaletteChange();
+    std::wstring ThemeSettingsJson() const;
+    void ApplySeeThrough();
+    bool ThemeActive() const;
+    void SyncPageRecolor();
+    void SyncPageRecolorTab(Tab* t);
+    bool IsRecolorException(const std::wstring& url) const;
+    void LogAudio(const std::string& line) const;
+    void RefreshKeySounds();
+    void RefreshMusic(bool restart);
+    void OnKeyPing();
+    void UpdateMusicDuck();
+    void OnMusicWatchTimer();
+    bool AnyTabPlayingAudio() const;
+    std::vector<std::wstring> MusicTracks() const;
     int next_group_id_ = 1;
     std::vector<std::wstring> muted_sites_;
     int next_id_ = 1;
@@ -6143,7 +6241,7 @@ public:
     void MarkDownloadDone(DownloadItem& d);
     void OnMemDelayTimer();
     void OnIdleMemTimer();
-    void ShowToastPopup(const std::wstring& text);
+    void ShowToastPopup(const std::wstring& text, bool force = false);
     void HideToastPopup();
     void BeginToastHide();
     void OnToastAnimTimer();
@@ -6194,6 +6292,7 @@ public:
     void HideMenu();
     void ShowSubmenuPopup(const std::wstring& key, int row_y_css);
     void ShowTabContextMenu(int tab_id, int screen_x, int screen_y);
+    void ShowPaneMenu(int tab_id, int screen_x, int screen_y);
     void ShowExtensionsPopup();
     void ToggleExtensionsPopup();
     void OpenExtPopupWindow(const std::wstring& id, const std::wstring& rel_path);
@@ -6491,6 +6590,7 @@ public:
     void OnTabAudioChanged(int id);
     void OnTabMutedChanged(int id);
     void OnTabFullScreenChanged(int id);
+    void OnPaneGotFocus(int id);
     void OnUiMessage(const std::wstring& msg);
     void OnTabMessage(int id, const std::wstring& msg);
     void UpdateNavState(Tab* t, ICoreWebView2* wv);
@@ -6956,6 +7056,17 @@ struct FullScreenCb : ComBase<ICoreWebView2ContainsFullScreenElementChangedEvent
     FullScreenCb(App* a, int tid) : app(a), id(tid) {}
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, IUnknown*) override {
         if (app && !app->shutting_down_) app->OnTabFullScreenChanged(id);
+        return S_OK;
+    }
+};
+
+// Focus moved into a page: with Split View the pane that was clicked becomes the focused pane.
+struct PaneFocusCb : ComBase<ICoreWebView2FocusChangedEventHandler> {
+    App* app;
+    int id;
+    PaneFocusCb(App* a, int tid) : app(a), id(tid) {}
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2Controller*, IUnknown*) override {
+        if (app && !app->shutting_down_) app->OnPaneGotFocus(id);
         return S_OK;
     }
 };
@@ -11075,6 +11186,12 @@ bool App::OnCreate() {
     // Memory Saver idle trim: poll input/focus/minimized state a couple of times per second (cheap
     // GetLastInputInfo/GetForegroundWindow calls) and lower the WebViews' memory priority when idle.
     SetTimer(hwnd_, kTimerIdle, 2000, nullptr);
+    // Sound: keyboard clicks open the output device only while the switch is on; background music
+    // starts now if it is enabled, and a one-second watchdog advances to the next track when needed.
+    SetTimer(hwnd_, kTimerMusic, 1000, nullptr);
+    RefreshKeySounds();
+    RefreshMusic(false);
+    RequestThemePalette();   // build the wallpaper palette in the background at startup
     StartEnvironment();
     InitCloud();
     return true;
@@ -12112,6 +12229,7 @@ void App::OnSidebarController(HRESULT hr, ICoreWebView2Controller* c) {
     // (upward into the top strip, or out to another window): suppress selection drags while a button
     // is held so pointerup is never swallowed.
     { auto* h = new ScriptAddedCb(); sidebar_webview_->AddScriptToExecuteOnDocumentCreated(kNoDragSelectJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); sidebar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     sidebar_webview_->Navigate(sidebar_url_.c_str());
 }
 
@@ -12889,6 +13007,13 @@ static bool IsAppearanceSettingKey(const std::wstring& k) {
         || k == L"wallpaper_slideshow" || k == L"wallpaper_album" || k == L"wallpaper_shuffle" || k == L"wallpaper_tints" || k == L"wallpaper_last";
 }
 
+// Wallpaper theme / page recoloring / see-through keys: shared by every window, so a change in one
+// window is broadcast to the others (they re-read these keys and rebuild their palette).
+static bool IsThemeSettingKey(const std::wstring& k) {
+    return k == L"wallpaper_theme" || k == L"recolor_pages" || k == L"recolor_exceptions"
+        || k == L"see_through" || k == L"see_through_alpha";
+}
+
 // Font family names come from the user's own picker, but settings.txt can be edited by hand:
 // keep letters/digits/spaces and common punctuation, drop anything that could break out of a CSS
 // string or the settings/JSON lines, and cap the length.
@@ -13023,6 +13148,18 @@ void App::ReloadAppearanceFromDisk() {
         } else if (k == L"font_family") {
             std::wstring nv = CleanFontFamily(v);
             if (nv != settings_.font_family) { settings_.font_family = nv; changed = true; }
+        } else if (k == L"wallpaper_theme" || k == L"recolor_pages" || k == L"see_through") {
+            bool b = false;
+            if (ParseBoolVal(v, &b)) {
+                bool& dst = k == L"wallpaper_theme" ? settings_.wallpaper_theme : (k == L"recolor_pages" ? settings_.recolor_pages : settings_.see_through);
+                if (dst != b) { dst = b; changed = true; }
+            }
+        } else if (k == L"see_through_alpha") {
+            int n = std::max(120, std::min(245, _wtoi(v.c_str())));
+            if (settings_.see_through_alpha != n) { settings_.see_through_alpha = n; changed = true; }
+        } else if (k == L"recolor_exceptions") {
+            std::wstring cmp = (v == L"-") ? std::wstring() : CleanLineText(v);
+            if (settings_.recolor_exceptions != cmp) { settings_.recolor_exceptions = cmp; changed = true; }
         } else if (IsAppearanceSettingKey(k) && k.rfind(L"wallpaper_", 0) == 0) {
             // Wallpaper keys are free-form text (list tokens, tints, numbers); compare verbatim.
             // Empty album / slideshow / tints are stored as "-" in settings.txt.
@@ -13593,6 +13730,51 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         settings_.toolbar_extra = (raw == L"-") ? L"" : CleanLineText(raw);
     } else if (k == L"pinned_exts") {
         settings_.pinned_exts = (raw == L"-") ? L"" : CleanLineText(raw);
+    } else if (k == L"key_sounds") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.key_sounds = b; RefreshKeySounds(); }
+    } else if (k == L"key_sounds_volume") {
+        int n = std::max(0, std::min(100, _wtoi(v.c_str())));
+        settings_.key_sounds_volume = n;
+        key_sounds_.SetVolume(n);
+    } else if (k == L"bg_music") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.bg_music = b; RefreshMusic(false); }
+    } else if (k == L"bg_music_volume") {
+        int n = std::max(0, std::min(100, _wtoi(v.c_str())));
+        settings_.bg_music_volume = n;
+        music_.SetVolume(n);
+    } else if (k == L"bg_music_tracks") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_tracks = (cleaned == L"-") ? L"" : cleaned;
+        int cnt = (int)MusicTracks().size();
+        if (cnt <= 0) settings_.bg_music_index = 0;
+        else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
+        RefreshMusic(true);
+    } else if (k == L"bg_music_index") {
+        int n = _wtoi(v.c_str());
+        int cnt = (int)MusicTracks().size();
+        if (n < 0) n = 0;
+        if (cnt > 0 && n >= cnt) n = cnt - 1;
+        if (n != settings_.bg_music_index) { settings_.bg_music_index = n; RefreshMusic(true); }
+    } else if (k == L"bg_music_loop") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.bg_music_loop = b; if (music_.IsPlaying() || music_.IsPaused()) RefreshMusic(true); }
+    } else if (k == L"wallpaper_theme") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.wallpaper_theme = b;
+    } else if (k == L"recolor_pages") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.recolor_pages = b;
+    } else if (k == L"recolor_exceptions") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.recolor_exceptions = (cleaned == L"-") ? L"" : cleaned;
+    } else if (k == L"see_through") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.see_through = b;
+    } else if (k == L"see_through_alpha") {
+        int n = std::max(120, std::min(245, _wtoi(v.c_str())));
+        settings_.see_through_alpha = n;
     } else {
         ok = false;
     }
@@ -13609,7 +13791,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
                 if (wall_reset && k != L"wallpaper_last") PersistAppearanceKey(L"wallpaper_last");
             }
             SaveSettings();
-            if (IsAppearanceSettingKey(k)) {
+            if (IsAppearanceSettingKey(k) || IsThemeSettingKey(k)) {
                 if (UINT am = AppearanceChangedMessage()) PostMessageW(HWND_BROADCAST, am, 0, 0);
             } else if (!incognito_ && IsWindowChromeSettingKey(k)) {
                 // Other Blake windows (separate processes) re-read the shared shell settings.
@@ -13687,6 +13869,18 @@ std::string App::SettingsFileText() const {
     ws("wallpaper_shuffle", settings_.wallpaper_shuffle);
     ws("wallpaper_tints", settings_.wallpaper_tints.empty() ? L"-" : settings_.wallpaper_tints);
     ws("wallpaper_last", settings_.wallpaper_last);
+    wb("key_sounds", settings_.key_sounds);
+    data += "key_sounds_volume=" + std::to_string(settings_.key_sounds_volume) + "\r\n";
+    wb("bg_music", settings_.bg_music);
+    data += "bg_music_volume=" + std::to_string(settings_.bg_music_volume) + "\r\n";
+    ws("bg_music_tracks", settings_.bg_music_tracks.empty() ? L"-" : settings_.bg_music_tracks);
+    data += "bg_music_index=" + std::to_string(settings_.bg_music_index) + "\r\n";
+    wb("bg_music_loop", settings_.bg_music_loop);
+    wb("wallpaper_theme", settings_.wallpaper_theme);
+    wb("recolor_pages", settings_.recolor_pages);
+    ws("recolor_exceptions", settings_.recolor_exceptions.empty() ? L"-" : settings_.recolor_exceptions);
+    wb("see_through", settings_.see_through);
+    data += "see_through_alpha=" + std::to_string(settings_.see_through_alpha) + "\r\n";
     return data;
 }
 
@@ -14075,7 +14269,218 @@ std::wstring App::CurrentWallToken() const {
     return wcur;
 }
 
+// ---------------------------------------------------------------------------
+// Wallpaper-derived theme store, page recoloring and see-through transparency
+// ---------------------------------------------------------------------------
+struct ThemePaletteJob {
+    HWND hwnd = nullptr;
+    unsigned gen = 0;
+    std::wstring token;
+    std::wstring path;      // picture path when the token is "img:<file>"
+    COLORREF solid = 0;     // solid colour when the token is "#RRGGBB"
+    bool use_solid = false;
+    lbtheme::Palette pal;
+};
+
+static DWORD WINAPI ThemePaletteWorker(LPVOID param) {
+    ThemePaletteJob* job = static_cast<ThemePaletteJob*>(param);
+    // WIC needs COM on this thread. FromImageFile falls back to the default palette on any failure
+    // (missing or unreadable picture), so the UI thread always receives a usable palette.
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (job->use_solid) job->pal = lbtheme::FromSolidColor(job->solid);
+    else if (!job->path.empty()) job->pal = lbtheme::FromImageFile(job->path);
+    else job->pal = lbtheme::Default();
+    if (SUCCEEDED(ci)) CoUninitialize();
+    if (!job->hwnd || !PostMessageW(job->hwnd, WM_APP_THEME_PAL, (WPARAM)job->gen, (LPARAM)job)) delete job;
+    return 0;
+}
+
+static UiRgb UiFromColorRef(COLORREF c) { return UiRgb{(int)GetRValue(c), (int)GetGValue(c), (int)GetBValue(c)}; }
+
+// True when the wallpaper palette should drive the interface right now. Windows high contrast
+// always wins over the wallpaper theme.
+bool App::ThemeActive() const {
+    return settings_.wallpaper_theme && theme_pal_ready_ && !lbtheme::HighContrastActive();
+}
+
+// Ask the worker for the palette of the wallpaper that is showing now. Only one job runs at a
+// time and a finished job whose picture is no longer current is dropped, so a fast slideshow ends
+// up publishing only the newest picture's palette.
+void App::RequestThemePalette() {
+    if (!hwnd_ || shutting_down_) return;
+    std::wstring token = CurrentWallToken();
+    if (theme_pal_ready_ && token == theme_token_) return;
+    if (theme_job_running_ && token == theme_job_token_) return;
+    ThemePaletteJob* job = new ThemePaletteJob();
+    job->hwnd = hwnd_;
+    job->gen = ++theme_job_gen_;
+    job->token = token;
+    if (token.rfind(L"img:", 0) == 0) {
+        job->path = ui_dir_ + L"\\wallpapers\\" + token.substr(4);
+    } else if (!token.empty() && token[0] == L'#') {
+        unsigned v = (unsigned)wcstoul(token.c_str() + 1, nullptr, 16);
+        job->solid = RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+        job->use_solid = true;
+    }
+    theme_job_running_ = true;
+    theme_job_token_ = token;
+    HANDLE th = CreateThread(nullptr, 0, ThemePaletteWorker, job, 0, nullptr);
+    if (th) CloseHandle(th);
+    else { theme_job_running_ = false; delete job; }
+}
+
+void App::OnThemePaletteJob(unsigned gen, void* raw) {
+    ThemePaletteJob* job = static_cast<ThemePaletteJob*>(raw);
+    if (!job) return;
+    theme_job_running_ = false;
+    if (gen != theme_job_gen_ || shutting_down_) { delete job; return; }
+    if (job->token != CurrentWallToken()) {
+        // The wallpaper changed while this palette was being built: discard it and build the new one.
+        delete job;
+        RequestThemePalette();
+        return;
+    }
+    theme_token_ = job->token;
+    theme_pal_ = job->pal;
+    theme_pal_ready_ = true;
+    delete job;
+    ApplyThemePaletteChange();
+}
+
+std::wstring App::ThemeSettingsJson() const {
+    auto jb = [](bool v) { return std::wstring(v ? L"true" : L"false"); };
+    auto hx = [](COLORREF c) { return lb::Utf8ToWide(lbtheme::HexOf(c)); };
+    bool on = ThemeActive();
+    std::wstring s = L"\"wallpaper_theme\":" + jb(settings_.wallpaper_theme) +
+        L",\"recolor_pages\":" + jb(settings_.recolor_pages) +
+        L",\"recolor_exceptions\":\"" + JsonEscape(settings_.recolor_exceptions) + L"\"" +
+        L",\"see_through\":" + jb(settings_.see_through) +
+        L",\"see_through_alpha\":" + std::to_wstring(std::max(120, std::min(245, settings_.see_through_alpha))) +
+        L",\"tp_on\":" + jb(on);
+    if (on) {
+        const lbtheme::Palette& p = theme_pal_;
+        s += L",\"tp_bg1\":\"" + hx(p.c1) + L"\",\"tp_bg2\":\"" + hx(p.c2) +
+             L"\",\"tp_surface\":\"" + hx(p.surface) + L"\",\"tp_surface2\":\"" + hx(p.surface2) +
+             L"\",\"tp_text\":\"" + hx(p.text) + L"\",\"tp_muted\":\"" + hx(p.muted) +
+             L"\",\"tp_border\":\"" + hx(p.border) + L"\",\"tp_accent\":\"" + hx(p.accent) +
+             L"\",\"tp_hl\":\"" + hx(p.highlight) + L"\"";
+    }
+    return s;
+}
+
+// One palette change reaches every surface: native chrome, open settings/new-tab pages, the
+// Shields panel and the open web pages (recolored without reloading).
+void App::ApplyThemePaletteChange() {
+    if (!hwnd_ || shutting_down_) return;
+    ApplyWindowTheme();
+    BroadcastSettingsState();
+    BroadcastNewTabState();
+    BroadcastExtensionsState();
+    PushAppearanceToPanel();
+    ScheduleState();
+    SyncPageRecolor();
+}
+
+void App::ApplySeeThrough() {
+    if (!hwnd_ || pending_show_ || start_transparent_) return;
+    BYTE a = 255;
+    if (settings_.see_through) a = (BYTE)UiClampI(settings_.see_through_alpha, 120, 245);
+    SetLayeredWindowAttributes(hwnd_, 0, a, LWA_ALPHA);
+}
+
+static std::wstring ThemeUrlHost(const std::wstring& url) {
+    size_t p = url.find(L"://");
+    std::wstring rest = p == std::wstring::npos ? url : url.substr(p + 3);
+    size_t e = rest.find_first_of(L"/?#");
+    std::wstring host = e == std::wstring::npos ? rest : rest.substr(0, e);
+    size_t at = host.rfind(L'@');
+    if (at != std::wstring::npos) host = host.substr(at + 1);
+    size_t col = host.find(L':');
+    if (col != std::wstring::npos) host = host.substr(0, col);
+    return lb::ToLowerAscii(host);
+}
+
+bool App::IsRecolorException(const std::wstring& url) const {
+    const std::wstring& ex = settings_.recolor_exceptions;
+    if (ex.empty()) return false;
+    std::wstring host = ThemeUrlHost(url);
+    if (host.empty()) return false;
+    size_t pos = 0;
+    while (pos < ex.size()) {
+        size_t end = ex.find_first_of(L"|,; \t", pos);
+        std::wstring item = lb::ToLowerAscii(Trim(ex.substr(pos, end == std::wstring::npos ? std::wstring::npos : end - pos)));
+        if (!item.empty()) {
+            size_t sp = item.find(L"://");
+            if (sp != std::wstring::npos) item = item.substr(sp + 3);
+            size_t sl = item.find_first_of(L"/?#");
+            if (sl != std::wstring::npos) item = item.substr(0, sl);
+            while (!item.empty() && item[0] == L'.') item.erase(item.begin());
+            // A bare domain also covers its subdomains.
+            if (!item.empty() && (host == item || (host.size() > item.size() &&
+                host.compare(host.size() - item.size(), item.size(), item) == 0 && host[host.size() - item.size() - 1] == L'.'))) return true;
+        }
+        if (end == std::wstring::npos) break;
+        pos = end + 1;
+    }
+    return false;
+}
+
+void App::SyncPageRecolorTab(Tab* t) {
+    if (!t || !t->webview) return;
+    if (t->is_newtab || t->is_settings || t->is_extensions) return;
+    std::wstring url = t->url;
+    if (url.rfind(L"http://", 0) != 0 && url.rfind(L"https://", 0) != 0) return;
+    bool on = settings_.recolor_pages && ThemeActive() && !IsRecolorException(url);
+    if (!on && t->recolor_applied.empty()) return;   // nothing was ever recolored in this tab
+    std::wstring js = L"(function(){try{if(window.__lbRecolorSet)window.__lbRecolorSet(";
+    if (on) {
+        const lbtheme::Palette& p = theme_pal_;
+        auto hx = [](COLORREF c) { return lb::Utf8ToWide(lbtheme::HexOf(c)); };
+        js += L"true,{surface:\"" + hx(p.surface) + L"\",text:\"" + hx(p.text) + L"\",link:\"" + hx(p.accent) +
+              L"\",accent:\"" + hx(p.highlight) + L"\"}";
+    } else {
+        js += L"false,null";
+    }
+    js += L");}catch(e){}})()";
+    if (t->recolor_applied == js) return;
+    t->recolor_applied = js;
+    t->webview->ExecuteScript(js.c_str(), nullptr);
+}
+
+void App::SyncPageRecolor() {
+    for (auto& tp : tabs_) SyncPageRecolorTab(tp.get());
+}
+
 UiPalette App::CurrentPalette() const {
+    if (ThemeActive()) {
+        // Wallpaper theme: every native surface (frame, toolbar backing, sidebar, popups) uses the
+        // palette built from the wallpaper, so it matches the colours the pages receive.
+        const lbtheme::Palette& p = theme_pal_;
+        UiRgb c1 = UiFromColorRef(p.c1), ac = UiFromColorRef(p.accent);
+        UiPalette pal = UiResolvePalette(L"dark", UiHex(c1), UiHex(ac), settings_.ui_anim, incognito_, false);
+        pal.dark = true; pal.mode = L"dark";
+        pal.bg1 = c1;
+        pal.bg2 = UiFromColorRef(p.c2);
+        pal.cardBase = UiFromColorRef(p.surface);
+        pal.panel = UiFromColorRef(p.surface);
+        pal.hover = UiFromColorRef(p.surface2);
+        pal.active = UiMix(UiFromColorRef(p.surface2), UiFromColorRef(p.highlight), 0.22);
+        pal.text = UiFromColorRef(p.text);
+        pal.muted = UiFromColorRef(p.muted);
+        pal.dim = UiMix(pal.muted, pal.bg1, 0.30);
+        pal.dim2 = UiMix(pal.muted, pal.bg1, 0.48);
+        pal.line = UiFromColorRef(p.border);
+        pal.accent = ac;
+        pal.accentHi = UiFromColorRef(p.highlight);
+        pal.accent2 = UiFromColorRef(p.highlight);
+        pal.ink = UiInkFor(ac);
+        pal.accentSoft = UiMix(ac, pal.cardBase, 0.80);
+        pal.ok = UiRgb{99, 230, 160};
+        pal.danger = UiRgb{255, 180, 171};
+        pal.shadow = L"rgba(0,0,0,.48)";
+        pal.blur = 0; pal.sat = 1; pal.cardA = 0; pal.hoverA = 0; pal.activeA = 0; pal.lineA = 0.42;
+        return pal;
+    }
     std::wstring theme = settings_.theme_mode;
     std::wstring c1 = incognito_ ? settings_.inc_c1 : settings_.ui_c1;
     // With a background enabled the palette is tinted from the picture (mirrors the JS engine) so the
@@ -14176,6 +14581,7 @@ void App::RevealWindow() {
     if (start_transparent_) {
         start_transparent_ = false;
         SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+        ApplySeeThrough();   // see-through transparency, when enabled, dims the window right from its first frame
         if (show_cmd_ == SW_SHOWMAXIMIZED) ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
         else if (show_cmd_ == SW_SHOWMINIMIZED) ShowWindow(hwnd_, SW_SHOWMINIMIZED);
     }
@@ -14287,7 +14693,10 @@ void App::AfterSettingsChanged() {
     if (settings_loaded_) EnsureWallLum(CurrentWallToken());
     chrome_h_ = CalcChromeHeight();
     UpdateWallpaperTimer();
+    RequestThemePalette();   // rebuild the palette first when the wallpaper changed; applies async
     ApplyWindowTheme();
+    ApplySeeThrough();
+    SyncPageRecolor();
     Layout();
     BroadcastNewTabState();
     BroadcastSettingsState();
@@ -14466,6 +14875,64 @@ static std::wstring WallAddToLibrary(const std::wstring& library, const std::wst
 }
 
 bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& arg) {
+    if (cmd == L"pickmusic") {
+        // Multi-select picker for background music; tracks are stored pipe-separated and only the
+        // files the user adds here are ever played.
+        std::vector<wchar_t> buf(32768, 0);
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"Music (*.mp3;*.wav;*.wma;*.m4a)\0*.mp3;*.wav;*.wma;*.m4a\0All files (*.*)\0*.*\0";
+        ofn.lpstrFile = buf.data();
+        ofn.nMaxFile = (DWORD)buf.size();
+        ofn.lpstrTitle = L"Add music";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+        if (!GetOpenFileNameW(&ofn)) return false;
+        // Explorer-style multi-select: the first string is the folder when several files are chosen,
+        // otherwise it is the single full path.
+        std::vector<std::wstring> picked;
+        const wchar_t* p = buf.data();
+        std::wstring first = p;
+        p += first.size() + 1;
+        if (*p) {
+            while (*p) { std::wstring nm = p; picked.push_back(first + L"\\" + nm); p += nm.size() + 1; }
+        } else {
+            picked.push_back(first);
+        }
+        if (picked.empty()) return false;
+        std::wstring tracks = settings_.bg_music_tracks == L"-" ? std::wstring() : settings_.bg_music_tracks;
+        for (const auto& fn : picked) {
+            if (fn.empty() || fn.find(L'|') != std::wstring::npos) continue;
+            bool dup = false;
+            size_t pos = 0;
+            while (pos <= tracks.size()) {
+                size_t bar = tracks.find(L'|', pos);
+                std::wstring it = tracks.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos);
+                if (_wcsicmp(it.c_str(), fn.c_str()) == 0) { dup = true; break; }
+                if (bar == std::wstring::npos) break;
+                pos = bar + 1;
+            }
+            if (dup) continue;
+            if (!tracks.empty()) tracks += L"|";
+            tracks += fn;
+        }
+        if (tracks.empty()) return false;
+        settings_.bg_music_tracks = tracks;
+        int cnt = (int)MusicTracks().size();
+        if (settings_.bg_music_index >= cnt) settings_.bg_music_index = cnt > 0 ? cnt - 1 : 0;
+        SaveSettings();
+        RefreshMusic(true);
+        PostStatus(L"Music added");
+        return true;
+    }
+    if (cmd == L"musicnext") {
+        std::vector<std::wstring> tracks = MusicTracks();
+        if (tracks.size() < 2) return false;
+        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
+        SaveSettings();
+        RefreshMusic(true);
+        return true;
+    }
     if (cmd == L"wallnext") {
         if (settings_.wallpaper_mode != L"slideshow") return false;
         return AdvanceWallpaper();
@@ -15220,7 +15687,14 @@ std::wstring App::SettingsJson() const {
             L",\"chrome_h\":" + std::to_wstring(ContentOffsetCssY()) +
             L",\"content_x\":" + std::to_wstring(ContentOffsetCssX()) +
             L",\"sidebar_x\":" + std::to_wstring(SidebarOffsetCssX()) +
-            L",\"sidebar_y\":" + std::to_wstring(SidebarOffsetCssY()) + L"," + FrameHoleJson() + L"}";
+            L",\"key_sounds\":" + jb(settings_.key_sounds) +
+            L",\"key_sounds_volume\":" + std::to_wstring(settings_.key_sounds_volume) +
+            L",\"bg_music\":" + jb(settings_.bg_music) +
+            L",\"bg_music_volume\":" + std::to_wstring(settings_.bg_music_volume) +
+            L",\"bg_music_tracks\":\"" + JsonEscape(settings_.bg_music_tracks) + L"\"" +
+            L",\"bg_music_index\":" + std::to_wstring(settings_.bg_music_index) +
+            L",\"bg_music_loop\":" + jb(settings_.bg_music_loop) +
+            L",\"sidebar_y\":" + std::to_wstring(SidebarOffsetCssY()) + L"," + ThemeSettingsJson() + L"," + FrameHoleJson() + L"}";
 }
 
 // Physical pixels -> CSS pixels with two decimals (fractional DPI scales such as 125% stay exact).
@@ -15304,8 +15778,10 @@ std::wstring App::FrameHoleJson() const {
 // It stays on while the auto-hide top bar is hidden (the layer then only paints the frame ring), so
 // revealing the toolbar is a repaint inside an already-present WebView instead of a surface resize.
 bool App::FrameBackdropOn() const {
+    // Split View needs the full-window chrome layer even without the rounded frame: it draws the
+    // pane rings, handles, address strips and the backdrop between panes.
     return ui_child_ != nullptr && ui_controller_ != nullptr && ui_webview_ != nullptr &&
-        settings_.rounded_frame && !fullscreen_ && !minimized_;
+        (settings_.rounded_frame || SplitOn()) && !fullscreen_ && !minimized_;
 }
 
 int App::WinWidthCss() const {
@@ -15452,6 +15928,17 @@ std::wstring App::BuildSettingsPageJson() {
     s += L"],\"downloads\":" + DownloadsJson(100) +
          L",\"shields\":" + lb::Utf8ToWide(sh) +
          L",\"cloud\":" + CloudJson() +
+         L",\"musicTracks\":[";
+    {
+        std::vector<std::wstring> mt = MusicTracks();
+        for (size_t i = 0; i < mt.size(); ++i) {
+            if (i) s += L",";
+            size_t sl = mt[i].find_last_of(L"\\/");
+            std::wstring nm = sl == std::wstring::npos ? mt[i] : mt[i].substr(sl + 1);
+            s += L"{\"name\":\"" + JsonEscape(nm) + L"\",\"path\":\"" + JsonEscape(mt[i]) + L"\"}";
+        }
+    }
+    s += L"],\"musicIndex\":" + std::to_wstring(settings_.bg_music_index) +
          L",\"appVersion\":\"" + JsonEscape(AppVersionString()) + L"\"" +
          L",\"update\":" + BuildUpdateJson() + L"}";
     return s;
@@ -16175,12 +16662,38 @@ void App::ShowTabContextMenu(int tab_id, int screen_x, int screen_y) {
         tabctx_screen_x_ = MulDiv(screen_x, dpi, 96);
         tabctx_screen_y_ = MulDiv(screen_y, dpi, 96);
     }
+    tabctx_key_ = L"tabctx";
     active_sub_key_ = L"tabctx";
     submenu_pending_show_ = true;
     if (!submenu_ready_) return;
     std::wstring state_json = BuildStateJson();
     submenu_webview_->PostWebMessageAsJson(state_json.c_str());
     std::wstring j = L"{\"type\":\"showsub\",\"key\":\"tabctx\",\"tabId\":" + std::to_wstring(tab_id) + L"}";
+    submenu_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+// Context menu of a pane, opened from the address label in the pane footer. It reuses the submenu
+// popup (and its placement logic) but shows the "pane" page: layouts for the current pane count,
+// swap panes, separate the page, close the pane.
+void App::ShowPaneMenu(int tab_id, int screen_x, int screen_y) {
+    if (!env_ || shutting_down_ || !FindTab(tab_id)) return;
+    HideMenu();
+    EnsurePopupWindows();
+    // The pane whose address label was clicked is the focused pane from now on.
+    if (active_id_ != tab_id && SplitOn() && split_layout_.HasTab(tab_id)) SplitFocusPane(tab_id, true);
+    tabctx_mode_ = true;
+    tabctx_id_ = tab_id;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    tabctx_screen_x_ = MulDiv(screen_x, dpi, 96);
+    tabctx_screen_y_ = MulDiv(screen_y, dpi, 96);
+    tabctx_key_ = L"pane";
+    active_sub_key_ = L"pane";
+    submenu_pending_show_ = true;
+    if (!submenu_ready_) return;
+    std::wstring state_json = BuildStateJson();
+    submenu_webview_->PostWebMessageAsJson(state_json.c_str());
+    std::wstring j = L"{\"type\":\"showsub\",\"key\":\"pane\",\"tabId\":" + std::to_wstring(tab_id) + L"}";
     submenu_webview_->PostWebMessageAsJson(j.c_str());
 }
 
@@ -16273,8 +16786,8 @@ const int kToastLift = 8;
 inline double ToastEaseOut(double t) { double u = 1.0 - t; return 1.0 - u * u * u; }
 }
 
-void App::ShowToastPopup(const std::wstring& text) {
-    if (!hwnd_ || shutting_down_ || text.empty() || !settings_.show_toasts) return;
+void App::ShowToastPopup(const std::wstring& text, bool force) {
+    if (!hwnd_ || shutting_down_ || text.empty() || (!settings_.show_toasts && !force)) return;
     if (!toast_hwnd_) {
         toast_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                       kToastClass, L"", WS_POPUP,
@@ -16399,30 +16912,43 @@ void App::ApplyUiHoleRegion(int w, int h) {
     UINT dpi = GetDpiForWindow(hwnd_);
     if (!dpi) dpi = 96;
     int radpx = MulDiv(10, dpi, 96);
-    RECT cr = FrameHoleRect();
+    // One hole for a single page; with Split View every pane page is cut out of the layer, so the
+    // strips between the panes (rings, handles, address labels, gaps) stay visible and clickable.
+    std::vector<RECT> holes;
+    if (SplitOn()) holes = split_hole_rcs_;
+    else holes.push_back(FrameHoleRect());
+    if (holes.empty()) on = false;
     if (!on) {
         if (ui_region_on_) {
             SetWindowRgn(ui_child_, nullptr, TRUE);
             ui_region_on_ = false;
             ui_region_rc_ = {0, 0, 0, 0};
+            ui_region_rcs_.clear();
             ui_region_rad_ = 0;
         }
         return;
     }
-    if (ui_region_on_ && ui_region_rad_ == radpx && EqualRect(&cr, &ui_region_rc_)) return;
-    HRGN full = CreateRectRgn(0, 0, w, h);
-    HRGN hole = CreateRoundRectRgn(cr.left, cr.top, cr.right, cr.bottom, radpx * 2, radpx * 2);
-    HRGN out = (full && hole) ? CreateRectRgn(0, 0, 0, 0) : nullptr;
-    if (out && CombineRgn(out, full, hole, RGN_DIFF) != ERROR) {
+    bool same = ui_region_on_ && ui_region_rad_ == radpx && ui_region_rcs_.size() == holes.size();
+    for (size_t i = 0; same && i < holes.size(); ++i) same = EqualRect(&ui_region_rcs_[i], &holes[i]) != 0;
+    if (same) return;
+    HRGN out = CreateRectRgn(0, 0, w, h);
+    bool ok = out != nullptr;
+    for (size_t i = 0; ok && i < holes.size(); ++i) {
+        HRGN hole = CreateRoundRectRgn(holes[i].left, holes[i].top, holes[i].right, holes[i].bottom, radpx * 2, radpx * 2);
+        if (hole) {
+            if (CombineRgn(out, out, hole, RGN_DIFF) == ERROR) ok = false;
+            DeleteObject(hole);
+        }
+    }
+    if (ok) {
         SetWindowRgn(ui_child_, out, TRUE); // the window owns the region now
         ui_region_on_ = true;
-        ui_region_rc_ = cr;
+        ui_region_rc_ = holes[0];
+        ui_region_rcs_ = holes;
         ui_region_rad_ = radpx;
     } else if (out) {
         DeleteObject(out);
     }
-    if (full) DeleteObject(full);
-    if (hole) DeleteObject(hole);
 }
 
 // --- Sidebar toggle freeze-frame mask --------------------------------------------------------------
@@ -16467,7 +16993,7 @@ void App::MaybeBeginSideMask(const RECT& new_rc) {
     if (fullscreen_ || minimized_ || pending_show_ || shutting_down_) return;
     if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
     if (CloseConfirmActive()) return;
-    if (split_other_id_ > 0 && split_other_id_ != active_id_ && FindTab(split_other_id_)) return;
+    if (SplitOn()) return;
     Tab* t = ActiveTab();
     if (!t || !t->controller || !t->visible || !t->has_bounds || t->id != active_id_) return;
     const RECT ob = last_content_rc_;
@@ -17298,13 +17824,29 @@ void App::ToggleFullscreen() {
     SetFullscreen(!fullscreen_);
 }
 
+// A page in a split pane received focus (the user clicked inside it): follow it with the focused
+// pane so the toolbar, shortcuts and the accent ring match the page that is being used.
+void App::OnPaneGotFocus(int id) {
+    if (!SplitOn() || !split_layout_.HasTab(id)) return;
+    if (active_id_ == id) return;
+    if (shutting_down_) return;
+    SplitFocusPane(id, false);
+}
+
 void App::OnTabFullScreenChanged(int id) {
     Tab* t = FindTab(id);
-    if (!t || !t->webview || id != active_id_) return;
+    if (!t || !t->webview) return;
+    if (id != active_id_) return;
     BOOL fs = FALSE;
-    if (SUCCEEDED(t->webview->get_ContainsFullScreenElement(&fs))) {
-        SetFullscreen(fs != FALSE);
+    if (FAILED(t->webview->get_ContainsFullScreenElement(&fs))) return;
+    // In Split View a fullscreen video fills its own pane first, never the whole window.
+    // If the split was created during a fullscreen video, leaving fullscreen still leaves window
+    // fullscreen so the browser can never get stuck there.
+    if (SplitOn()) {
+        if (!fs && fullscreen_) SetFullscreen(false);
+        return;
     }
+    SetFullscreen(fs != FALSE);
 }
 
 void App::LaunchWindowUrl(const std::wstring& url) {
@@ -17433,7 +17975,7 @@ void App::MoveTabToNewWindow(int id) {
 void App::HibernateOtherTabs(int id) {
     int count = 0, audio = 0;
     for (auto& t : tabs_) {
-        if (t->id != id && t->id != active_id_ && t->id != split_other_id_ && !t->suspended && !t->is_newtab && !t->is_settings && !t->is_extensions) {
+        if (t->id != id && t->id != active_id_ && !SplitHasTab(t->id) && !t->suspended && !t->is_newtab && !t->is_settings && !t->is_extensions) {
             // Tabs that are playing audio keep running in the background instead of being frozen.
             if (t->playing_audio) { audio++; continue; }
             SuspendTab(t.get(), true);
@@ -17448,7 +17990,12 @@ void App::HibernateTab(int id) {
     Tab* t = FindTab(id);
     if (!t || t->id == active_id_ || t->is_newtab || t->is_settings || t->is_extensions) return;
     if (t->playing_audio) { PostStatus(L"Tabs playing audio are not hibernated"); return; }
-    if (split_other_id_ == id) split_other_id_ = 0;
+    if (SplitHasTab(id)) {
+        // A pane cannot be frozen: it leaves the split (its space goes to the neighbour) and the
+        // tab stays open in the strip, hibernated.
+        SplitRemovePane(id);
+        Layout();
+    }
     SuspendTab(t, true);
     PostStatus(L"Tab hibernated");
     ScheduleState();
@@ -17512,11 +18059,136 @@ std::wstring App::GroupsJson() const {
     return s;
 }
 
-void App::SwapSplitPanes() {
-    if (split_other_id_ == 0 || !FindTab(split_other_id_)) return;
-    std::swap(active_id_, split_other_id_);
+// ---------------------------------------------------------------------------
+// Split View host core: layout tree, focus, drop targets, presets, persistence
+// ---------------------------------------------------------------------------
+bool App::SplitOn() const { return split_layout_.PaneCount() > 1; }
+
+bool App::SplitHasTab(int id) const { return split_layout_.HasTab(id); }
+
+// The "other" pane shown beside the focused one (next pane in tree order). 0 when not split.
+int App::SplitOtherId() const {
+    if (!SplitOn()) return 0;
+    auto ts = split_layout_.Tabs();
+    if (ts.size() < 2) return 0;
+    size_t i = 0;
+    for (; i < ts.size(); ++i) if (ts[i] == active_id_) break;
+    if (i >= ts.size()) {
+        for (i = 0; i < ts.size(); ++i) if (ts[i] == split_focus_) break;
+    }
+    if (i >= ts.size()) i = 0;
+    return ts[(i + 1) % ts.size()];
+}
+
+// Keep the tree in step with the tab list and the focused pane:
+//  - dead tabs leave the tree;
+//  - the active tab, when it is not in the tree, takes over the focused pane's slot (so switching
+//    to a tab outside the split shows it in place instead of tearing the split down);
+//  - one page left means the split has ended.
+void App::SplitEnsure() {
+    if (tabs_.empty()) { split_layout_.Clear(); split_focus_ = 0; return; }
+    auto ts = split_layout_.Tabs();
+    for (int id : ts) {
+        if (!FindTab(id)) split_layout_.RemoveTab(id);
+    }
+    if (split_layout_.Empty()) {
+        if (FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+        split_focus_ = active_id_;
+        return;
+    }
+    ts = split_layout_.Tabs();
+    if (!split_layout_.HasTab(split_focus_)) split_focus_ = ts[0];
+    if (FindTab(active_id_) && !split_layout_.HasTab(active_id_)) {
+        split_layout_.ReplaceTab(split_focus_, active_id_);
+        split_focus_ = active_id_;
+    }
+    if (split_layout_.HasTab(active_id_)) split_focus_ = active_id_;
+}
+
+void App::SplitFocusPane(int id, bool focus_content) {
+    if (id <= 0 || !FindTab(id)) return;
+    if (side_mask_active_) EndSideMask(false);
+    HideShieldsPanel();
+    if (searchbar_open_) CloseFloatingSearch(false);
+    if (split_layout_.HasTab(id)) split_focus_ = id;
+    active_id_ = id;
+    TouchMruTab(id);
+    Layout();
+    if (focus_content && !overlay_open_) FocusActiveContent();
+    ScheduleState();
+}
+
+// Put a tab into the layout beside targetTab on the given edge (0 left, 1 right, 2 top, 3 bottom).
+// Refuses a fifth pane with a short message. Returns false when nothing changed.
+bool App::SplitAddPane(int newTab, int targetTab, int edge) {
+    if (newTab <= 0 || !FindTab(newTab)) return false;
+    if (edge < 0 || edge > 3) edge = 1;
+    if (!FindTab(targetTab) || targetTab == newTab) targetTab = active_id_;
+    if (split_layout_.Empty() && FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+    if (!split_layout_.HasTab(targetTab)) {
+        // Target is not a pane (yet): start from the active pane.
+        if (FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+        targetTab = active_id_;
+    }
+    if (targetTab == newTab) return false;
+    int r = split_layout_.InsertAt(newTab, targetTab, edge);
+    if (r == 5) { ShowToastPopup(L"Split View shows up to 4 pages at once", true); return false; }   // always shown: direct feedback for a refused drop
+    if (r == 3) return false;
+    split_focus_ = newTab;
+    active_id_ = newTab;
+    TouchMruTab(newTab);
     Layout();
     ScheduleState();
+    return true;
+}
+
+// Take a tab out of the split; its space goes to the neighbour. When it was the focused pane the
+// neighbour takes focus. The tab itself stays open in the tab strip.
+void App::SplitRemovePane(int id) {
+    if (!split_layout_.HasTab(id)) return;
+    auto before = split_layout_.Tabs();
+    int neighbour = 0;
+    if (before.size() > 1) {
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (before[i] == id) { neighbour = before[(i + 1) % before.size()]; break; }
+        }
+    }
+    split_layout_.RemoveTab(id);
+    if (split_layout_.Empty()) {
+        if (FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+        split_focus_ = active_id_;
+        return;
+    }
+    if (active_id_ == id || !FindTab(active_id_)) {
+        if (neighbour && FindTab(neighbour)) active_id_ = neighbour;
+    }
+    if (!split_layout_.HasTab(split_focus_) || split_focus_ == id) {
+        split_focus_ = split_layout_.HasTab(active_id_) ? active_id_ : split_layout_.FirstTab();
+    }
+}
+
+void App::SplitApplyPreset(int preset) {
+    if (!SplitOn()) return;
+    if (split_layout_.ApplyPreset(preset)) {
+        Layout();
+        ScheduleState();
+    }
+}
+
+void App::SwapSplitPanes() {
+    if (!SplitOn()) return;
+    auto ts = split_layout_.Tabs();
+    if (ts.size() < 2) return;
+    int a = split_layout_.HasTab(active_id_) ? active_id_ : ts[0];
+    size_t i = 0;
+    for (; i < ts.size(); ++i) if (ts[i] == a) break;
+    int b = ts[(i + 1) % ts.size()];
+    if (split_layout_.SwapTabs(a, b)) {
+        // Focus follows the page the user was looking at into its new position.
+        split_focus_ = active_id_;
+        Layout();
+        ScheduleState();
+    }
 }
 
 void App::SaveActivePage() {
@@ -17534,38 +18206,315 @@ void App::SaveActivePage() {
 
 void App::ToggleSplitView(int id) {
     if (id <= 0) return;
-    if (split_other_id_ > 0 && (id == split_other_id_ || (id == active_id_ && split_other_id_ > 0))) {
-        SeparateSplitView();
+    if (id != active_id_ && split_layout_.HasTab(id)) {
+        // The tab is already a pane: clicking "split" on it just focuses it.
+        SplitFocusPane(id, true);
         return;
     }
     if (id == active_id_) {
-        // Pick another existing tab, or create a new tab beside active.
+        if (SplitOn()) {
+            // Same button toggles the split off: the focused page keeps the whole area.
+            SeparateSplitView();
+            return;
+        }
+        // Add the next existing tab beside the active page, or open a fresh tab when alone.
+        int other = 0;
         for (auto& tb : tabs_) {
-            if (tb->id != active_id_) { split_other_id_ = tb->id; break; }
+            if (tb->id != active_id_) { other = tb->id; break; }
         }
-        if (split_other_id_ == 0) {
-            auto nt = std::make_unique<Tab>();
-            nt->id = next_id_++;
-            nt->pending_url = CurrentNewTabUrl();
-            nt->is_newtab = true;
-            nt->title = L"New Tab";
-            split_other_id_ = nt->id;
-            int nid = nt->id;
-            tabs_.push_back(std::move(nt));
-            if (env_) CreateTabController(nid);
+        if (other == 0) {
+            if (!env_) return;
+            NewTab();                       // becomes active
+            int nid = active_id_;
+            // The new tab is the active one now; put the original page back in focus as the first pane.
+            other = active_id_;
+            int first = 0;
+            for (auto& tb : tabs_) if (tb->id != other && !first) first = tb->id;
+            if (!first) return;
+            split_layout_.SetSingle(first);
+            split_focus_ = first;
+            active_id_ = first;
+            if (!SplitAddPane(other, first, 1)) { /* refusal leaves a single page */ }
+            return;
         }
-    } else {
-        split_other_id_ = id;
+        SplitAddPane(other, active_id_, 1);
+        return;
     }
+    // A different tab was chosen from the tab strip / tab menu: it joins the split beside the
+    // focused pane (on the right), or takes the focused pane's place when applicable.
+    if (!SplitAddPane(id, active_id_, 1)) {
+        // Already shown? Then focus it.
+        if (split_layout_.HasTab(id)) SplitFocusPane(id, true);
+    }
+}
+
+void App::SeparateSplitView() {
+    if (split_layout_.Empty()) return;
+    int keep = FindTab(active_id_) ? active_id_ : split_layout_.FirstTab();
+    if (split_layout_.PaneCount() <= 1 && split_layout_.FirstTab() == keep) return;
+    split_layout_.SetSingle(keep);
+    split_focus_ = keep;
     Layout();
     ScheduleState();
 }
 
-void App::SeparateSplitView() {
-    if (split_other_id_ == 0) return;
-    split_other_id_ = 0;
+// Pane geometry and labels for the chrome page: everything it needs to draw the pane rings, the
+// handle strip on top and the address strip at the bottom of every pane (CSS px).
+std::wstring App::PanesJson() const {
+    if (!SplitOn()) return L"[]";
+    std::wstring s = L"[";
+    bool first = true;
+    for (const auto& p : panes_) {
+        Tab* t = nullptr;   // const-safe lookup: FindTab itself is not const
+        for (const auto& tt : tabs_) { if (tt->id == p.tab) { t = tt.get(); break; } }
+        if (!t) continue;
+        if (!first) s += L",";
+        first = false;
+        std::wstring title = t->is_newtab ? std::wstring(L"New Tab") : (t->is_extensions ? std::wstring(L"Extensions") : (t->is_settings ? std::wstring(L"Settings") : t->title));
+        if (title.empty()) title = t->is_newtab ? L"New Tab" : (t->is_extensions ? L"Extensions" : (t->is_settings ? L"Settings" : (t->url.empty() ? L"New Tab" : HostLabel(t->url))));
+        std::wstring disp_url = t->is_newtab ? std::wstring() : (t->is_extensions ? std::wstring(L"lite://extensions") : (t->is_settings ? std::wstring(L"lite://settings") : t->url));
+        if (disp_url.size() > 160) disp_url = disp_url.substr(0, 160) + L"\u2026";
+        const lbsplit::Rect& c = p.cell;
+        const lbsplit::Rect& h = p.hole;
+        s += L"{\"id\":" + std::to_wstring(p.tab) +
+             L",\"focused\":" + (p.tab == active_id_ ? L"true" : L"false") +
+             L",\"x\":" + CssPx(h.l) + L",\"y\":" + CssPx(h.t) + L",\"w\":" + CssPx(h.w()) + L",\"h\":" + CssPx(h.h()) +
+             L",\"hx\":" + CssPx(c.l) + L",\"hy\":" + CssPx(c.t) + L",\"hw\":" + CssPx(c.w()) + L",\"hh\":" + CssPx(std::max(0, h.t - c.t)) +
+             L",\"fx\":" + CssPx(c.l) + L",\"fy\":" + CssPx(h.b) + L",\"fw\":" + CssPx(c.w()) + L",\"fh\":" + CssPx(std::max(0, c.b - h.b)) +
+             L",\"cx\":" + CssPx(c.l) + L",\"cy\":" + CssPx(c.t) + L",\"cw\":" + CssPx(c.w()) + L",\"ch\":" + CssPx(c.h()) +
+             L",\"title\":\"" + JsonEscape(title) + L"\",\"url\":\"" + JsonEscape(disp_url) + L"\"}";
+    }
+    s += L"]";
+    return s;
+}
+
+// --- Split View persistence ---------------------------------------------------------------
+// split_restore.txt keeps the layout tree and, for every pane in leaf order, the page address.
+// Restoring reuses tabs that are already open with that address and opens the rest, so a window
+// closed with a split comes back the same way without reloading anything that was already there.
+std::wstring App::SplitRestorePath() const {
+    return data_dir_ + L"\\split_restore.txt";
+}
+
+void App::SplitSaveState() {
+    if (incognito_ || !workspace_id_.empty() || data_dir_.empty()) return;
+    std::wstring content;
+    if (SplitOn()) {
+        content = L"tree " + split_layout_.Serialize() + L"\r\n";
+        for (int id : split_layout_.Tabs()) {
+            Tab* t = FindTab(id);
+            std::wstring u;
+            if (t && !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url)) u = t->url;
+            content += L"pane " + std::to_wstring(id) + L"\t" + u + L"\r\n";
+        }
+    }
+    if (content == split_saved_sig_) return;
+    split_saved_sig_ = content;
+    if (content.empty()) DeleteFileW(SplitRestorePath().c_str());
+    else lb::WriteFileUtf8Atomic(SplitRestorePath(), lb::WideToUtf8(content));
+}
+
+void App::SplitTryRestore() {
+    if (incognito_ || !workspace_id_.empty() || data_dir_.empty() || !env_) return;
+    std::string raw;
+    if (!lb::ReadFileUtf8(data_dir_ + L"\\split_restore.txt", &raw)) return;
+    std::wstring text = lb::Utf8ToWide(raw);
+    std::wstring tree;
+    std::vector<std::wstring> urls;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = nl == std::wstring::npos ? text.size() : nl + 1;
+        if (line.rfind(L"tree ", 0) == 0) tree = Trim(line.substr(5));
+        else if (line.rfind(L"pane ", 0) == 0) {
+            size_t tab = line.find(L'\t', 5);
+            urls.push_back(tab == std::wstring::npos ? std::wstring() : Trim(line.substr(tab + 1)));
+        }
+    }
+    if (tree.empty() || urls.size() < 2) return;
+    // Leaf ids in the serialized tree, in leaf order, to pair with the saved addresses.
+    std::vector<int> oldIds;
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i] != L'L') continue;
+        size_t e = i + 1;
+        while (e < tree.size() && tree[e] >= L'0' && tree[e] <= L'9') e++;
+        if (e == i + 1) continue;
+        oldIds.push_back(_wtoi(tree.substr(i + 1, e - i - 1).c_str()));
+        i = e - 1;
+    }
+    if (oldIds.size() != urls.size()) return;
+    std::vector<int> newIds(oldIds.size(), 0);
+    std::vector<int> claimed;
+    for (size_t i = 0; i < urls.size(); ++i) {
+        int found = 0;
+        if (!urls[i].empty()) {
+            for (auto& t : tabs_) {
+                if (t->is_newtab || t->is_settings || t->is_extensions) continue;
+                if (t->url != urls[i]) continue;
+                if (std::find(claimed.begin(), claimed.end(), t->id) != claimed.end()) continue;
+                found = t->id;
+                break;
+            }
+        }
+        if (!found) {
+            int want = next_id_;            // NewTab takes the next id
+            NewTab(urls[i]);                // a saved empty address opens a fresh New Tab
+            found = want;
+        }
+        claimed.push_back(found);
+        newIds[i] = found;
+    }
+    // Rewrite the leaf ids of the tree string to the tabs that carry each page now.
+    std::wstring mapped;
+    size_t li = 0;
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i] == L'L' && li < newIds.size()) {
+            size_t e = i + 1;
+            while (e < tree.size() && tree[e] >= L'0' && tree[e] <= L'9') e++;
+            if (e > i + 1) {
+                mapped += L"L" + std::to_wstring(newIds[li++]);
+                i = e - 1;
+                continue;
+            }
+        }
+        mapped += tree[i];
+    }
+    lbsplit::Layout lay;
+    if (!lbsplit::Layout::Deserialize(mapped, lay) || lay.PaneCount() < 2) return;
+    split_layout_ = lay;
+    if (!split_layout_.HasTab(active_id_)) active_id_ = newIds[0];
+    split_focus_ = active_id_;
     Layout();
     ScheduleState();
+}
+
+// --- Split View geometry helpers -----------------------------------------------------------
+int App::SplitHitPane(POINT pt_client) const {
+    for (size_t i = 0; i < panes_.size(); ++i) {
+        const lbsplit::Rect& c = panes_[i].cell;
+        if (pt_client.x >= c.l && pt_client.x < c.r && pt_client.y >= c.t && pt_client.y < c.b) return (int)i;
+    }
+    return -1;
+}
+
+// Which edge of the pane the pointer is closest to (0 left, 1 right, 2 top, 3 bottom).
+int App::SplitEdgeAt(int paneIndex, POINT pt_client) const {
+    if (paneIndex < 0 || paneIndex >= (int)panes_.size()) return -1;
+    const lbsplit::Rect& c = panes_[paneIndex].cell;
+    double w = std::max(1, c.w()), h = std::max(1, c.h());
+    double nx = ((double)pt_client.x - c.l) / w - 0.5;
+    double ny = ((double)pt_client.y - c.t) / h - 0.5;
+    if (fabs(nx) >= fabs(ny)) return nx < 0.0 ? 0 : 1;
+    return ny < 0.0 ? 2 : 3;
+}
+
+void App::SplitHideDropPreview() {
+    if (split_preview_hwnd_ && split_preview_on_) ShowWindow(split_preview_hwnd_, SW_HIDE);
+    split_preview_on_ = false;
+    split_drop_target_ = 0;
+    split_drop_edge_ = -1;
+}
+
+// While a tab or pane handle is dragged, show a translucent preview over the half of the pane the
+// page would take if it were released now.
+void App::SplitUpdateDropPreview(int sx, int sy) {
+    if (!hwnd_ || !SplitOn() || split_drag_tab_ <= 0 || !FindTab(split_drag_tab_)) { SplitHideDropPreview(); return; }
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    // Pages report pointer positions in CSS pixels; window geometry is in physical pixels.
+    POINT p{MulDiv(sx, dpi, 96), MulDiv(sy, dpi, 96)};
+    ScreenToClient(hwnd_, &p);
+    RECT cl{};
+    GetClientRect(hwnd_, &cl);
+    int idx = -1;
+    if (p.x >= 0 && p.y >= 0 && p.x < cl.right && p.y < cl.bottom && p.y >= chrome_h_) idx = SplitHitPane(p);
+    if (idx >= 0 && panes_[idx].tab == split_drag_tab_) idx = -1;   // dropping a pane on itself does nothing
+    if (idx < 0) { SplitHideDropPreview(); return; }
+    int edge = SplitEdgeAt(idx, p);
+    split_drop_target_ = panes_[idx].tab;
+    split_drop_edge_ = edge;
+    const lbsplit::Rect& c = panes_[idx].cell;
+    RECT pr{c.l, c.t, c.r, c.b};
+    if (edge == 0) pr.right = c.l + c.w() / 2;
+    else if (edge == 1) pr.left = c.l + c.w() / 2;
+    else if (edge == 2) pr.bottom = c.t + c.h() / 2;
+    else pr.top = c.t + c.h() / 2;
+    if (split_preview_on_ && EqualRect(&split_preview_rc_, &pr)) return;
+    int pw = std::max(2, (int)(pr.right - pr.left)), ph = std::max(2, (int)(pr.bottom - pr.top));
+    if (!split_preview_hwnd_) {
+        split_preview_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                              kSplitPreviewClass, L"", WS_POPUP, 0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (!split_preview_hwnd_) return;
+    }
+    const UiPalette pal = CurrentPalette();
+    const UiRgb ac = pal.accent2;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = pw;
+    bmi.bmiHeader.biHeight = -ph;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC scr = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(scr);
+    HBITMAP bmp = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp && bits && mem) {
+        HGDIOBJ old_bmp = SelectObject(mem, bmp);
+        memset(bits, 0, (size_t)pw * (size_t)ph * 4);
+        const float rad = (float)MulDiv(10, dpi, 96);
+        const float bw = (float)std::max(2, MulDiv(2, dpi, 96));
+        const float hx = (float)pw * 0.5f, hy = (float)ph * 0.5f;
+        const float bx = std::max(0.0f, hx - rad), by = std::max(0.0f, hy - rad);
+        auto* px = reinterpret_cast<unsigned int*>(bits);
+        for (int y = 0; y < ph; ++y) {
+            for (int x = 0; x < pw; ++x) {
+                float pxx = (float)x + 0.5f, pyy = (float)y + 0.5f;
+                float qx = fabsf(pxx - hx) - bx, qy = fabsf(pyy - hy) - by;
+                float ox = qx > 0.0f ? qx : 0.0f, oy = qy > 0.0f ? qy : 0.0f;
+                float in = std::min(std::max(qx, qy), 0.0f);
+                float d = sqrtf(ox * ox + oy * oy) + in - rad;
+                float aa = 0.5f - d;
+                if (aa <= 0.0f) continue;
+                if (aa > 1.0f) aa = 1.0f;
+                float ring = 1.0f - fabsf(d + bw * 0.5f) / (bw * 0.5f);
+                if (ring < 0.0f) ring = 0.0f;
+                if (ring > 1.0f) ring = 1.0f;
+                float a = aa * (0.16f + 0.74f * ring);
+                a = std::min(1.0f, a);
+                unsigned ia = (unsigned)(a * 255.0f + 0.5f);
+                unsigned ir = (unsigned)std::min((float)ia, (float)ac.r * a + 0.5f);
+                unsigned ig = (unsigned)std::min((float)ia, (float)ac.g * a + 0.5f);
+                unsigned ib = (unsigned)std::min((float)ia, (float)ac.b * a + 0.5f);
+                px[(size_t)y * (size_t)pw + (size_t)x] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+            }
+        }
+        POINT tl{pr.left, pr.top};
+        ClientToScreen(hwnd_, &tl);
+        SIZE sz{pw, ph};
+        POINT pt_src{0, 0};
+        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(split_preview_hwnd_, scr, &tl, &sz, mem, &pt_src, 0, &bf, ULW_ALPHA);
+        SelectObject(mem, old_bmp);
+        ShowWindow(split_preview_hwnd_, SW_SHOWNOACTIVATE);
+        split_preview_on_ = true;
+        split_preview_rc_ = pr;
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    if (scr) ReleaseDC(nullptr, scr);
+}
+
+// Release of a dragged tab or pane handle: the page takes the target pane's edge. A fifth pane is
+// refused with a short message; a no-op when the drop lands on the dragged tab's own pane.
+void App::SplitDropTabOnPane(int tabId, int targetTab, int edge, bool from_pane_drag) {
+    SplitHideDropPreview();
+    if (tabId <= 0 || !FindTab(tabId)) return;
+    if (targetTab <= 0 || !FindTab(targetTab) || targetTab == tabId) return;
+    if (!SplitAddPane(tabId, targetTab, edge)) return;
+    if (!from_pane_drag) split_drop_consumed_ = true;   // the page's tabdetach/tabdropinside that follows is ignored
+    if (!overlay_open_) FocusActiveContent();
 }
 
 void App::CloseOtherTabs(int id) {
@@ -17617,6 +18566,113 @@ void App::CopyTabUrl(int id) {
     CloseClipboard();
 }
 
+// ---------------------------------------------------------------------------
+// Keyboard sounds + background music
+// ---------------------------------------------------------------------------
+void App::LogAudio(const std::string& line) const {
+    if (data_dir_.empty()) return;
+    std::wstring p = data_dir_ + L"\\audio.log";
+    HANDLE h = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[48];
+    wsprintfA(ts, "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string out = std::string(ts) + line + "\r\n";
+    DWORD wr = 0;
+    WriteFile(h, out.data(), (DWORD)out.size(), &wr, nullptr);
+    CloseHandle(h);
+}
+
+std::vector<std::wstring> App::MusicTracks() const {
+    std::vector<std::wstring> out;
+    size_t pos = 0;
+    while (pos <= settings_.bg_music_tracks.size()) {
+        size_t bar = settings_.bg_music_tracks.find(L'|', pos);
+        std::wstring item = Trim(settings_.bg_music_tracks.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos));
+        if (!item.empty()) out.push_back(item);
+        if (bar == std::wstring::npos) break;
+        pos = bar + 1;
+    }
+    return out;
+}
+
+void App::RefreshKeySounds() {
+    if (settings_.key_sounds) {
+        key_sounds_.SetVolume(settings_.key_sounds_volume);
+        if (!key_sounds_.Ready()) {
+            if (!key_sounds_.Init() && !key_sounds_failed_logged_) {
+                key_sounds_failed_logged_ = true;
+                LogAudio("key sounds: no audio output device: " + lb::WideToUtf8(key_sounds_.LastError()));
+            }
+        }
+    } else {
+        key_sounds_.Shutdown();
+        key_sounds_failed_logged_ = false;
+    }
+}
+
+void App::OnKeyPing() {
+    if (!settings_.key_sounds) return;
+    if (!key_sounds_.Ready()) RefreshKeySounds();
+    key_sounds_.Play();
+}
+
+bool App::AnyTabPlayingAudio() const {
+    for (const auto& t : tabs_) if (t->playing_audio && !t->muted) return true;
+    return false;
+}
+
+void App::RefreshMusic(bool restart) {
+    if (!settings_.bg_music) {
+        music_.Stop();
+        music_paused_by_watcher_ = false;
+        return;
+    }
+    std::vector<std::wstring> tracks = MusicTracks();
+    if (tracks.empty()) { music_.Stop(); music_paused_by_watcher_ = false; return; }
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= (int)tracks.size()) idx = 0;
+    if (!restart && (music_.IsPlaying() || music_.IsPaused())) return;  // already on this track
+    bool was_ducked = music_paused_by_watcher_;
+    music_paused_by_watcher_ = false;
+    if (!music_.Play(tracks[idx], settings_.bg_music_loop, settings_.bg_music_volume)) {
+        LogAudio("background music: cannot play " + lb::WideToUtf8(tracks[idx]) + ": " + lb::WideToUtf8(music_.LastError()));
+        return;
+    }
+    // Restarting while a tab is already making sound must not start music over it.
+    if (was_ducked && AnyTabPlayingAudio()) { music_.Pause(); music_paused_by_watcher_ = true; }
+}
+
+void App::UpdateMusicDuck() {
+    if (!settings_.bg_music) { music_paused_by_watcher_ = false; return; }
+    if (AnyTabPlayingAudio()) {
+        if (music_.IsPlaying()) { music_.Pause(); music_paused_by_watcher_ = true; }
+    } else if (music_paused_by_watcher_) {
+        music_paused_by_watcher_ = false;
+        if (music_.IsPaused()) music_.Resume();   // resumes only because Blake paused it
+    }
+}
+
+void App::OnMusicWatchTimer() {
+    if (!settings_.bg_music || music_paused_by_watcher_ || music_.IsPaused() || !music_.IsPlaying()) return;
+    wchar_t buf[48] = {0};
+    if (mciSendStringW(L"status lbmus mode", buf, 47, nullptr) != 0) return;
+    if (_wcsicmp(buf, L"stopped") != 0) return;   // still playing (or MCI busy)
+    // The track reached its end without looping: play the next one, or stop when looping is off.
+    std::vector<std::wstring> tracks = MusicTracks();
+    if (tracks.empty()) return;
+    if (settings_.bg_music_loop) {
+        RefreshMusic(true);
+    } else if (tracks.size() > 1) {
+        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
+        SaveSettings();
+        RefreshMusic(true);
+    } else {
+        music_.Stop();
+    }
+}
+
 void App::OnTabAudioChanged(int id) {
     Tab* t = FindTab(id);
     if (!t || !t->webview) return;
@@ -17638,10 +18694,11 @@ void App::OnTabAudioChanged(int id) {
                     }
                 } else if (!t->suspended && !t->is_settings && !t->is_extensions) {
                     // Playback stopped: let Memory Saver run its normal course for this hidden tab again.
-                    bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+                    bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
                     if (!t->visible && !is_active) SuspendTab(t, false);
                 }
                 ScheduleState();
+                UpdateMusicDuck();
             }
         }
         wv8->Release();
@@ -18498,7 +19555,7 @@ void App::OnScriptResult(int id, const std::wstring& kind, HRESULT hr, LPCWSTR r
         if (t) t->suspend_check_inflight = false;
         if (FAILED(hr)) { if (t) t->hidden_since = 0; return; }
         if (!t || !t->webview || t->visible || minimized_ || t->id == active_id_ ||
-            (split_other_id_ > 0 && t->id == split_other_id_) || t->suspended) return;
+            SplitHasTab(t->id) || t->suspended) return;
         bool is_string = false;
         std::string val = ParseScriptString(result, &is_string);
         if (val == "1" || t->playing_audio || !settings_.memory_saver || t->is_settings || t->is_extensions || IsSiteKeptActive(t->url)) {
@@ -19421,6 +20478,8 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
     } else {
         NewTab(CurrentNewTabUrl());
     }
+    // Bring back a split that was open when the window closed (continue-where-you-left-off only).
+    if (settings_.startup_mode == L"continue" && !incognito_ && workspace_id_.empty()) SplitTryRestore();
 
     // Start background list refresh thread for periodic updates (every 6 hours).
     // Initial sync download was done above in shields_init, so the engine already
@@ -19466,6 +20525,8 @@ void App::OnUiController(HRESULT hr, ICoreWebView2Controller* c) {
     auto* cb = new MessageCb(this, 0);
     ui_webview_->add_WebMessageReceived(cb, &ui_msg_tok_);
     cb->Release();
+    // Keyboard-sound signal: reports that a key was pressed, never which key.
+    { auto* h = new ScriptAddedCb(); ui_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     Layout();
     ui_webview_->Navigate(chrome_url_.c_str());
     RefreshBrowserExtensions();
@@ -19552,8 +20613,15 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kDevicePickJs, h); h->Release(); }
     // Codec policy: on YouTube, steer playback to hardware-decoded VP9/H.264 when AV1 is software-only.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kCodecPolicyJs, h); h->Release(); }
+    // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame.
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
+    // Page recolor engine: driven by the host through window.__lbRecolorSet(...).
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kRecolorJs, h); h->Release(); }
     { auto* h = new AccelCb(this, id); c->add_AcceleratorKeyPressed(h, &t->t_key); h->Release(); }
     { auto* h = new FullScreenCb(this, id); wv->add_ContainsFullScreenElementChanged(h, &t->t_fs); h->Release(); }
+    // Clicking into a pane's page makes that pane the focused one.
+    { auto* h = new PaneFocusCb(this, id); c->add_GotFocus(h, &t->t_panefocus); h->Release(); }
     // Per-site permission choices (Settings > Site settings): explicit Allow/Block answers the request.
     { auto* h = new PermCb(this, id); wv->add_PermissionRequested(h, &t->t_perm); h->Release(); }
     {
@@ -19767,7 +20835,8 @@ void App::CloseTab(int id, bool remember) {
         if (ws_tabs_ready_) WorkspaceSyncTabs();
     }
     RemoveMruTab(id);
-    if (split_other_id_ == id) split_other_id_ = 0;
+    const bool closed_was_pane = SplitOn() && split_layout_.HasTab(id);
+    SplitRemovePane(id);   // a closed pane gives its space to the neighbour
     if (shortcut_capture_tab_ == id) shortcut_capture_tab_ = 0;
     DropPermsForTab(id);
 
@@ -19799,7 +20868,11 @@ void App::CloseTab(int id, bool remember) {
         TouchMruTab(active_id_);
         Layout();
         FocusActiveContent();
-        }
+    } else if (SplitOn() || closed_was_pane) {
+        // A closed pane gives its space to the neighbour even when that ends the split.
+        Layout();
+        FocusActiveContent();
+    }
     // Only one tab left: there is no "all tabs" to confirm any more.
     if (close_hwnd_ && IsWindowVisible(close_hwnd_) && tabs_.size() <= 1) {
         HideCloseConfirm();
@@ -19867,12 +20940,18 @@ void App::SwitchTab(int id) {
     if (side_mask_active_) EndSideMask(false);
     if (searchbar_open_) CloseFloatingSearch(false);
     HideShieldsPanel();
-    if (split_other_id_ == id) {
-        split_other_id_ = active_id_;
-        active_id_ = id;
-    } else {
-        active_id_ = id;
+    if (SplitOn()) {
+        if (split_layout_.HasTab(id)) {
+            // Already a pane: focusing it is all that changes.
+            split_focus_ = id;
+        } else {
+            // A tab from outside the split takes over the focused pane's slot.
+            int old = split_layout_.HasTab(split_focus_) ? split_focus_ : split_layout_.FirstTab();
+            if (old) split_layout_.ReplaceTab(old, id);
+            split_focus_ = id;
+        }
     }
+    active_id_ = id;
     TouchMruTab(id);
     Layout();
     if (!overlay_open_) FocusActiveContent();
@@ -19988,7 +21067,7 @@ void App::Layout() {
     // child window is known (so the page can be cut out of its input region) do we switch to the
     // full-window layer; until then it stays a plain top strip.
     if (!ui_child_ && ui_controller_) FindUiChildHwnd();
-    bool ui_full = ui_child_ != nullptr && settings_.rounded_frame && !fullscreen_ && (top > 0 || overlay_top || settings_.layout == L"vertical");
+    bool ui_full = ui_child_ != nullptr && (settings_.rounded_frame || SplitOn()) && !fullscreen_ && (top > 0 || overlay_top || settings_.layout == L"vertical" || SplitOn());
     if (ui_controller_) {
         if (!minimized_ && (chrome_h_ > 0 || ui_full)) {
             RECT ur{0, 0, w, ui_full ? h : top};
@@ -20046,7 +21125,6 @@ void App::Layout() {
     PositionSidebarPopup();
     PositionWinCtlPopup();
     PushWallMetrics();
-    ApplyUiHoleRegion(w, h);
     {
         // Tell the chrome page where the rounded hole is whenever it moved (resize, sidebar toggle,
         // frame setting). Only an actual change posts a state message; nothing runs while idle.
@@ -20057,27 +21135,64 @@ void App::Layout() {
         }
     }
     if (toast_visible_ && toast_hwnd_) PositionToastPopup();
-    if (split_other_id_ > 0 && (split_other_id_ == active_id_ || !FindTab(split_other_id_))) {
-        split_other_id_ = 0;
-    }
-    bool do_split = (split_other_id_ > 0);
+    // --- Split View geometry -------------------------------------------------------------
+    // The layout tree decides where each pane sits; Layout() only reads it. Each pane cell keeps a
+    // handle strip on top and an address strip at the bottom, both drawn by the chrome layer, and
+    // the page WebView fills the rectangle in between (the hole).
+    if (split_layout_.Empty() && FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+    SplitEnsure();
+    bool do_split = SplitOn();
     int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
-    int avail_w = std::max(4, (int)(cr.right - cr.left));
-    int left_w = std::max(MulDiv(160, dpi, 96), (int)((avail_w - gap) * split_ratio_));
-    if (left_w > avail_w - gap - MulDiv(160, dpi, 96)) left_w = std::max(1, (avail_w - gap) / 2);
-    RECT cr_left{cr.left, cr.top, cr.left + left_w, cr.bottom};
-    RECT cr_right{cr.left + left_w + gap, cr.top, cr.right, cr.bottom};
+    int min_pane = MulDiv(160, dpi, 96);
+    int pane_hh = MulDiv(26, dpi, 96);   // handle strip above each pane
+    int pane_fh = MulDiv(22, dpi, 96);   // address strip below each pane
+    panes_.clear();
+    split_dividers_.clear();
+    split_hole_rcs_.clear();
+    split_reflowed_ = false;
+    const int chrome_top = std::max((int)cr.top, (int)chrome_h_);
     if (do_split) {
-        split_div_rc_ = {cr_left.right, cr.top, cr_right.left, cr.bottom};
-    } else {
-        split_div_rc_ = {0, 0, 0, 0};
+        std::vector<int> ptabs;
+        std::vector<lbsplit::Rect> prects;
+        bool reflowed = false;
+        split_layout_.Compute(lbsplit::Rect{(int)cr.left, (int)cr.top, (int)cr.right, (int)cr.bottom}, gap, min_pane,
+                              ptabs, prects, split_dividers_, &reflowed);
+        split_reflowed_ = reflowed;
+        for (size_t i = 0; i < ptabs.size() && i < prects.size(); ++i) {
+            PaneGeom g;
+            g.tab = ptabs[i];
+            g.cell = prects[i];
+            // Page rectangle = cell minus the handle strip above and the address strip below.
+            int ht = g.cell.t + pane_hh, hb = g.cell.b - pane_fh;
+            if (hb - ht < MulDiv(48, dpi, 96)) { ht = g.cell.t + pane_hh / 2; hb = g.cell.b - pane_fh / 2; }
+            if (hb - ht < 8) { ht = g.cell.t; hb = g.cell.b; }
+            if (ht < chrome_top) ht = chrome_top;   // never cut into the toolbar strip
+            if (hb <= ht) hb = ht + 1;
+            g.hole = lbsplit::Rect{g.cell.l, ht, g.cell.r, hb};
+            panes_.push_back(g);
+            RECT hr{g.cell.l, ht, g.cell.r, hb};
+            split_hole_rcs_.push_back(hr);
+        }
     }
+    ApplyUiHoleRegion(w, h);
+    SplitSaveState();   // only writes when the split tree actually changed
+    auto paneTarget = [&](int tid, RECT& out) -> bool {
+        if (do_split) {
+            for (const auto& g : panes_) {
+                if (g.tab == tid) {
+                    out = RECT{g.hole.l, g.hole.t, g.hole.r, g.hole.b};
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (tid == active_id_) { out = cr; return true; }
+        return false;
+    };
     for (auto& t : tabs_) {
         if (!t->controller) continue;
-        bool is_primary = (t->id == active_id_);
-        bool is_secondary = do_split && (t->id == split_other_id_);
-        if (is_primary || is_secondary) {
-            RECT target_rc = is_primary ? (do_split ? cr_left : cr) : cr_right;
+        RECT target_rc{};
+        if (paneTarget(t->id, target_rc)) {
             if (!t->has_bounds || !EqualRect(&target_rc, &t->last_bounds)) {
                 t->controller->put_Bounds(target_rc);
                 t->last_bounds = target_rc;
@@ -20197,14 +21312,14 @@ void App::OnTabSuspended(int id, HRESULT hr, BOOL result) {
     if (FAILED(hr) || !result) {
         t->suspended = false;
         t->hidden_since = 0;
-        if (minimized_ || (t->id != active_id_ && t->id != split_other_id_ && !t->visible)) {
+        if (minimized_ || (t->id != active_id_ && !SplitHasTab(t->id) && !t->visible)) {
             SetWebViewMemoryLow(t->webview, true);
         }
         ScheduleState();
         return;
     }
     // If the tab became active while suspension was in flight, wake it immediately.
-    if (!minimized_ && (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_))) {
+    if (!minimized_ && (t->id == active_id_ || SplitHasTab(t->id))) {
         ResumeWebView(t->webview);
         t->suspended = false;
         if (t->controller && !t->visible) t->controller->put_IsVisible(TRUE);
@@ -20229,7 +21344,7 @@ void App::OnMemDelayTimer() {
     bool pending = false;
     for (auto& t : tabs_) {
         if (t->hidden_since == 0 || t->suspended) continue;
-        bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+        bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
         if (t->visible || is_active) { t->hidden_since = 0; continue; }
         SuspendTab(t.get(), false);
         if (t->hidden_since != 0 && !t->suspended) pending = true;
@@ -20262,7 +21377,7 @@ void App::OnIdleMemTimer() {
     SetWebViewMemoryLow(sidebar_webview_, low);
     for (auto& t : tabs_) {
         if (!t->webview || t->suspended) continue;
-        bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+        bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
         if (low) {
             SetWebViewMemoryLow(t->webview, true);
         } else if (is_active && !minimized_) {
@@ -20315,7 +21430,7 @@ void App::SetMinimizedState(bool min) {
         SetWebViewMemoryLow(ui_webview_, false);
         SetWebViewMemoryLow(sidebar_webview_, false);
         for (auto& t : tabs_) {
-            bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+            bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
             if (is_active && t->webview) SetWebViewMemoryLow(t->webview, false);
         }
         Layout();
@@ -20423,7 +21538,12 @@ std::wstring App::BuildStateJson() {
                      L",\"sidebarRail\":" + std::wstring(DesiredSidebarRail() ? L"true" : L"false") +
                      L",\"sidebarDocked\":" + std::wstring(IsSidebarDocked() ? L"true" : L"false") +
                      L",\"topHidden\":" + std::wstring(chrome_h_ == 0 ? L"true" : L"false") +
-                     L",\"splitOtherId\":" + std::to_wstring(split_other_id_) +
+                     L",\"splitOtherId\":" + std::to_wstring(SplitOtherId()) +
+                     L",\"splitOn\":" + std::wstring(SplitOn() ? L"true" : L"false") +
+                     L",\"splitPaneCount\":" + std::to_wstring(split_layout_.PaneCount()) +
+                     L",\"splitPreset\":" + std::to_wstring(split_layout_.Preset()) +
+                     L",\"splitReflowed\":" + std::wstring(split_reflowed_ ? L"true" : L"false") +
+                     L",\"panes\":" + PanesJson() +
                      L",\"groups\":" + GroupsJson() +
                      L",\"settings\":" + SettingsJson() + L",\"cloud\":" + CloudJson() + L",\"bookmarks\":[";
     for (size_t i = 0; i < bookmarks_.size(); ++i) {
@@ -20752,6 +21872,9 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
             if (page) ws_tab_urls_[t->id] = t->url; else ws_tab_urls_.erase(t->id);
             if (ws_tabs_ready_) WorkspaceSyncTabs();
         }
+        // A fresh document starts unrecolored: let the page recolor engine apply the current theme.
+        t->recolor_applied.clear();
+        SyncPageRecolorTab(t);
         if (t->muted || IsSiteMuted(t->url)) {
             t->muted = true;
             sender->ExecuteScript(L"document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;});", nullptr);
@@ -21296,6 +22419,7 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
 void App::OnSidebarMessage(const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     if (msg.empty()) return;
+    if (msg == L"keyping") { OnKeyPing(); return; }
     size_t sp = msg.find(L' ');
     std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
     std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
@@ -21472,6 +22596,29 @@ void App::ExecuteMenuAction(const std::wstring& cmd, const std::wstring& arg) {
     else if (cmd == L"tabsplit") { HideMenu(); ToggleSplitView(_wtoi(arg.c_str())); }
     else if (cmd == L"tabsplitoff") { HideMenu(); SeparateSplitView(); }
     else if (cmd == L"swapsplit") { HideMenu(); SwapSplitPanes(); }
+    else if (cmd == L"panepreset") { HideMenu(); SplitApplyPreset(_wtoi(arg.c_str())); }
+    else if (cmd == L"closepane") {
+        HideMenu();
+        int id = _wtoi(arg.c_str());
+        if (id > 0 && FindTab(id) && split_layout_.HasTab(id) && SplitOn()) {
+            SplitRemovePane(id);
+            Layout();
+            ScheduleState();
+            if (!overlay_open_) FocusActiveContent();
+        }
+    }
+    else if (cmd == L"panesolo") {
+        HideMenu();
+        int id = _wtoi(arg.c_str());
+        if (id > 0 && FindTab(id)) {
+            if (split_layout_.HasTab(id)) { split_layout_.SetSingle(id); split_focus_ = id; }
+            active_id_ = id;
+            TouchMruTab(id);
+            Layout();
+            ScheduleState();
+            if (!overlay_open_) FocusActiveContent();
+        }
+    }
     else if (cmd == L"savepage") { HideMenu(); SaveActivePage(); }
     else if (cmd == L"appexit") { HideMenu(); if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0); }
     else if (cmd == L"toggleframeless") {
@@ -21559,7 +22706,7 @@ void App::OnSubmenuMessage(const std::wstring& raw) {
         } else if (tabctx_mode_ && tabctx_id_ > 0) {
             std::wstring state_json = BuildStateJson();
             submenu_webview_->PostWebMessageAsJson(state_json.c_str());
-            std::wstring j = L"{\"type\":\"showsub\",\"key\":\"tabctx\",\"tabId\":" + std::to_wstring(tabctx_id_) + L"}";
+            std::wstring j = L"{\"type\":\"showsub\",\"key\":\"" + (tabctx_key_.empty() ? std::wstring(L"tabctx") : tabctx_key_) + L"\",\"tabId\":" + std::to_wstring(tabctx_id_) + L"}";
             submenu_webview_->PostWebMessageAsJson(j.c_str());
         } else if (menu_visible_ && !active_sub_key_.empty()) {
             ShowSubmenuPopup(active_sub_key_, active_sub_row_y_);
@@ -21669,6 +22816,7 @@ void App::OnUiMessage(const std::wstring& raw) {
     size_t sp = msg.find(L' ');
     std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
     std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
+    if (cmd == L"keyping") { OnKeyPing(); return; }
 
     if (cmd == L"ready") {
         ui_ready_ = true;
@@ -21858,13 +23006,15 @@ void App::OnUiMessage(const std::wstring& raw) {
     } else if (cmd == L"tabcontain") {
         ExecuteMenuAction(cmd, arg);
     } else if (cmd == L"tabdragstart") {
-        // <screenX> <screenY> <tabWidthCss> <title...>: show the floating tab pill while dragging a tab.
+        // <screenX> <screenY> <tabWidthCss> <tabId> <title...>: show the floating tab pill while
+        // dragging a tab; the tab id lets a drop on a pane split the page there.
         const wchar_t* p = arg.c_str();
         wchar_t* end = nullptr;
         int sx = (int)wcstol(p, &end, 10);
-        int sy = 0, tw = 180;
+        int sy = 0, tw = 180, tid = 0;
         if (end && *end) sy = (int)wcstol(end, &end, 10);
         if (end && *end) tw = (int)wcstol(end, &end, 10);
+        if (end && *end) tid = (int)wcstol(end, &end, 10);
         std::wstring title = (end && *end) ? std::wstring(end) : std::wstring(L"Tab");
         while (!title.empty() && title.front() == L' ') title.erase(title.begin());
         if (title.empty()) title = L"Tab";
@@ -21872,6 +23022,10 @@ void App::OnUiMessage(const std::wstring& raw) {
         tab_drag_owner_ = drag_msg_from_sidebar_ ? 2 : 1;
         drag_btn_up_ticks_ = 0;
         tab_drag_last_msg_tick_ = GetTickCount64();
+        split_drag_tab_ = (drag_msg_from_sidebar_ ? tid : tid);
+        split_drag_from_pane_ = false;
+        split_drop_consumed_ = false;
+        SplitHideDropPreview();
         if (hwnd_) SetTimer(hwnd_, kTimerTabDrag, 120, nullptr);
         ShowTabGhost(sx, sy, tw, title);
     } else if (cmd == L"tabdragmove") {
@@ -21879,12 +23033,30 @@ void App::OnUiMessage(const std::wstring& raw) {
         swscanf(arg.c_str(), L"%d %d", &sx, &sy);
         tab_drag_last_msg_tick_ = GetTickCount64();
         MoveTabGhost(sx, sy);
+        SplitUpdateDropPreview(sx, sy);   // pane drop target under the pointer, if any
     } else if (cmd == L"tabdragend") {
         tab_drag_active_ = false;
         tab_drag_owner_ = 0;
         drag_btn_up_ticks_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
         HideTabGhost();
+        // Released over a pane: the tab joins the split there (or moves/swaps as a pane).
+        int dtab = split_drag_tab_, dtgt = split_drop_target_, dedge = split_drop_edge_;
+        bool from_pane = split_drag_from_pane_;
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        if (dtab > 0 && dtgt > 0 && dedge >= 0) SplitDropTabOnPane(dtab, dtgt, dedge, from_pane);
+    } else if (cmd == L"tabdragcancel") {
+        // Escape or a cancelled pointer: drop the drag without detaching, reordering or splitting.
+        tab_drag_active_ = false;
+        tab_drag_owner_ = 0;
+        drag_btn_up_ticks_ = 0;
+        if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
+        HideTabGhost();
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        split_drag_from_pane_ = false;
+        split_drop_consumed_ = true;   // swallow the detach/drop message a cancelled pointer may still send
     } else if (cmd == L"tabdetach") {
         // A tab was released outside this window's tab list: into another Blake window's tabs, or its own new window.
         // (Pill/hold cleared here too, in case the page never sent tabdragend.)
@@ -21893,7 +23065,11 @@ void App::OnUiMessage(const std::wstring& raw) {
         drag_btn_up_ticks_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
         HideTabGhost();
-        OnTabDetached(_wtoi(arg.c_str()));
+        SplitHideDropPreview();
+        bool consumed = split_drop_consumed_;
+        split_drop_consumed_ = false;
+        split_drag_tab_ = 0;
+        if (!consumed) OnTabDetached(_wtoi(arg.c_str()));
     } else if (cmd == L"tabdropinside") {
         // Released over this window's own tab list: <tabId> <beforeTabId> - move it beside that tab (0 = end).
         tab_drag_active_ = false;
@@ -21901,9 +23077,64 @@ void App::OnUiMessage(const std::wstring& raw) {
         drag_btn_up_ticks_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
         HideTabGhost();
-        int tid = 0, before = 0;
-        swscanf(arg.c_str(), L"%d %d", &tid, &before);
-        if (tid > 0) ReorderTab(tid, before);
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        if (split_drop_consumed_) {
+            split_drop_consumed_ = false;   // the tab already became a pane or moved as one
+        } else {
+            int tid = 0, before = 0;
+            swscanf(arg.c_str(), L"%d %d", &tid, &before);
+            if (tid > 0) ReorderTab(tid, before);
+        }
+    } else if (cmd == L"panefocus") {
+        int id = _wtoi(arg.c_str());
+        if (id > 0 && FindTab(id) && split_layout_.HasTab(id)) SplitFocusPane(id, true);
+    } else if (cmd == L"panedragstart") {
+        // <tabId> <screenX> <screenY>: the pane handle is being dragged (move the pane, or drag it out).
+        int id = 0, sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d %d", &id, &sx, &sy);
+        if (id > 0 && FindTab(id) && SplitOn() && split_layout_.HasTab(id)) {
+            split_drag_tab_ = id;
+            split_drag_from_pane_ = true;
+            split_drop_consumed_ = false;
+            SplitUpdateDropPreview(sx, sy);
+        }
+    } else if (cmd == L"panedragmove") {
+        int sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d", &sx, &sy);
+        if (split_drag_from_pane_) SplitUpdateDropPreview(sx, sy);
+    } else if (cmd == L"panedragend") {
+        int dtab = split_drag_tab_, dtgt = split_drop_target_, dedge = split_drop_edge_;
+        bool from_pane = split_drag_from_pane_;
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        split_drag_from_pane_ = false;
+        if (from_pane && dtab > 0) {
+            if (dtgt > 0 && dedge >= 0) {
+                SplitDropTabOnPane(dtab, dtgt, dedge, true);
+            } else if (SplitOn() && split_layout_.HasTab(dtab) && split_layout_.PaneCount() > 2) {
+                // Dragged out of the pane area and the split has more panes: the pane leaves the split.
+                SplitRemovePane(dtab);
+                Layout();
+                ScheduleState();
+                if (!overlay_open_) FocusActiveContent();
+            } else if (SplitOn() && split_layout_.PaneCount() == 2 && split_layout_.HasTab(dtab)) {
+                // Two panes: dragging one out ends the split and leaves the other page full size.
+                SplitRemovePane(dtab);
+                Layout();
+                ScheduleState();
+                if (!overlay_open_) FocusActiveContent();
+            }
+        }
+    } else if (cmd == L"panedragcancel") {
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        split_drag_from_pane_ = false;
+    } else if (cmd == L"panemenu") {
+        // <tabId> <screenX> <screenY>: the address label's menu in the pane footer.
+        int id = 0, sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d %d", &id, &sx, &sy);
+        if (id > 0 && FindTab(id) && SplitOn() && split_layout_.HasTab(id)) ShowPaneMenu(id, sx, sy);
     } else if (cmd == L"droppos") {
         // The tab page answered the drop probe: "<1|0> <beforeTabId>".
         OnTabDropReply(arg);
@@ -21916,7 +23147,7 @@ void App::OnUiMessage(const std::wstring& raw) {
         PostStatus(en ? L"Shields up" : L"Shields down");
     } else if (cmd == L"zoom") {
         SetZoom(_wtoi(arg.c_str()));
-    } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove") {
+    } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
         if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
     } else if (cmd == L"setting") {
         size_t sp2 = arg.find(L' ');
@@ -22026,6 +23257,8 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     Tab* t = FindTab(id);
     if (!t || msg.empty()) return;
+    // --- Key-pressed signal from the injected keyping script (never says which key) ---
+    if (msg == L"keyping") { OnKeyPing(); return; }
     // --- Permission dialog overlay answer: lbperm|<token>|<decision>|<camera idx>|<mic idx> ---
     // Only the token generated by the host for the dialog currently shown on this tab is accepted.
     if (StartsWithI(msg, L"lbperm|")) {
@@ -22249,7 +23482,7 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
         size_t sp = msg.find(L' ');
         std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
         std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
-        if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove") {
+        if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
             if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
         } else if (cmd == L"sccapture") {
             // Keyboard-shortcut recording in Settings > System: "sccapture 1" starts, "sccapture 0" ends.
@@ -22626,6 +23859,8 @@ void App::Shutdown() {
     if (workspace_id_.empty()) SaveSession();
     else WorkspaceSyncTabs();
     shutting_down_ = true;
+    music_.Stop();
+    key_sounds_.Shutdown();
     // Hide the owned popup windows first: WebView teardown below can take a moment, and the popups
     // must vanish together with their own browser window, not linger on screen during Shutdown.
     HideSidebarPopupNow();
@@ -22649,6 +23884,7 @@ void App::Shutdown() {
         KillTimer(hwnd_, kTimerTabDrag);
         KillTimer(hwnd_, kTimerCloud);
         cloud_timer_armed_ = false;
+        KillTimer(hwnd_, kTimerMusic);
         KillTimer(hwnd_, 2);
     }
     if (toast_hwnd_) { DestroyWindow(toast_hwnd_); toast_hwnd_ = nullptr; }
@@ -23082,6 +24318,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app->ReloadWindowChromeFromDisk();
         return 0;
     }
+    if (msg == WM_APP_THEME_PAL) {
+        app->OnThemePaletteJob((unsigned)wp, reinterpret_cast<void*>(lp));
+        return 0;
+    }
     switch (msg) {
         case WM_CREATE:
             return app->OnCreate() ? 0 : -1;
@@ -23264,51 +24504,68 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         }
         case WM_SETCURSOR: {
-            if (app->split_other_id_ > 0 && LOWORD(lp) == HTCLIENT) {
+            // Split View dividers: resize cursor over the gap between two panes.
+            if (LOWORD(lp) == HTCLIENT && !app->split_dividers_.empty()) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
-                if (PtInRect(&app->split_div_rc_, pt)) {
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                    return TRUE;
+                UINT dpi = GetDpiForWindow(hwnd);
+                int grab = MulDiv(4, dpi ? (int)dpi : 96, 96);
+                for (const auto& d : app->split_dividers_) {
+                    RECT hit{d.rc.l, d.rc.t, d.rc.r, d.rc.b};
+                    InflateRect(&hit, grab, grab);
+                    if (PtInRect(&hit, pt)) {
+                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZEWE : IDC_SIZENS));
+                        return TRUE;
+                    }
                 }
             }
             break;
         }
         case WM_LBUTTONDOWN: {
-            if (app->split_other_id_ > 0) {
+            if (!app->split_dividers_.empty()) {
                 POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
-                if (PtInRect(&app->split_div_rc_, pt)) {
-                    app->split_dragging_ = true;
-                    SetCapture(hwnd);
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                    return 0;
+                UINT dpi = GetDpiForWindow(hwnd);
+                int grab = MulDiv(4, dpi ? (int)dpi : 96, 96);
+                for (const auto& d : app->split_dividers_) {
+                    RECT hit{d.rc.l, d.rc.t, d.rc.r, d.rc.b};
+                    InflateRect(&hit, grab, grab);
+                    if (PtInRect(&hit, pt)) {
+                        app->split_div_node_ = d.node;
+                        app->split_div_horiz_ = d.horizontal;
+                        app->split_div_drag_ = true;
+                        SetCapture(hwnd);
+                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZEWE : IDC_SIZENS));
+                        return 0;
+                    }
                 }
             }
             break;
         }
         case WM_MOUSEMOVE: {
-            if (app->split_dragging_ && app->split_other_id_ > 0) {
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
+            if (app->split_div_drag_ && app->split_div_node_ >= 0) {
+                POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
                 UINT dpi = GetDpiForWindow(hwnd);
                 if (!dpi) dpi = 96;
-                int pad = (app->settings_.rounded_frame && !app->fullscreen_) ? MulDiv(6, dpi, 96) : 0;
-                int cl = pad;
-                int cr_r = (int)rc.right - pad;
-                int avail = std::max(10, cr_r - cl);
-                int mx = (short)LOWORD(lp);
-                float ratio = (float)(mx - cl) / (float)avail;
-                app->split_ratio_ = std::max(0.22f, std::min(0.78f, ratio));
-                app->Layout();
-                InvalidateRect(hwnd, nullptr, FALSE);
+                bool rf = app->settings_.rounded_frame && !app->fullscreen_;
+                int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
+                int min_pane = MulDiv(160, dpi, 96);
+                const RECT& cr = app->last_content_rc_;
+                lbsplit::Rect content{cr.left, cr.top, cr.right, cr.bottom};
+                // DragDivider clamps to the minimum pane size; Layout() then moves the pages.
+                if (app->split_layout_.DragDivider(app->split_div_node_, app->split_div_horiz_ ? pt.x : pt.y,
+                                                   content, gap, min_pane)) {
+                    app->Layout();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
                 return 0;
             }
             break;
         }
         case WM_LBUTTONUP: {
-            if (app->split_dragging_) {
-                app->split_dragging_ = false;
+            if (app->split_div_drag_) {
+                app->split_div_drag_ = false;
+                app->split_div_node_ = -1;
                 ReleaseCapture();
                 return 0;
             }
@@ -23451,6 +24708,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == kTimerIdle) {
                 app->OnIdleMemTimer();
+                return 0;
+            }
+            if (wp == kTimerMusic) {
+                app->OnMusicWatchTimer();
                 return 0;
             }
             if (wp == kTimerContainerCleanup) {
@@ -23724,6 +24985,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     gwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     gwc.lpszClassName = kTabGhostClass;
     RegisterClassExW(&gwc);
+    WNDCLASSEXW spwc{};
+    spwc.cbSize = sizeof(spwc);
+    spwc.lpfnWndProc = DefWindowProcW;
+    spwc.hInstance = hInst;
+    spwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    spwc.lpszClassName = kSplitPreviewClass;
+    RegisterClassExW(&spwc);
     WNDCLASSEXW twc{};
     twc.cbSize = sizeof(twc);
     twc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
