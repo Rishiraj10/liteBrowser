@@ -27,6 +27,8 @@ body{background:var(--bg,#14131a);color:var(--text,#f2eeeb);font-family:"Segoe U
 .xbtn:hover{background:var(--surface2,#2a2833);color:var(--text,#f2eeeb)}
 .xbtn:focus-visible{outline:2px solid var(--accent,#ffb694);outline-offset:1px}
 .xbtn svg{width:14px;height:14px}
+#q{flex:0 0 auto;display:none;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 7px;border-radius:999px;background:var(--surface2,#2a2833);border:1px solid var(--border,#35323f);color:var(--hl,#ffc9ad);font:700 11px/1 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;white-space:nowrap}
+#q.on{display:inline-flex}
 .ld{position:absolute;left:0;right:0;bottom:0;height:2px;overflow:hidden;opacity:0;pointer-events:none;transition:opacity .15s}
 .ld i{position:absolute;top:0;bottom:0;left:-40%;width:40%;background:linear-gradient(90deg,transparent,var(--accent,#ffb694),transparent);animation:lbslide 1.1s linear infinite}
 body.loading .ld{opacity:1}
@@ -58,6 +60,7 @@ body.loading .ld{opacity:1}
     <div class="mark" aria-hidden="true">B</div>
     <div class="meta"><div id="t">Loading…</div><div id="u"></div></div>
     <div class="btns">
+      <span id="q" title="More links waiting" aria-label="More links waiting"></span>
       <button type="button" class="btn" id="bSaved" title="Saved links" aria-label="Saved links" aria-expanded="false"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 3.5h9a1 1 0 0 1 1 1v12l-5.5-3.6L4.5 16.5v-12a1 1 0 0 1 1-1z"/></svg><span class="lb">Saved</span></button>
       <button type="button" class="btn pri" id="bSave" title="Save for later" aria-label="Save for later"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 3.5h9a1 1 0 0 1 1 1v12l-5.5-3.6L4.5 16.5v-12a1 1 0 0 1 1-1z"/><path d="M10 6.2v4M8 8.2h4"/></svg><span class="lb">Save</span></button>
       <button type="button" class="btn" id="bOpen" title="Open in Blake" aria-label="Open in Blake"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 4.5h4v4M15.3 4.7L9.2 10.8"/><path d="M8 6H4.5v9.5H14V12"/></svg><span class="lb">Open</span></button>
@@ -82,6 +85,7 @@ body.loading .ld{opacity:1}
   var tEl=document.getElementById('t'),uEl=document.getElementById('u'),panel=document.getElementById('panel'),slist=document.getElementById('slist');
   var bSaved=document.getElementById('bSaved'),bSave=document.getElementById('bSave'),bOpen=document.getElementById('bOpen'),bClose=document.getElementById('bClose');
   var saved={open:false,items:[]};
+  var qEl=document.getElementById('q');
   var lastH=-1,rafId=0,sizeTimer=0;
 
   function renderSaved(){
@@ -137,6 +141,12 @@ body.loading .ld{opacity:1}
     tEl.textContent=t;tEl.title=t;
     uEl.textContent=url;uEl.title=url;
     try{document.body.classList.toggle('loading',!!m.loading);}catch(_){}
+    try{
+      var q=Number(m.queue||0)||0;
+      qEl.textContent=q>0?('+'+(q>99?'99':q)):'';
+      qEl.classList.toggle('on',q>0);
+      qEl.title=q>0?(q+(q===1?' more link waiting':' more links waiting')):'';
+    }catch(_){}
   }
   function setSaved(m){
     var wasOpen=saved.open;
@@ -156,6 +166,16 @@ body.loading .ld{opacity:1}
   bSave.addEventListener('click',function(){send('littlesave');});
   bOpen.addEventListener('click',function(){send('littleopen');});
   bClose.addEventListener('click',function(){send('littleclose');});
+  // Dragging the bar background moves the floating window; buttons keep their clicks.
+  var topEl=document.getElementById('top');
+  if(topEl)topEl.addEventListener('mousedown',function(e){
+    try{
+      if(e.button!==0)return;
+      var t=e.target;
+      if(t&&t.closest&&t.closest('button'))return;
+      send('littledrag');
+    }catch(_){}
+  });
   window.addEventListener('resize',function(){scheduleSize();});
 
   if(wv){
