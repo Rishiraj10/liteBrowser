@@ -2803,19 +2803,19 @@ html{scrollbar-color:color-mix(in srgb,var(--text) 22%,transparent) transparent}
 ::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--text) 30%,transparent);border:2px solid transparent;background-clip:padding-box}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 85%,transparent);outline-offset:2px}
 /* side navigation */
-.side{padding:20px 12px 16px;border-right:1px solid var(--lb-hair)}
-.side h1{margin:0 0 18px 10px;font-size:20px;font-weight:650;letter-spacing:-.3px;display:flex;align-items:center;gap:10px}
-.side h1 svg{width:19px;height:19px;color:var(--accent);flex:0 0 auto}
-.nav-it{height:36px;padding:0 12px;gap:12px;border-radius:10px;font-size:13px;font-weight:500;color:var(--muted);box-shadow:none}
+.side{width:226px;margin:12px 0 12px 12px;padding:15px 10px 12px;background:color-mix(in srgb,var(--bg-solid) 86%,transparent);border:1px solid var(--lb-hair);border-radius:18px;box-shadow:0 1px 2px rgba(0,0,0,.12),0 18px 40px -30px rgba(0,0,0,.55);overflow-y:auto}
+.side h1{margin:2px 0 14px 10px;font-size:18px;font-weight:650;letter-spacing:-.3px;display:flex;align-items:center;gap:9px}
+.side h1 svg{width:18px;height:18px;color:var(--accent);flex:0 0 auto}
+.nav-it{height:32px;padding:0 10px;gap:10px;border-radius:9px;font-size:12.5px;font-weight:500;color:var(--muted);box-shadow:none}
 .nav-it:hover{background:var(--lb-surface);color:var(--text)}
 .nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent);color:var(--accent);font-weight:600;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)}
 .nav-it svg{width:17px;height:17px}
-.nav-sep{margin:10px 10px;background:var(--sep)}
+.nav-sep{margin:7px 8px;background:var(--sep)}
 /* top bar + search */
 .topbar{padding:18px 32px 8px;border-bottom:0}
-.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:var(--lb-surface);border:1px solid var(--lb-hair);transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
-.searchbox:hover{background:color-mix(in srgb,var(--text) 6%,transparent)}
-.searchbox:focus-within{background:var(--card);border-color:color-mix(in srgb,var(--accent) 65%,transparent);box-shadow:var(--lb-focus)}
+.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:var(--lb-surface);border:1px solid var(--lb-hair);box-shadow:0 1px 2px rgba(0,0,0,.16),0 6px 16px -8px color-mix(in srgb,var(--accent) 34%,transparent);transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
+.searchbox:hover{background:color-mix(in srgb,var(--text) 6%,transparent);box-shadow:0 1px 2px rgba(0,0,0,.16),0 8px 20px -8px color-mix(in srgb,var(--accent) 42%,transparent)}
+.searchbox:focus-within{background:var(--card);border-color:color-mix(in srgb,var(--accent) 65%,transparent);box-shadow:var(--lb-focus),0 8px 22px -10px color-mix(in srgb,var(--accent) 48%,transparent)}
 .searchbox input{font-size:13px}
 .scroll{padding:12px 32px 56px}
 .content{width:min(700px,100%)}
@@ -2918,8 +2918,8 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
 .fl-tag{border-radius:999px;padding:4px 8px}
 /* narrower windows */
 @media(max-width:920px){
-  .side{padding:16px 9px 12px}
-  .side h1{font-size:19px;margin:0 0 14px 8px}
+  .side{width:204px;margin:10px 0 10px 10px;padding:13px 8px 10px}
+  .side h1{font-size:17px;margin:2px 0 12px 8px}
   .topbar{padding:12px 16px 8px}
   .scroll{padding:10px 16px 40px}
   .layouts{padding:14px;gap:12px}
@@ -3130,9 +3130,9 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
 
         <div class="sec-h">Sound</div>
         <div class="card" id="sndCard">
-          <div class="srow"><div class="lbl"><div class="t">Keyboard sounds</div><div class="d">Mechanical keyboard clicks as you type. On by default; Blake only hears that a key was pressed, never which key.</div></div><button class="sw" data-bool="key_sounds" role="switch" aria-label="Keyboard sounds"></button></div>
+          <div class="srow"><div class="lbl"><div class="t">Keyboard sounds</div><div class="d">Typewriter key clicks as you type. On by default; Blake only hears that a key was pressed, never which key.</div></div><button class="sw" data-bool="key_sounds" role="switch" aria-label="Keyboard sounds"></button></div>
           <div class="srow indent"><div class="lbl"><div class="t">Keyboard sound volume</div></div><select class="sel" data-sel="key_sounds_volume" aria-label="Keyboard sound volume"><option value="20">20%</option><option value="40">40%</option><option value="60">60%</option><option value="80">80%</option><option value="100">100%</option></select></div>
-          <div class="srow indent"><div class="lbl"><div class="t">Custom key sound</div><div class="d">Use your own .wav file instead of the mechanical keyboard</div></div><div style="display:flex;gap:8px;align-items:center"><button class="btn" id="ksPick" type="button">Choose…</button><button class="btn" id="ksClear" type="button">Reset</button></div></div>
+          <div class="srow indent"><div class="lbl"><div class="t">Custom key sound</div><div class="d">Use your own .wav file instead of the built-in typewriter sound</div></div><div style="display:flex;gap:8px;align-items:center"><button class="btn" id="ksPick" type="button">Choose…</button><button class="btn" id="ksClear" type="button">Reset</button></div></div>
           <div class="srow"><div class="lbl"><div class="t">Background music</div><div class="d">Plays your chosen tracks while you browse. Pauses while a tab plays audio and resumes when it stops.</div></div><button class="sw" data-bool="bg_music" role="switch" aria-label="Background music"></button></div>
           <div class="srow indent"><div class="lbl"><div class="t">Music volume</div></div><select class="sel" data-sel="bg_music_volume" aria-label="Music volume"><option value="20">20%</option><option value="40">40%</option><option value="60">60%</option><option value="80">80%</option><option value="100">100%</option></select></div>
           <div class="srow indent"><div class="lbl"><div class="t">Repeat the music list</div><div class="d">When off, Blake moves to the next track and stops after the last one.</div></div><button class="sw" data-bool="bg_music_loop" role="switch" aria-label="Repeat the music list"></button></div>
@@ -5785,8 +5785,8 @@ html{scrollbar-color:color-mix(in srgb,var(--text) 22%,transparent) transparent}
 ::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--text) 30%,transparent);border:2px solid transparent;background-clip:padding-box}
 button:focus-visible,input:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 85%,transparent);outline-offset:2px}
 /* side navigation */
-.side{padding:20px 12px 16px;border-right:1px solid var(--lb-hair)}
-.side h1{margin:0 0 18px 10px;font-size:20px;font-weight:650;letter-spacing:-.3px;display:flex;align-items:center;gap:10px}
+.side{width:226px;margin:12px 0 12px 12px;padding:15px 10px 12px;background:color-mix(in srgb,var(--bg-solid) 86%,transparent);border:1px solid var(--lb-hair);border-radius:18px;box-shadow:0 1px 2px rgba(0,0,0,.12),0 18px 40px -30px rgba(0,0,0,.55);overflow-y:auto}
+.side h1{margin:2px 0 14px 10px;font-size:18px;font-weight:650;letter-spacing:-.3px;display:flex;align-items:center;gap:9px}
 .side h1::before{content:"";width:12px;height:12px;border-radius:4px;background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent);flex:0 0 auto}
 .nav-it{height:36px;padding:0 12px;gap:12px;border-radius:10px;font-size:13px;font-weight:500;color:var(--muted);box-shadow:none}
 .nav-it:hover{background:var(--lb-surface);color:var(--text)}
@@ -5794,9 +5794,9 @@ button:focus-visible,input:focus-visible{outline:2px solid color-mix(in srgb,var
 .nav-it svg{width:17px;height:17px}
 /* top bar + search */
 .topbar{padding:18px 32px 10px;gap:14px}
-.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:var(--lb-surface);border:1px solid var(--lb-hair);transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
-.searchbox:hover{background:color-mix(in srgb,var(--text) 6%,transparent)}
-.searchbox:focus-within{background:var(--card);border-color:color-mix(in srgb,var(--accent) 65%,transparent);box-shadow:var(--lb-focus)}
+.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:var(--lb-surface);border:1px solid var(--lb-hair);box-shadow:0 1px 2px rgba(0,0,0,.16),0 6px 16px -8px color-mix(in srgb,var(--accent) 34%,transparent);transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
+.searchbox:hover{background:color-mix(in srgb,var(--text) 6%,transparent);box-shadow:0 1px 2px rgba(0,0,0,.16),0 8px 20px -8px color-mix(in srgb,var(--accent) 42%,transparent)}
+.searchbox:focus-within{background:var(--card);border-color:color-mix(in srgb,var(--accent) 65%,transparent);box-shadow:var(--lb-focus),0 8px 22px -10px color-mix(in srgb,var(--accent) 48%,transparent)}
 .searchbox input{font-size:13px}
 .devwrap{font-size:12.5px}
 .scroll{padding:12px 32px 56px}
@@ -5847,8 +5847,8 @@ button:focus-visible,input:focus-visible{outline:2px solid color-mix(in srgb,var
 .mmeta{border-radius:12px;background:var(--lb-surface);border:1px solid var(--lb-hair);padding:12px 14px}
 .macts{gap:10px}
 @media(max-width:920px){
-  .side{padding:16px 9px 12px}
-  .side h1{font-size:19px;margin:0 0 14px 8px}
+  .side{width:204px;margin:10px 0 10px 10px;padding:13px 8px 10px}
+  .side h1{font-size:17px;margin:2px 0 12px 8px}
   .topbar{padding:12px 16px 8px;gap:10px}
   .scroll{padding:14px 16px 40px}
   .grid{gap:14px}

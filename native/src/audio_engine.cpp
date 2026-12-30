@@ -1,4 +1,4 @@
-// Self-contained audio module for Blake: synthesised mechanical keyboard sounds and
+// Self-contained audio module for Blake: synthesised typewriter key sounds and
 // MCI-based background music playback. See audio_engine.h for the threading contract
 // (UI thread only) and the public interface.
 //
@@ -37,22 +37,26 @@ const float  kPeakLevel        = 0.55f; // peak of the unscaled click at 100% vo
 const int    kDefaultKeyVolume = 60;
 const double kPi               = 3.14159265358979323846;
 
-// One recipe per variant. Each produces a slightly different "click + thock".
+// One recipe per variant. Each produces a slightly different typewriter key strike:
+// a crisp bright "clack" (short noise burst), a light typebar thock and a short metallic ping.
 struct VariantRecipe {
     std::uint32_t seed;     // LCG seed for the noise burst
-    double clickMs;         // noise burst length in milliseconds (4..7 ms)
-    double cutoffHz;        // one-pole lowpass cutoff for the noise (roughly 3..5 kHz)
+    double clickMs;         // noise burst length in milliseconds (3..5 ms)
+    double cutoffHz;        // brightness of the click noise (5..8 kHz)
     double clickLevel;      // amplitude of the filtered noise burst (before normalisation)
-    double bodyHz;          // pitch of the low "thock" body
+    double bodyHz;          // pitch of the light typebar "thock" body
     double bodyLevel;       // amplitude of the body (before normalisation)
     double bodyTauMs;       // body decay time constant in milliseconds
+    double pingHz;          // pitch of the metallic typebar/escapement ping
+    double pingLevel;       // amplitude of the ping (before normalisation)
+    double pingTauMs;       // ping decay time constant in milliseconds
 };
 
 const VariantRecipe kRecipes[kVariants] = {
-    { 0x1B873593u, 4.0, 3200.0, 1.45, 158.0, 0.62, 8.0 },
-    { 0x2F9E1C4Du, 5.0, 3800.0, 1.60, 187.0, 0.58, 9.0 },
-    { 0x3C6EF372u, 6.0, 4300.0, 1.35, 221.0, 0.66, 10.0 },
-    { 0x4A1D9B27u, 7.0, 4800.0, 1.70, 252.0, 0.55, 9.5 },
+    { 0x1B873593u, 3.2, 5800.0, 1.25, 430.0, 0.26, 5.5, 1720.0, 0.55, 6.0 },
+    { 0x2F9E1C4Du, 3.8, 6400.0, 1.35, 468.0, 0.24, 6.0, 1910.0, 0.52, 6.5 },
+    { 0x3C6EF372u, 4.2, 7000.0, 1.20, 505.0, 0.28, 6.2, 2100.0, 0.58, 7.0 },
+    { 0x4A1D9B27u, 4.6, 7600.0, 1.40, 548.0, 0.22, 5.8, 2320.0, 0.50, 6.2 },
 };
 
 // Synthesise the four base click variants as floats with peak kPeakLevel.
@@ -76,24 +80,32 @@ void BuildBaseSamples(std::vector<float> (&base)[kVariants]) {
 
         const int burstSamples = static_cast<int>(r.clickMs * kSampleRate / 1000.0);
         const double lpAlpha = 1.0 - std::exp(-2.0 * kPi * r.cutoffHz / kSampleRate);
+        const double lowAlpha = 1.0 - std::exp(-2.0 * kPi * 900.0 / kSampleRate);
         const double bodyTauSec = r.bodyTauMs / 1000.0;
-        double lp = 0.0;
+        const double pingTauSec = r.pingTauMs / 1000.0;
+        double lp = 0.0, lpLow = 0.0;
 
         for (int n = 0; n < kSampleCount; ++n) {
             const double t = static_cast<double>(n) / kSampleRate;
             double s = 0.0;
 
-            // (a) plastic click: lowpassed noise burst with an exponential decay, tapered to zero
-            // over the end of the burst so it never cuts off abruptly.
+            // (a) typewriter clack: bright noise burst (low rumble subtracted) with a fast decay,
+            // tapered to zero over the end of the burst so it never cuts off abruptly.
             if (n < burstSamples) {
-                lp += lpAlpha * (nextNoise() - lp);
+                const double noise = nextNoise();
+                lp += lpAlpha * (noise - lp);
+                lpLow += lowAlpha * (lp - lpLow);
                 const double u = static_cast<double>(n) / static_cast<double>(burstSamples); // 0..1
-                const double env = std::exp(-u / 0.28) * (1.0 - u) * (1.0 - u);
-                s += r.clickLevel * lp * env;
+                const double env = std::exp(-u / 0.30) * (1.0 - u) * (1.0 - u);
+                s += r.clickLevel * (lp - 0.55 * lpLow) * env;
             }
 
-            // (b) low "thock" body: damped sine starting at zero phase (no pop).
+            // (b) light typebar thock: shorter, higher damped sine than a mechanical key.
             s += r.bodyLevel * std::exp(-t / bodyTauSec) * std::sin(2.0 * kPi * r.bodyHz * t);
+
+            // (c) bright metallic typebar/escapement ping with a fast attack and short decay.
+            const double pingAttack = 1.0 - std::exp(-t / 0.0005);
+            s += r.pingLevel * pingAttack * std::exp(-t / pingTauSec) * std::sin(2.0 * kPi * r.pingHz * t);
 
             buf[n] = static_cast<float>(s);
         }

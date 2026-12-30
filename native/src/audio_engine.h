@@ -1,4 +1,4 @@
-// Self-contained audio module for Blake: synthesised mechanical keyboard sounds (KeySoundPlayer)
+// Self-contained audio module for Blake: synthesised typewriter key sounds (KeySoundPlayer)
 // and a background music player for user-chosen track files (MusicPlayer).
 //
 // Threading: every method of every class below must be called from the UI thread only.
@@ -13,7 +13,7 @@
 
 namespace lbaudio {
 
-// Mechanical keyboard click player. Four slightly different click variants are synthesised
+// Typewriter key-sound player. Four slightly different key-strike variants are synthesised
 // once (48 kHz, 16-bit mono) and preloaded into three waveOut voices so that Play() only
 // copies a sample set into an idle voice and queues it (never blocks).
 class KeySoundPlayer {

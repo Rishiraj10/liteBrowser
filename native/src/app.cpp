@@ -834,7 +834,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -910,8 +910,32 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var wall=lbWallResolve(s);
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
@@ -1489,7 +1513,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -1565,8 +1589,32 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var wall=lbWallResolve(s);
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
@@ -2132,7 +2180,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -2208,8 +2256,32 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var wall=lbWallResolve(s);
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
@@ -2746,7 +2818,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -2822,8 +2894,32 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var wall=lbWallResolve(s);
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
@@ -3329,7 +3425,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -3405,8 +3501,32 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var wall=lbWallResolve(s);
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
@@ -4209,9 +4329,9 @@ struct AppSettings {
     bool see_through = false;              // see-through window transparency
     int see_through_alpha = 215;           // window opacity 120..245 while see-through is on
     // Keyboard sounds + background music (Settings > Appearance > Sound). Off by default.
-    bool key_sounds = true;                // mechanical keyboard clicks on by default
+    bool key_sounds = true;                // typewriter key clicks on by default
     int key_sounds_volume = 60;
-    std::wstring key_sounds_custom;        // optional custom sound file (empty = built-in mechanical SFX)
+    std::wstring key_sounds_custom;        // optional custom sound file (empty = built-in typewriter SFX)
     bool bg_music = false;
     int bg_music_volume = 70;
     std::wstring bg_music_tracks;          // pipe-separated track paths
@@ -5860,7 +5980,8 @@ public:
     PeekState peek_state_ = PeekClosed;
     int peek_owner_tab_ = 0;
     std::wstring peek_url_, peek_title_, peek_last_error_, peek_container_;
-    HWND peek_hwnd_ = nullptr, peek_bar_hwnd_ = nullptr, peek_dim_hwnd_ = nullptr;
+    HWND peek_hwnd_ = nullptr, peek_bar_hwnd_ = nullptr, peek_dim_hwnd_ = nullptr, peek_pix_hwnd_ = nullptr;
+    bool peek_blur_ok_ = false;                   // acrylic backdrop active on the dim overlay
     ICoreWebView2Controller* peek_controller_ = nullptr;
     ICoreWebView2Controller* peek_bar_controller_ = nullptr;
     ICoreWebView2* peek_webview_ = nullptr;
@@ -5871,10 +5992,14 @@ public:
     std::wstring peek_mod_script_js_;             // body of the preview script above (or being registered); empty = none
     bool peek_created_ = false, peek_ready_ = false, peek_bar_created_ = false, peek_bar_ready_ = false, peek_direct_nav_ = false;
     bool peek_bar_doc_ready_ = false;              // bar page posted peekbarready (safe to push theme/state)
-    bool peek_anim_active_ = false;                // popup scale/dim fade-in running
+    bool peek_anim_active_ = false;                // pixel dissolve-in (show) / dissolve-out (close) running
+    bool peek_anim_closing_ = false;               // dissolve-out phase: close for real when it finishes
+    bool peek_close_restore_focus_ = false;        // focus hand-back requested by the animated close
     int peek_anim_step_ = 0;
-    int peek_dim_alpha_ = 110;                     // current dim overlay alpha (animated)
+    int peek_anim_frames_ = 12;
+    int peek_dim_alpha_ = 110;                     // current dim overlay alpha
     int peek_dim_applied_ = 110;                   // last alpha applied to the dim overlay
+    RECT peek_pix_rc_{};                           // pixel dissolve overlay covers bar + card
     RECT peek_owner_rc_{};                        // owner pane page rect in physical px (captured in Layout)
     bool peek_owner_rc_valid_ = false;
     int peek_w_css_ = 860, peek_h_css_ = 600;
@@ -6549,6 +6674,8 @@ public:
     // Peek link preview (card -15, bar -16, dim overlay; see kPeekClass / PeekWndProc).
     void OpenPeek(int ownerTab, const std::wstring& url, int x, int y);
     void ClosePeek(bool restoreFocus, bool unloadContent = true);
+    void ClosePeekAnimated(bool restoreFocus);
+    void PaintPeekDissolve(int step, int frames, bool closing);
     void PeekExpand();
     void PeekRetry();
     void PeekNavigate(const std::wstring& url);
@@ -11492,7 +11619,8 @@ bool App::OnCreate() {
     restore_path_ = ui_dir_ + L"\\restore.html";
     restore_url_ = FileUrlFromPath(restore_path_);
     peek_bar_path_ = ui_dir_ + L"\\peekbar.html";
-    peek_bar_url_ = FileUrlFromPath(peek_bar_path_);
+    // Version query busts any cached copy of the bar page so header button/theme updates load.
+    peek_bar_url_ = FileUrlFromPath(peek_bar_path_) + L"?v=5";
     cmdbar_path_ = ui_dir_ + L"\\cmdbar.html";
     cmdbar_url_ = FileUrlFromPath(cmdbar_path_);
     little_bar_path_ = ui_dir_ + L"\\little.html";
@@ -14753,7 +14881,7 @@ static UiRgb UiFromColorRef(COLORREF c) { return UiRgb{(int)GetRValue(c), (int)G
 // True when the wallpaper palette should drive the interface right now. Windows high contrast
 // always wins over the wallpaper theme.
 bool App::ThemeActive() const {
-    return settings_.wallpaper_theme && theme_pal_ready_ && !lbtheme::HighContrastActive();
+    return settings_.wallpaper_theme && theme_pal_ready_ && !theme_token_.empty() && theme_pal_.valid && !lbtheme::HighContrastActive();
 }
 
 // Ask the worker for the palette of the wallpaper that is showing now. Only one job runs at a
@@ -14762,6 +14890,19 @@ bool App::ThemeActive() const {
 void App::RequestThemePalette() {
     if (!hwnd_ || shutting_down_) return;
     std::wstring token = CurrentWallToken();
+    if (token.empty()) {
+        // No wallpaper showing (None, or the picture/slideshow was removed): drop the derived
+        // palette so every surface returns to the default dark-grey theme instead of keeping the
+        // last picture's colours.
+        if (theme_pal_ready_ || !theme_token_.empty() || theme_job_running_ || !theme_job_token_.empty()) {
+            ++theme_job_gen_;            // discard any in-flight palette job
+            theme_job_running_ = false;
+            theme_job_token_.clear();
+            theme_pal_ready_ = false;
+            theme_token_.clear();
+        }
+        return;
+    }
     if (theme_pal_ready_ && token == theme_token_) return;
     if (theme_job_running_ && token == theme_job_token_) return;
     ThemePaletteJob* job = new ThemePaletteJob();
@@ -20128,8 +20269,8 @@ static std::wstring PeekErrorPage(const UiPalette& p, const std::wstring& url, c
 // Blurred, dark backdrop behind the Peek card (DWM accent blur-behind; no-op on builds without it).
 struct LbAccentPolicy { DWORD AccentState; DWORD AccentFlags; DWORD GradientColor; DWORD AnimationId; };
 struct LbWinCompAttrData { DWORD Attribute; PVOID pData; SIZE_T SizeOfData; };
-static void PeekApplyBlur(HWND hwnd) {
-    if (!hwnd) return;
+static bool PeekApplyBlur(HWND hwnd) {
+    if (!hwnd) return false;
     typedef BOOL(WINAPI* Fn)(HWND, LbWinCompAttrData*);
     static Fn fn = nullptr;
     static bool tried = false;
@@ -20138,16 +20279,22 @@ static void PeekApplyBlur(HWND hwnd) {
         HMODULE u = GetModuleHandleW(L"user32.dll");
         if (u) fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(u, "SetWindowCompositionAttribute")));
     }
-    if (!fn) return;
+    if (!fn) return false;
     LbAccentPolicy ap{};
-    ap.AccentState = 3;                 // ACCENT_ENABLE_BLURBEHIND
-    ap.AccentFlags = 0;
-    ap.GradientColor = 0xB4101014;      // darkened blurred backdrop (AABBGGRR)
+    ap.AccentState = 4;                 // ACCENT_ENABLE_ACRYLICBLURBEHIND (blurred, tinted backdrop)
+    ap.AccentFlags = 2;
+    ap.GradientColor = 0xA8101014;      // dark tint over the blurred page behind (AABBGGRR)
     LbWinCompAttrData d{};
     d.Attribute = 19;                   // WCA_ACCENT_POLICY
     d.pData = &ap;
     d.SizeOfData = sizeof(ap);
-    fn(hwnd, &d);
+    BOOL ok = fn(hwnd, &d);
+    if (!ok) {
+        ap.AccentState = 3;             // fallback: plain blur-behind
+        ap.AccentFlags = 0;
+        ok = fn(hwnd, &d);
+    }
+    return ok != FALSE;
 }
 // ===========================================================================
 // Peek link preview: host methods
@@ -20210,7 +20357,7 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
     if (!IsHttpUrlText(url)) return;
     // Same link, same owner, already showing: toggle closed.
     if (peek_state_ == PeekOpen && peek_owner_tab_ == ownerTab && peek_url_ == url) {
-        ClosePeek(true);
+        ClosePeekAnimated(true);
         return;
     }
     if (peek_state_ != PeekClosed) ClosePeek(false, false);
@@ -20270,10 +20417,18 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
                                          0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
         if (peek_dim_hwnd_) {
             SetWindowLongPtrW(peek_dim_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-            peek_dim_applied_ = 110;
-            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, 110, LWA_ALPHA);
-            PeekApplyBlur(peek_dim_hwnd_);
+            // Acrylic blur-behind tints and blurs the page under the Peek at the compositor level;
+            // without it the overlay falls back to a plain translucent black sheet.
+            peek_blur_ok_ = PeekApplyBlur(peek_dim_hwnd_);
+            peek_dim_applied_ = peek_blur_ok_ ? 255 : 110;
+            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_applied_, LWA_ALPHA);
         }
+        // Pixel dissolve overlay: a click-through per-pixel-alpha window stacked above the card and
+        // bar. It hides them with a mosaic of square pixels that breaks apart (show) or closes in
+        // over them (exit), replacing the old scale/fade popup animation.
+        peek_pix_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                                         kPeekClass, L"", WS_POPUP, 0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (peek_pix_hwnd_) SetWindowLongPtrW(peek_pix_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         peek_created_ = true;
         peek_ready_ = false;
         peek_pending_nav_ = url;
@@ -20281,6 +20436,7 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
         if (FAILED(hr)) {
             peek_pending_nav_.clear();
             ClosePeek(false);
+            if (peek_pix_hwnd_) { DestroyWindow(peek_pix_hwnd_); peek_pix_hwnd_ = nullptr; }
             if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
             if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
             peek_created_ = false;
@@ -20300,11 +20456,114 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
     if (hwnd_) SetTimer(hwnd_, kTimerPeekReveal, 120, nullptr);
 }
 
+void App::ClosePeekAnimated(bool restoreFocus) {
+    if (peek_state_ == PeekClosed) return;
+    if (peek_anim_active_ && peek_anim_closing_) {
+        if (restoreFocus) peek_close_restore_focus_ = true;
+        return;
+    }
+    // Fall back to an instant close when the preview windows are not on screen (minimized,
+    // shutting down, controller teardown, ...) so structural closes are never delayed.
+    if (shutting_down_ || !hwnd_ || !peek_ready_ || !peek_hwnd_ || !peek_bar_hwnd_ || !peek_pix_hwnd_ || minimized_ ||
+        !IsWindowVisible(peek_hwnd_) || !IsWindowVisible(peek_bar_hwnd_) || !peek_owner_rc_valid_) {
+        ClosePeek(restoreFocus);
+        return;
+    }
+    KillTimer(hwnd_, kTimerPeekReveal);
+    KillTimer(hwnd_, kTimerPeekAnim);
+    if (!peek_has_geom_) PositionPeek();
+    RECT pr = peek_pix_rc_;
+    if (pr.right <= pr.left || pr.bottom <= pr.top) { ClosePeek(restoreFocus); return; }
+    peek_anim_active_ = true;
+    peek_anim_closing_ = true;
+    peek_close_restore_focus_ = restoreFocus;
+    peek_anim_step_ = 0;
+    peek_anim_frames_ = 12;
+    SetWindowPos(peek_pix_hwnd_, HWND_TOP, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PaintPeekDissolve(0, peek_anim_frames_, true);
+    SetTimer(hwnd_, kTimerPeekAnim, 16, nullptr);
+}
+
+void App::PaintPeekDissolve(int step, int frames, bool closing) {
+    if (!peek_pix_hwnd_ || !IsWindow(peek_pix_hwnd_)) return;
+    RECT rc = peek_pix_rc_;
+    int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
+    if (w <= 0 || h <= 0) return;
+    UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
+    if (!dpi) dpi = 96;
+    int cell = MulDiv(16, dpi, 96);
+    if (cell < 6) cell = 6;
+    // Mosaic colours follow the current theme so the dissolve blends into the Peek card.
+    const UiPalette pal = CurrentPalette();
+    const int r1 = UiClampI(pal.bg1.r, 0, 255), g1 = UiClampI(pal.bg1.g, 0, 255), b1 = UiClampI(pal.bg1.b, 0, 255);
+    const int r2 = UiClampI(pal.bg2.r, 0, 255), g2 = UiClampI(pal.bg2.g, 0, 255), b2 = UiClampI(pal.bg2.b, 0, 255);
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    unsigned char* px = static_cast<unsigned char*>(bits);
+    memset(px, 0, (size_t)w * (size_t)h * 4);
+    const int cols = (w + cell - 1) / cell, rows = (h + cell - 1) / cell;
+    double p = frames > 0 ? (double)step / (double)frames : 1.0;
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    const double diag = (double)(cols + rows > 0 ? cols + rows : 1);
+    for (int cy = 0; cy < rows; ++cy) {
+        for (int cx = 0; cx < cols; ++cx) {
+            // Deterministic per-cell threshold: pseudo-random grain + a diagonal sweep so the
+            // pixels break apart (show) / close in (exit) in a scattered wave across the card.
+            unsigned int hs = (unsigned int)(cx * 374761393u + cy * 668265263u + 0x9E3779B9u);
+            hs = (hs ^ (hs >> 13)) * 1274126177u;
+            hs ^= hs >> 16;
+            const double rnd = (double)(hs & 0xFFFFu) / 65535.0;
+            const double sweep = (double)(cx + cy) / diag;
+            const double th = 0.02 + 0.96 * (0.38 * rnd + 0.62 * sweep);
+            const bool cover = closing ? (p > th) : (p < th);
+            if (!cover) continue;
+            const bool alt = (hs & 0x10000u) != 0;
+            const unsigned char bb = (unsigned char)(alt ? b2 : b1), gg = (unsigned char)(alt ? g2 : g1), rr = (unsigned char)(alt ? r2 : r1);
+            const int x0 = cx * cell, y0 = cy * cell;
+            const int x1 = (x0 + cell < w) ? x0 + cell : w, y1 = (y0 + cell < h) ? y0 + cell : h;
+            for (int y = y0; y < y1; ++y) {
+                unsigned char* row = px + (size_t)y * (size_t)w * 4;
+                for (int x = x0; x < x1; ++x) {
+                    row[x * 4] = bb; row[x * 4 + 1] = gg; row[x * 4 + 2] = rr; row[x * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+    POINT ptDst{rc.left, rc.top};
+    SIZE sz{w, h};
+    POINT ptSrc{0, 0};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(peek_pix_hwnd_, screen, &ptDst, &sz, mem, &ptSrc, 0, &bf, ULW_ALPHA);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+}
+
 void App::ClosePeek(bool restoreFocus, bool unloadContent) {
     if (peek_state_ == PeekClosed) return;
     if (hwnd_) { KillTimer(hwnd_, kTimerPeekReveal); KillTimer(hwnd_, kTimerPeekAnim); }
     peek_anim_active_ = false;
+    peek_anim_closing_ = false;
     peek_anim_step_ = 0;
+    if (peek_pix_hwnd_) ShowWindow(peek_pix_hwnd_, SW_HIDE);
     if (peek_hwnd_) ShowWindow(peek_hwnd_, SW_HIDE);
     if (peek_bar_hwnd_) ShowWindow(peek_bar_hwnd_, SW_HIDE);
     if (peek_dim_hwnd_) ShowWindow(peek_dim_hwnd_, SW_HIDE);
@@ -20349,7 +20608,7 @@ void App::PeekRetry() {
 }
 
 void App::PeekNavigate(const std::wstring& url) {
-    if (peek_state_ == PeekClosed || !peek_webview_ || !IsHttpUrlText(url)) return;
+    if (peek_state_ == PeekClosed || (peek_anim_active_ && peek_anim_closing_) || !peek_webview_ || !IsHttpUrlText(url)) return;
     peek_direct_nav_ = true;
     peek_url_ = url;
     peek_title_.clear();
@@ -20369,6 +20628,7 @@ void App::OnPeekController(HRESULT hr, ICoreWebView2Controller* c) {
         if (peek_bar_controller_) { peek_bar_controller_->Close(); peek_bar_controller_->Release(); peek_bar_controller_ = nullptr; }
         if (peek_bar_webview_) { peek_bar_webview_->Release(); peek_bar_webview_ = nullptr; }
         if (peek_bar_hwnd_) { DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+        if (peek_pix_hwnd_) { DestroyWindow(peek_pix_hwnd_); peek_pix_hwnd_ = nullptr; }
         if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
         if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
         peek_created_ = false;
@@ -20496,6 +20756,12 @@ void App::OnPeekNavDone(ICoreWebView2NavigationCompletedEventArgs* args, ICoreWe
     args->get_IsSuccess(&ok);
     COREWEBVIEW2_WEB_ERROR_STATUS est = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
     args->get_WebErrorStatus(&est);
+    // WebView2 reports HTTP error responses (StackOverflow's 403, any 404/500 page) as a failed
+    // navigation with the UNKNOWN error status even though the server sent a real page. Treat
+    // those as loaded pages so Peek shows what the server returned; real transport failures
+    // (DNS, timeout, refused connection, ...) carry a specific status and keep the error card.
+    if (!ok && est == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return;
+    if (!ok && est == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN) ok = TRUE;
     if (ok) {
         peek_state_ = PeekOpen;
         peek_direct_nav_ = false;
@@ -20546,6 +20812,7 @@ void App::OnPeekTitle(ICoreWebView2* sender) {
 void App::OnPeekMessage(const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     if (msg.empty()) return;
+    if (peek_anim_active_ && peek_anim_closing_) return;
     if (msg == L"peekretry") { PeekRetry(); return; }
     if (StartsWithI(msg, L"peekopen ")) {
         size_t sp2 = msg.rfind(L' ');
@@ -20559,6 +20826,7 @@ void App::OnPeekMessage(const std::wstring& raw) {
 void App::OnPeekBarMessage(const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     if (msg.empty()) return;
+    if (peek_anim_active_ && peek_anim_closing_ && msg != L"peekclose") return;
     if (msg == L"peekbarready") {
         // The bar page is loaded and listening: push the theme and state it missed while loading.
         peek_bar_doc_ready_ = true;
@@ -20566,7 +20834,7 @@ void App::OnPeekBarMessage(const std::wstring& raw) {
         last_peek_theme_json_.clear();
         PushPeekTheme();
         PushPeekBarState();
-    } else if (msg == L"peekclose") ClosePeek(true);
+    } else if (msg == L"peekclose") ClosePeekAnimated(true);
     else if (msg == L"peekexpand") PeekExpand();
     else if (msg == L"peekback") {
         BOOL c = FALSE;
@@ -20637,26 +20905,18 @@ void App::PositionPeek() {
     RECT bar_rc{grp.left, grp.top, grp.right, grp.top + barH};
     RECT card_rc{grp.left, grp.top + barH + gap, grp.right, grp.bottom};
     RECT dim_rc = peek_owner_rc_;
+    RECT pix_rc{bar_rc.left, bar_rc.top, bar_rc.right, card_rc.bottom};
     if (peek_has_geom_ && EqualRect(&card_rc, &peek_last_card_rc_) && EqualRect(&bar_rc, &peek_last_bar_rc_) &&
-        EqualRect(&dim_rc, &peek_last_dim_rc_)) return;
-    if (peek_anim_active_) {
-        double t = (double)peek_anim_step_ / 8.0;
-        if (t > 1.0) t = 1.0;
-        double e = 1.0 - (1.0 - t) * (1.0 - t);
-        double sc = 0.965 + 0.035 * e;
-        auto scale_rc = [&](RECT& r) {
-            int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
-            int nw = (int)(w * sc + 0.5), nh = (int)(h * sc + 0.5);
-            int cx = (int)((r.left + r.right) / 2), cy = (int)((r.top + r.bottom) / 2);
-            r.left = cx - nw / 2; r.right = r.left + nw;
-            r.top = cy - nh / 2; r.bottom = r.top + nh;
-        };
-        scale_rc(bar_rc);
-        scale_rc(card_rc);
-        peek_dim_alpha_ = 20 + (int)(90 * e + 0.5);
-    } else {
-        peek_dim_alpha_ = 110;
+        EqualRect(&dim_rc, &peek_last_dim_rc_)) {
+        if (peek_anim_active_ && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_)) {
+            SetWindowPos(peek_pix_hwnd_, HWND_TOP, pix_rc.left, pix_rc.top, pix_rc.right - pix_rc.left, pix_rc.bottom - pix_rc.top, SWP_NOACTIVATE);
+        }
+        return;
     }
+    // The pixel dissolve replaces the old popup scale/fade: the card and bar keep their final
+    // geometry the whole time and the mosaic overlay handles the show/exit transition.
+    peek_pix_rc_ = pix_rc;
+    peek_dim_alpha_ = peek_blur_ok_ ? 255 : 110;
     if (peek_dim_hwnd_ && peek_dim_alpha_ != peek_dim_applied_) {
         SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_alpha_, LWA_ALPHA);
         peek_dim_applied_ = peek_dim_alpha_;
@@ -20677,6 +20937,9 @@ void App::PositionPeek() {
         int brad = MulDiv(10, dpi, 96);
         HRGN brgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, brad, brad);
         if (brgn && !SetWindowRgn(peek_bar_hwnd_, brgn, FALSE)) DeleteObject(brgn);
+    }
+    if (peek_pix_hwnd_ && peek_anim_active_ && IsWindowVisible(peek_pix_hwnd_)) {
+        SetWindowPos(peek_pix_hwnd_, HWND_TOP, pix_rc.left, pix_rc.top, pix_rc.right - pix_rc.left, pix_rc.bottom - pix_rc.top, SWP_NOACTIVATE);
     }
     if (peek_controller_) {
         RECT b{0, 0, card_rc.right - card_rc.left, card_rc.bottom - card_rc.top};
@@ -20701,6 +20964,9 @@ void App::ShowPeekWindows() {
     if (peek_dim_hwnd_) SetWindowPos(peek_dim_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (peek_hwnd_) SetWindowPos(peek_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (peek_bar_hwnd_ && peek_bar_ready_) SetWindowPos(peek_bar_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // The dissolve overlay sits above the bar and card while it is animating.
+    if (peek_anim_active_ && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_))
+        SetWindowPos(peek_pix_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (peek_controller_) peek_controller_->put_IsVisible(TRUE);
 }
 
@@ -25882,14 +26148,18 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     if (id == -15 || id == -16) {
         // Peek card (-15) and bar (-16): Escape closes the preview; Back (Alt+Left / mouse back /
         // browser back key) navigates inside the preview, or closes it when there is no history.
+        if (peek_anim_active_ && peek_anim_closing_) {
+            if (vk == VK_ESCAPE) args->put_Handled(TRUE);
+            return;
+        }
         if (vk == VK_ESCAPE) {
-            ClosePeek(true);
+            ClosePeekAnimated(true);
             args->put_Handled(TRUE);
         } else if (id == -15 && (vk == VK_BROWSER_BACK || ((GetKeyState(VK_MENU) & 0x8000) != 0 && vk == VK_LEFT))) {
             BOOL can = FALSE;
             if (peek_webview_) peek_webview_->get_CanGoBack(&can);
             if (can && peek_webview_) peek_webview_->GoBack();
-            else if (!peek_direct_nav_) ClosePeek(true);
+            else if (!peek_direct_nav_) ClosePeekAnimated(true);
             args->put_Handled(TRUE);
         }
         return;
@@ -25905,7 +26175,7 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     // Escape in the page while a Peek preview is open closes the preview first.
     if (id > 0 && peek_state_ != PeekClosed && vk == VK_ESCAPE) {
-        ClosePeek(true);
+        ClosePeekAnimated(true);
         args->put_Handled(TRUE);
         return;
     }
@@ -27091,15 +27361,18 @@ LRESULT CALLBACK PeekWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HDC dc = BeginPaint(hwnd, &ps);
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                HBRUSH br = CreateSolidBrush(RGB(0, 0, 0));
-                if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
+                if (!app->peek_blur_ok_) {
+                    // Fallback when the acrylic backdrop is unavailable: translucent black sheet.
+                    HBRUSH br = CreateSolidBrush(RGB(0, 0, 0));
+                    if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
+                }
                 EndPaint(hwnd, &ps);
                 return 0;
             }
             break;
         }
         case WM_CLOSE:
-            if (app) app->ClosePeek(true);
+            if (app) app->ClosePeekAnimated(true);
             return 0;
         case WM_DPICHANGED:
             if (app && app->peek_state_ != App::PeekClosed) app->PositionPeek();
@@ -27108,7 +27381,7 @@ LRESULT CALLBACK PeekWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN:
             // Clicking the dimmed page area closes the preview and swallows the click.
             if (app && hwnd == app->peek_dim_hwnd_) {
-                app->ClosePeek(true);
+                app->ClosePeekAnimated(true);
                 return 0;
             }
             break;
@@ -27555,30 +27828,55 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == kTimerPeekReveal) {
                 KillTimer(hwnd, kTimerPeekReveal);
-                if (app && app->peek_state_ != App::PeekClosed && app->peek_ready_) {
+                if (app && app->peek_state_ != App::PeekClosed && app->peek_ready_ && !(app->peek_anim_active_ && app->peek_anim_closing_)) {
                     app->peek_anim_active_ = true;
+                    app->peek_anim_closing_ = false;
                     app->peek_anim_step_ = 0;
+                    app->peek_anim_frames_ = 12;
                     app->peek_has_geom_ = false;
                     app->PositionPeek();
                     app->ShowPeekWindows();
                     if (app->peek_controller_) app->peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-                    SetTimer(hwnd, kTimerPeekAnim, 15, nullptr);
+                    // Pixel dissolve-in: start fully covered by the mosaic, then let it break away.
+                    if (app->peek_pix_hwnd_) {
+                        RECT pr = app->peek_pix_rc_;
+                        if (pr.right > pr.left && pr.bottom > pr.top) {
+                            SetWindowPos(app->peek_pix_hwnd_, HWND_TOP, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top,
+                                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            app->PaintPeekDissolve(0, app->peek_anim_frames_, false);
+                        }
+                    }
+                    SetTimer(hwnd, kTimerPeekAnim, 16, nullptr);
                 }
                 return 0;
             }
             if (wp == kTimerPeekAnim) {
                 if (!app || app->peek_state_ == App::PeekClosed) {
                     KillTimer(hwnd, kTimerPeekAnim);
-                    if (app) app->peek_anim_active_ = false;
+                    if (app) {
+                        app->peek_anim_active_ = false;
+                        app->peek_anim_closing_ = false;
+                        if (app->peek_pix_hwnd_) ShowWindow(app->peek_pix_hwnd_, SW_HIDE);
+                    }
                     return 0;
                 }
                 app->peek_anim_step_++;
-                if (app->peek_anim_step_ >= 8) {
+                if (app->peek_anim_step_ >= app->peek_anim_frames_) {
                     KillTimer(hwnd, kTimerPeekAnim);
-                    app->peek_anim_active_ = false;
+                    if (app->peek_anim_closing_) {
+                        bool rf = app->peek_close_restore_focus_;
+                        app->peek_anim_closing_ = false;
+                        app->peek_anim_active_ = false;
+                        if (app->peek_pix_hwnd_) ShowWindow(app->peek_pix_hwnd_, SW_HIDE);
+                        app->ClosePeek(rf);
+                    } else {
+                        app->peek_anim_active_ = false;
+                        if (app->peek_pix_hwnd_) ShowWindow(app->peek_pix_hwnd_, SW_HIDE);
+                        if (app->peek_controller_) app->peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                    return 0;
                 }
-                app->peek_has_geom_ = false;
-                app->PositionPeek();
+                app->PaintPeekDissolve(app->peek_anim_step_, app->peek_anim_frames_, app->peek_anim_closing_);
                 return 0;
             }
             if (wp == kTimerReveal) {
