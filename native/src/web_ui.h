@@ -441,10 +441,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -527,7 +528,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -537,7 +541,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var hole={x:+(s.hole_x)||0,y:+(s.hole_y)||0,w:+(s.hole_w)||0,h:+(s.hole_h)||0,r:+(s.hole_r)||0,tx:+(s.tint_x)||0,ty:+(s.tint_y)||0,tw:+(s.tint_w)||0,th:+(s.tint_h)||0};
   if(!(hole.w>0&&hole.h>0)){hole.w=0;hole.h=0;}
@@ -1868,10 +1871,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -1954,7 +1958,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -1964,7 +1971,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var LB_WALL_BRIGHT=0.55;
   if(wall.on&&wall.lum!=null&&wall.lum>=LB_WALL_BRIGHT) dark=false;
@@ -3711,10 +3717,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -3797,7 +3804,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -3807,7 +3817,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var LB_WALL_BRIGHT=0.55;
   if(wall.on&&wall.lum!=null&&wall.lum>=LB_WALL_BRIGHT) dark=false;
@@ -6041,10 +6050,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -6127,7 +6137,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -6137,7 +6150,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var LB_WALL_BRIGHT=0.55;
   if(wall.on&&wall.lum!=null&&wall.lum>=LB_WALL_BRIGHT) dark=false;
@@ -6894,10 +6906,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -6980,7 +6993,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -6990,7 +7006,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var LB_WALL_BRIGHT=0.55;
   if(wall.on&&wall.lum!=null&&wall.lum>=LB_WALL_BRIGHT) dark=false;
@@ -7755,10 +7770,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -7841,7 +7857,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -7851,7 +7870,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var LB_WALL_BRIGHT=0.55;
   if(wall.on&&wall.lum!=null&&wall.lum>=LB_WALL_BRIGHT) dark=false;
@@ -9155,10 +9173,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -9241,7 +9260,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -9251,7 +9273,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
   var LB_WALL_BRIGHT=0.55;
   if(wall.on&&wall.lum!=null&&wall.lum>=LB_WALL_BRIGHT) dark=false;

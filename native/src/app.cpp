@@ -121,6 +121,7 @@ const int kTimerMusic = 28;                    // background music watchdog: adv
 const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
 const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
 const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
+const int kTimerPeekHist = 33;                 // Peek preview: re-read Back/Forward once the fresh page's history has been reset
 const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -873,10 +874,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -944,7 +946,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -954,7 +959,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
   var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
@@ -1559,10 +1563,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -1630,7 +1635,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -1640,7 +1648,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
   var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
@@ -2233,10 +2240,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -2304,7 +2312,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -2314,7 +2325,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
   var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
@@ -2878,10 +2888,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -2949,7 +2960,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -2959,7 +2973,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
   var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
@@ -3492,10 +3505,11 @@ function lbWallResolve(s){
   var curRaw=String(s.wallpaper_cur||'');
   var cur=curRaw;
   var idx=active.indexOf(cur);
-  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
-  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
-  // old theme behind instead of returning to the default colours.
-  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
   if(idx<0){
     if(stalePic){cur='';idx=-1;}
     else if(active.length>0){cur=active[0];idx=0;}
@@ -3563,7 +3577,10 @@ function lbPaletteAppearance(s,incognito,sysLight,p){
 }
 function lbResolveAppearance(settings,incognito,sysLight){
   var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
@@ -3573,7 +3590,6 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
-  var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
   var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
@@ -6023,6 +6039,8 @@ public:
     bool peek_anim_active_ = false;                // pixel dissolve-in (show) / dissolve-out (close) running
     bool peek_anim_closing_ = false;               // dissolve-out phase: close for real when it finishes
     bool peek_close_restore_focus_ = false;        // focus hand-back requested by the animated close
+    bool peek_fresh_nav_ = false;                  // first page of a fresh preview load is still to complete
+    bool peek_hist_reset_pending_ = false;         // dropping the old about:blank history entry; Back/Forward stay off until done
     int peek_anim_step_ = 0;
     int peek_anim_frames_ = 12;
     int peek_dim_alpha_ = 110;                     // current dim overlay alpha
@@ -14882,11 +14900,10 @@ std::wstring App::CurrentWallToken() const {
     // Picture mode: the picture has to still be part of the library. Removing the picture (or the
     // whole list) leaves its old token in wallpaper_cur; reporting that stale token kept the theme
     // palette alive from a deleted file and blocked the return to the default dark-grey theme.
-    if (wcur.rfind(L"img:", 0) == 0) {
-        std::vector<std::wstring> lib;
-        WallTokens(settings_.wallpaper_list, &lib);
-        if (std::find(lib.begin(), lib.end(), wcur) == lib.end()) return L"";
-    }
+    // This applies to every kind of token (imported picture, solid colour, anything else).
+    std::vector<std::wstring> lib;
+    WallTokens(settings_.wallpaper_list, &lib);
+    if (wcur.empty() || std::find(lib.begin(), lib.end(), wcur) == lib.end()) return L"";
     return wcur;
 }
 
@@ -14921,7 +14938,10 @@ static UiRgb UiFromColorRef(COLORREF c) { return UiRgb{(int)GetRValue(c), (int)G
 // True when the wallpaper palette should drive the interface right now. Windows high contrast
 // always wins over the wallpaper theme.
 bool App::ThemeActive() const {
-    return settings_.wallpaper_theme && theme_pal_ready_ && !theme_token_.empty() && theme_pal_.valid && !lbtheme::HighContrastActive();
+    // The palette must belong to the wallpaper that is showing now: with no picture (or in None
+    // mode) a leftover palette is never applied, so the browser returns to the dark-grey default.
+    return settings_.wallpaper_theme && theme_pal_ready_ && !theme_token_.empty() && theme_pal_.valid &&
+           !lbtheme::HighContrastActive() && CurrentWallToken() == theme_token_;
 }
 
 // Ask the worker for the palette of the wallpaper that is showing now. Only one job runs at a
@@ -20473,6 +20493,11 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
     last_peek_bar_json_.clear();
     last_peek_theme_json_.clear();
     peek_state_ = PeekLoading;
+    // A fresh preview starts with no Back/Forward history of its own: both buttons stay off until
+    // the first page has loaded and the old history behind it has been dropped (see OnPeekNavDone).
+    peek_fresh_nav_ = true;
+    peek_hist_reset_pending_ = true;
+    if (hwnd_) SetTimer(hwnd_, kTimerPeekHist, 2500, nullptr);
     if (!PeekOwnerRect(peek_owner_tab_, peek_owner_rc_)) {
         peek_owner_tab_ = 0;
         peek_url_.clear();
@@ -20661,7 +20686,7 @@ void App::PaintPeekDissolve(int step, int frames, bool closing) {
 
 void App::ClosePeek(bool restoreFocus, bool unloadContent) {
     if (peek_state_ == PeekClosed) return;
-    if (hwnd_) { KillTimer(hwnd_, kTimerPeekReveal); KillTimer(hwnd_, kTimerPeekAnim); }
+    if (hwnd_) { KillTimer(hwnd_, kTimerPeekReveal); KillTimer(hwnd_, kTimerPeekAnim); KillTimer(hwnd_, kTimerPeekHist); }
     peek_anim_active_ = false;
     peek_anim_closing_ = false;
     peek_anim_step_ = 0;
@@ -20680,6 +20705,8 @@ void App::ClosePeek(bool restoreFocus, bool unloadContent) {
     peek_last_error_.clear();
     peek_container_.clear();
     peek_direct_nav_ = false;
+    peek_fresh_nav_ = false;
+    peek_hist_reset_pending_ = false;
     peek_pending_nav_.clear();
     peek_owner_rc_valid_ = false;
     peek_has_geom_ = false;
@@ -20704,6 +20731,9 @@ void App::PeekRetry() {
     peek_title_.clear();
     peek_last_error_.clear();
     peek_direct_nav_ = false;
+    peek_fresh_nav_ = true;
+    peek_hist_reset_pending_ = true;
+    if (hwnd_) SetTimer(hwnd_, kTimerPeekHist, 2500, nullptr);
     PushPeekBarState();
     peek_webview_->Navigate(peek_url_.c_str());
     ScheduleState();
@@ -20867,6 +20897,18 @@ void App::OnPeekNavDone(ICoreWebView2NavigationCompletedEventArgs* args, ICoreWe
     // (DNS, timeout, refused connection, ...) carry a specific status and keep the error card.
     if (!ok && est == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return;
     if (!ok && est == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN) ok = TRUE;
+    if (peek_fresh_nav_) {
+        peek_fresh_nav_ = false;
+        // A fresh preview loads on top of whatever the hidden card showed before (usually the
+        // about:blank unloaded when the previous preview closed). Drop everything behind this first
+        // page so Back/Forward only walk pages visited inside this preview: Back stays disabled
+        // until something is opened from the preview, and can never land on a blank page.
+        if (peek_webview_) {
+            peek_hist_reset_pending_ = true;
+            peek_webview_->CallDevToolsProtocolMethod(L"Page.resetNavigationHistory", L"{}", nullptr);
+            if (hwnd_) SetTimer(hwnd_, kTimerPeekHist, 240, nullptr);
+        }
+    }
     if (ok) {
         peek_state_ = PeekOpen;
         peek_direct_nav_ = false;
@@ -20943,7 +20985,7 @@ void App::OnPeekBarMessage(const std::wstring& raw) {
     else if (msg == L"peekexpand") PeekExpand();
     else if (msg == L"peekback") {
         BOOL c = FALSE;
-        if (peek_webview_ && peek_state_ != PeekClosed && SUCCEEDED(peek_webview_->get_CanGoBack(&c)) && c) peek_webview_->GoBack();
+        if (peek_webview_ && peek_state_ != PeekClosed && !peek_hist_reset_pending_ && SUCCEEDED(peek_webview_->get_CanGoBack(&c)) && c) peek_webview_->GoBack();
     } else if (msg == L"peekfwd") {
         BOOL c = FALSE;
         if (peek_webview_ && peek_state_ != PeekClosed && SUCCEEDED(peek_webview_->get_CanGoForward(&c)) && c) peek_webview_->GoForward();
@@ -20954,7 +20996,7 @@ void App::PushPeekBarState() {
     if (!peek_bar_webview_ || !peek_bar_ready_ || !peek_bar_doc_ready_ || peek_state_ == PeekClosed) return;
     const wchar_t* st = peek_state_ == PeekLoading ? L"loading" : (peek_state_ == PeekOpen ? L"open" : L"failed");
     bool canB = false, canF = false;
-    if (peek_webview_) {
+    if (peek_webview_ && !peek_hist_reset_pending_) {
         BOOL b = FALSE, f = FALSE;
         if (SUCCEEDED(peek_webview_->get_CanGoBack(&b))) canB = b != FALSE;
         if (SUCCEEDED(peek_webview_->get_CanGoForward(&f))) canF = f != FALSE;
@@ -28001,6 +28043,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kTimerPeekHist) {
+                KillTimer(hwnd, kTimerPeekHist);
+                if (app) {
+                    app->peek_hist_reset_pending_ = false;
+                    app->PushPeekBarState();
+                }
+                return 0;
+            }
             if (wp == kTimerRestoreFocus) {
                 KillTimer(hwnd, kTimerRestoreFocus);
                 if (!app || !app->restore_focus_pending_) return 0;
