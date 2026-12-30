@@ -120,6 +120,7 @@ const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame
 const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
 const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
 const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
+const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
 const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -869,14 +870,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -938,6 +947,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -962,12 +975,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -1548,14 +1556,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -1617,6 +1633,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -1641,12 +1661,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -2215,14 +2230,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -2284,6 +2307,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -2308,12 +2335,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -2853,14 +2875,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -2922,6 +2952,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -2946,12 +2980,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -3460,14 +3489,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -3529,6 +3566,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -3553,12 +3594,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -4517,6 +4553,9 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
     UiRgb c1{}, acRaw{};
     if (!UiParseColor(c1s, &c1)) UiParseColor(L"#202020", &c1);
     if (!UiParseColor(acs, &acRaw)) UiParseColor(L"#7DB7FF", &acRaw);
+    // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings: treat it as the
+    // current dark-grey default so removing the wallpaper returns to the default theme.
+    if (UiHex(c1) == L"#120D0A" && UiHex(acRaw) == L"#FFB694") { c1 = UiRgb{32, 32, 32}; acRaw = UiRgb{125, 183, 255}; }
     const UiRgb WHITE{255, 255, 255}, BLACK{0, 0, 0};
     UiPalette o;
     o.profile = incognito ? L"inc" : L"ui";
@@ -4525,7 +4564,6 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
     bool dark = true;
     o.dark = dark;
     o.mode = dark ? L"dark" : L"light";
-    bool legacy = false;
     if (dark) {
         UiHsl d1 = UiRgbToHsl(c1);
         UiRgb c2 = UiHslToRgb(d1.h, std::min(d1.s, 0.62), UiClampD(d1.l + 0.14, 0.05, 0.42));
@@ -4536,14 +4574,7 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
         o.active = UiMix(c1, c2, 0.82);
         o.panel = UiMix(c1, c2, 0.58);
         bool lightSurf = UiRelLum(o.cardBase) > 0.40;
-        // Shipped Cosmos default keeps the original warm token values (verified look) instead of derived blends.
-        if (UiHex(c1) == L"#120D0A" && UiHex(acRaw) == L"#FFB694") {
-            legacy = true;
-            o.cardBase = UiRgb{37, 30, 27}; o.hover = UiRgb{47, 41, 37}; o.active = UiRgb{58, 51, 47}; o.panel = UiRgb{32, 26, 23};
-            o.text = UiRgb{237, 224, 218}; o.muted = UiRgb{218, 194, 184}; o.dim = UiRgb{162, 140, 131}; o.dim2 = UiRgb{138, 118, 108};
-            o.accent = UiRgb{255, 182, 148}; o.ok = UiRgb{99, 230, 160}; o.danger = UiRgb{255, 180, 171};
-            o.shadow = L"rgba(0,0,0,.48)";
-        } else if (!lightSurf) {
+        if (!lightSurf) {
             UiRgb t0 = UiMix(c2, WHITE, 0.90);
             o.text = UiMix(t0, acRaw, 0.06);
             o.muted = UiMix(o.text, o.cardBase, 0.22);
@@ -4557,12 +4588,10 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
             o.dim2 = UiMix(o.text, o.cardBase, 0.60);
             o.accent = UiEnsureContrast(acRaw, o.cardBase, 4.6, false);
         }
-        o.line = legacy ? UiRgb{84, 67, 60} : UiMix(o.cardBase, o.text, 0.22);
-        if (!legacy) {
-            o.ok = UiRgb{99, 230, 160};
-            o.danger = UiRgb{255, 180, 171};
-            o.shadow = L"rgba(0,0,0,.48)";
-        }
+        o.line = UiMix(o.cardBase, o.text, 0.22);
+        o.ok = UiRgb{99, 230, 160};
+        o.danger = UiRgb{255, 180, 171};
+        o.shadow = L"rgba(0,0,0,.48)";
     } else {
         UiHsl l1 = UiRgbToHsl(c1);
         double sat1 = std::min(l1.s, 0.55);
@@ -4584,19 +4613,15 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
         o.shadow = L"rgba(60,30,10,.16)";
     }
     bool surfaceDark = dark ? (UiRelLum(o.cardBase) <= 0.40) : false;
-    if (legacy) {
-        o.accent2 = UiRgb{208, 123, 81}; o.accentHi = o.accent; o.ink = UiRgb{87, 31, 0}; o.accentSoft = UiRgb{247, 221, 211};
+    if (surfaceDark) {
+        UiRgb deep = UiMix(o.accent, UiInkFor(o.accent), 0.34);
+        o.accent2 = UiEnsureContrast(deep, o.cardBase, 3.2, true);
     } else {
-        if (surfaceDark) {
-            UiRgb deep = UiMix(o.accent, UiInkFor(o.accent), 0.34);
-            o.accent2 = UiEnsureContrast(deep, o.cardBase, 3.2, true);
-        } else {
-            o.accent2 = UiEnsureContrast(UiMix(o.accent, BLACK, 0.28), o.cardBase, 5.0, false);
-        }
-        o.accentHi = o.accent;
-        o.ink = UiInkFor(o.accent);
-        o.accentSoft = UiMix(o.accent, o.cardBase, 0.80);
+        o.accent2 = UiEnsureContrast(UiMix(o.accent, BLACK, 0.28), o.cardBase, 5.0, false);
     }
+    o.accentHi = o.accent;
+    o.ink = UiInkFor(o.accent);
+    o.accentSoft = UiMix(o.accent, o.cardBase, 0.80);
     o.cardA = 1; o.hoverA = 1; o.activeA = 1; o.lineA = 0.42; o.barA = 1; o.bg2A = 1; o.panelA = 1; o.blur = 0; o.sat = 1;
     o.dur = (o.anim == L"fast") ? L".08s" : L".26s";
     o.durMed = (o.anim == L"fast") ? L".06s" : L".16s";
@@ -5895,6 +5920,8 @@ public:
     bool menu_visible_ = false;
     bool submenu_visible_ = false;
     bool minimized_ = false;
+    bool restore_focus_pending_ = false;   // hand keyboard focus back to the page after returning from minimize
+    int restore_focus_tries_ = 0;          // retries done by kTimerRestoreFocus
     bool menu_pending_show_ = false;
     bool submenu_pending_show_ = false;
     bool tabctx_mode_ = false;
@@ -5981,7 +6008,8 @@ public:
     int peek_owner_tab_ = 0;
     std::wstring peek_url_, peek_title_, peek_last_error_, peek_container_;
     HWND peek_hwnd_ = nullptr, peek_bar_hwnd_ = nullptr, peek_dim_hwnd_ = nullptr, peek_pix_hwnd_ = nullptr;
-    bool peek_blur_ok_ = false;                   // acrylic backdrop active on the dim overlay
+    bool peek_backdrop_ok_ = false;               // blurred page capture active on the dim overlay
+    std::vector<unsigned char> peek_backdrop_bgra_; // top-down 32-bit BGRX blurred+tinted page capture
     ICoreWebView2Controller* peek_controller_ = nullptr;
     ICoreWebView2Controller* peek_bar_controller_ = nullptr;
     ICoreWebView2* peek_webview_ = nullptr;
@@ -6995,6 +7023,8 @@ public:
     void StepZoom(int direction);         // delegates to zoom_mgr_.StepZoom
     void Layout();
     void FocusActiveContent();
+    void RestoreFocusAfterMinimize();
+    void HandoffFocusAfterRestore();
     void FocusAddressUi();
     void OpenFloatingSearch();
     void CloseFloatingSearch(bool focus_content);
@@ -14845,7 +14875,17 @@ std::wstring App::CurrentWallToken() const {
         // In slideshow mode the picture shown is the current entry of the album playlist.
         std::vector<std::wstring> pl;
         WallPlaylistTokens(settings_.wallpaper_slideshow, settings_.wallpaper_list, &pl);
-        if (!pl.empty() && std::find(pl.begin(), pl.end(), wcur) == pl.end()) wcur = pl[0];
+        if (pl.empty()) return L"";
+        if (std::find(pl.begin(), pl.end(), wcur) == pl.end()) wcur = pl[0];
+        return wcur;
+    }
+    // Picture mode: the picture has to still be part of the library. Removing the picture (or the
+    // whole list) leaves its old token in wallpaper_cur; reporting that stale token kept the theme
+    // palette alive from a deleted file and blocked the return to the default dark-grey theme.
+    if (wcur.rfind(L"img:", 0) == 0) {
+        std::vector<std::wstring> lib;
+        WallTokens(settings_.wallpaper_list, &lib);
+        if (std::find(lib.begin(), lib.end(), wcur) == lib.end()) return L"";
     }
     return wcur;
 }
@@ -20266,35 +20306,97 @@ static std::wstring PeekErrorPage(const UiPalette& p, const std::wstring& url, c
 }
 
 
-// Blurred, dark backdrop behind the Peek card (DWM accent blur-behind; no-op on builds without it).
-struct LbAccentPolicy { DWORD AccentState; DWORD AccentFlags; DWORD GradientColor; DWORD AnimationId; };
-struct LbWinCompAttrData { DWORD Attribute; PVOID pData; SIZE_T SizeOfData; };
-static bool PeekApplyBlur(HWND hwnd) {
-    if (!hwnd) return false;
-    typedef BOOL(WINAPI* Fn)(HWND, LbWinCompAttrData*);
-    static Fn fn = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        HMODULE u = GetModuleHandleW(L"user32.dll");
-        if (u) fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(u, "SetWindowCompositionAttribute")));
+// Blurred, dark backdrop behind the Peek card. DWM acrylic is not usable everywhere (with Windows
+// transparency effects turned off it renders as a flat opaque tint, not a blur), so the page
+// behind Peek is captured straight from the screen, box-blurred, darkened and handed to the dim
+// window as a premultiplied bitmap via UpdateLayeredWindow. That gives a real frosted backdrop on
+// every machine, independent of DWM accent support.
+static bool PeekBuildBackdrop(std::vector<unsigned char>& out, const RECT& rc) {
+    out.clear();
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w < 8 || h < 8 || w > 8192 || h > 8192) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;         // top-down rows, same order as the screen
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return false;
     }
-    if (!fn) return false;
-    LbAccentPolicy ap{};
-    ap.AccentState = 4;                 // ACCENT_ENABLE_ACRYLICBLURBEHIND (blurred, tinted backdrop)
-    ap.AccentFlags = 2;
-    ap.GradientColor = 0xA8101014;      // dark tint over the blurred page behind (AABBGGRR)
-    LbWinCompAttrData d{};
-    d.Attribute = 19;                   // WCA_ACCENT_POLICY
-    d.pData = &ap;
-    d.SizeOfData = sizeof(ap);
-    BOOL ok = fn(hwnd, &d);
-    if (!ok) {
-        ap.AccentState = 3;             // fallback: plain blur-behind
-        ap.AccentFlags = 0;
-        ok = fn(hwnd, &d);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BOOL got = BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
+    GdiFlush();
+
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const unsigned char* px = static_cast<const unsigned char*>(bits);
+    std::vector<float> cr(n), cg(n), cb(n), tmp(static_cast<size_t>(w > h ? w : h));
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        cb[i] = px[i * 4 + 0];
+        cg[i] = px[i * 4 + 1];
+        cr[i] = px[i * 4 + 2];
+        if (px[i * 4 + 0] | px[i * 4 + 1] | px[i * 4 + 2]) any = true;
     }
-    return ok != FALSE;
+    if (got && any) {
+        // Two box-blur passes (horizontal + vertical each) over a radius that scales with the pane.
+        int rad = std::min(w, h) / 40;
+        if (rad < 5) rad = 5;
+        if (rad > 22) rad = 22;
+        const int win = 2 * rad + 1;
+        auto blurH = [&](std::vector<float>& a) {
+            for (int y = 0; y < h; ++y) {
+                float* row = &a[static_cast<size_t>(y) * w];
+                double sum = 0.0;               // fresh sliding window for every row
+                for (int x = -rad; x <= rad; ++x) sum += row[std::min(w - 1, std::max(0, x))];
+                for (int x = 0; x < w; ++x) {
+                    tmp[x] = static_cast<float>(sum / win);
+                    sum += row[std::min(w - 1, x + rad + 1)] - row[std::max(0, x - rad)];
+                }
+                for (int x = 0; x < w; ++x) row[x] = tmp[x];
+            }
+        };
+        auto blurV = [&](std::vector<float>& a) {
+            for (int x = 0; x < w; ++x) {
+                double sum = 0.0;               // fresh sliding window for every column
+                for (int y = -rad; y <= rad; ++y) sum += a[static_cast<size_t>(std::min(h - 1, std::max(0, y))) * w + x];
+                for (int y = 0; y < h; ++y) {
+                    tmp[y] = static_cast<float>(sum / win);
+                    sum += a[static_cast<size_t>(std::min(h - 1, y + rad + 1)) * w + x] -
+                           a[static_cast<size_t>(std::max(0, y - rad)) * w + x];
+                }
+                for (int y = 0; y < h; ++y) a[static_cast<size_t>(y) * w + x] = tmp[y];
+            }
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            blurH(cr); blurH(cg); blurH(cb);
+            blurV(cr); blurV(cg); blurV(cb);
+        }
+        // Dark, slightly cool tint over the blurred page so the card and its text stay readable.
+        const float keep = 0.50f, tintR = 5.0f, tintG = 5.5f, tintB = 8.0f;
+        out.resize(n * 4);
+        for (size_t i = 0; i < n; ++i) {
+            out[i * 4 + 0] = static_cast<unsigned char>(std::min(255.0f, cb[i] * keep + tintB) + 0.5f); // B
+            out[i * 4 + 1] = static_cast<unsigned char>(std::min(255.0f, cg[i] * keep + tintG) + 0.5f); // G
+            out[i * 4 + 2] = static_cast<unsigned char>(std::min(255.0f, cr[i] * keep + tintR) + 0.5f); // R
+            out[i * 4 + 3] = 0;                                                                        // X (BI_RGB)
+        }
+    }
+
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    return got && any;
 }
 // ===========================================================================
 // Peek link preview: host methods
@@ -20413,15 +20515,15 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
         }
         SetWindowLongPtrW(peek_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         ApplyPopupRoundCorners(peek_hwnd_);
+        // Layered with LWA_ALPHA at full opacity: WM_PAINT fills it with the blurred+tinted page
+        // capture (drawn opaque) when available, or with black at 110 alpha if the capture failed.
         peek_dim_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, kPeekClass, L"", WS_POPUP,
                                          0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
         if (peek_dim_hwnd_) {
             SetWindowLongPtrW(peek_dim_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-            // Acrylic blur-behind tints and blurs the page under the Peek at the compositor level;
-            // without it the overlay falls back to a plain translucent black sheet.
-            peek_blur_ok_ = PeekApplyBlur(peek_dim_hwnd_);
-            peek_dim_applied_ = peek_blur_ok_ ? 255 : 110;
-            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_applied_, LWA_ALPHA);
+            peek_backdrop_ok_ = false;
+            peek_dim_applied_ = 255;
+            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, 255, LWA_ALPHA);
         }
         // Pixel dissolve overlay: a click-through per-pixel-alpha window stacked above the card and
         // bar. It hides them with a mosaic of square pixels that breaks apart (show) or closes in
@@ -20737,6 +20839,9 @@ void App::OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c) {
     peek_bar_doc_ready_ = false;
     last_peek_bar_json_.clear();
     last_peek_theme_json_.clear();
+    // Unlike the card, a controller created for the small bar HWND does not come up visible on its
+    // own (its WebView2 child windows stay hidden), so the bar rendered blank. Show it explicitly.
+    c->put_IsVisible(TRUE);
     PositionPeek();
     if (!peek_bar_url_.empty()) peek_bar_webview_->Navigate(peek_bar_url_.c_str());
 }
@@ -20916,13 +21021,33 @@ void App::PositionPeek() {
     // The pixel dissolve replaces the old popup scale/fade: the card and bar keep their final
     // geometry the whole time and the mosaic overlay handles the show/exit transition.
     peek_pix_rc_ = pix_rc;
-    peek_dim_alpha_ = peek_blur_ok_ ? 255 : 110;
-    if (peek_dim_hwnd_ && peek_dim_alpha_ != peek_dim_applied_) {
-        SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_alpha_, LWA_ALPHA);
-        peek_dim_applied_ = peek_dim_alpha_;
+    // If Peek is already on screen (window resized / split changed), take its windows off screen
+    // first so the backdrop capture below sees only the page behind them, not the old popup.
+    const bool had_visible = peek_dim_hwnd_ && IsWindowVisible(peek_dim_hwnd_);
+    const bool had_pix_visible = had_visible && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_);
+    if (had_visible) {
+        if (had_pix_visible) ShowWindow(peek_pix_hwnd_, SW_HIDE);
+        if (peek_bar_hwnd_ && IsWindowVisible(peek_bar_hwnd_)) ShowWindow(peek_bar_hwnd_, SW_HIDE);
+        if (peek_hwnd_ && IsWindowVisible(peek_hwnd_)) ShowWindow(peek_hwnd_, SW_HIDE);
+        ShowWindow(peek_dim_hwnd_, SW_HIDE);
+        typedef HRESULT(WINAPI* DwmFlushFn)();
+        static DwmFlushFn flush = []() -> DwmFlushFn {
+            HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+            return dwm ? reinterpret_cast<DwmFlushFn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmFlush"))) : nullptr;
+        }();
+        if (flush) flush();                         // wait for the compositor to apply the hides
+    }
+    if (peek_dim_hwnd_) {
+        peek_backdrop_ok_ = PeekBuildBackdrop(peek_backdrop_bgra_, dim_rc);
+        peek_dim_alpha_ = peek_backdrop_ok_ ? 255 : 110;
+        if (peek_dim_alpha_ != peek_dim_applied_) {
+            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_alpha_, LWA_ALPHA);
+            peek_dim_applied_ = peek_dim_alpha_;
+        }
     }
     if (peek_dim_hwnd_) {
         SetWindowPos(peek_dim_hwnd_, HWND_TOP, dim_rc.left, dim_rc.top, dim_rc.right - dim_rc.left, dim_rc.bottom - dim_rc.top, SWP_NOACTIVATE);
+        InvalidateRect(peek_dim_hwnd_, nullptr, FALSE); // repaint with the fresh blurred capture
     }
     if (peek_hwnd_) {
         int cw = (int)(card_rc.right - card_rc.left), ch = (int)(card_rc.bottom - card_rc.top);
@@ -20953,6 +21078,15 @@ void App::PositionPeek() {
     peek_last_bar_rc_ = bar_rc;
     peek_last_dim_rc_ = dim_rc;
     peek_has_geom_ = (peek_bar_ready_ && peek_bar_controller_ != nullptr && peek_bar_hwnd_ != nullptr);
+    // Geometry changed while Peek was already on screen (window resize / split change): the windows
+    // were hidden for the backdrop capture, so bring them back at their new placement.
+    if (had_visible) {
+        ShowPeekWindows();
+        if (had_pix_visible && peek_pix_hwnd_) {
+            ShowWindow(peek_pix_hwnd_, SW_SHOWNOACTIVATE);
+            SetWindowPos(peek_pix_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
 }
 
 void App::ShowPeekWindows() {
@@ -20968,6 +21102,7 @@ void App::ShowPeekWindows() {
     if (peek_anim_active_ && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_))
         SetWindowPos(peek_pix_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (peek_controller_) peek_controller_->put_IsVisible(TRUE);
+    if (peek_bar_controller_) peek_bar_controller_->put_IsVisible(TRUE);
 }
 
 // ===========================================================================
@@ -23580,6 +23715,30 @@ void App::SetMinimizedState(bool min) {
             RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
         }
     }
+}
+
+// Called right after the window comes back from minimize: re-activate it and hand keyboard focus
+// back to the active page (or the open Peek card) so every shortcut works immediately, without
+// the user having to click inside the page first.
+void App::HandoffFocusAfterRestore() {
+    if (overlay_open_) return;
+    if (peek_state_ != PeekClosed) {
+        if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        return;
+    }
+    FocusActiveContent();
+}
+
+void App::RestoreFocusAfterMinimize() {
+    if (!hwnd_ || minimized_ || IsIconic(hwnd_) || shutting_down_) return;
+    restore_focus_pending_ = true;
+    restore_focus_tries_ = 0;
+    SetForegroundWindow(hwnd_);
+    BringWindowToTop(hwnd_);
+    HandoffFocusAfterRestore();
+    // WebView2 can refuse programmatic focus while the window is still settling after a restore.
+    // Retry through a short timer so shortcuts work without clicking inside the page first.
+    SetTimer(hwnd_, kTimerRestoreFocus, 90, nullptr);
 }
 
 void App::FocusActiveContent() {
@@ -27361,8 +27520,21 @@ LRESULT CALLBACK PeekWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HDC dc = BeginPaint(hwnd, &ps);
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                if (!app->peek_blur_ok_) {
-                    // Fallback when the acrylic backdrop is unavailable: translucent black sheet.
+                const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+                if (app->peek_backdrop_ok_ && w > 0 && h > 0 &&
+                    app->peek_backdrop_bgra_.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
+                    // Opaque blurred + tinted capture of the page behind Peek (the frosted backdrop).
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = w;
+                    bi.bmiHeader.biHeight = -h;     // top-down rows
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    SetDIBitsToDevice(dc, 0, 0, (DWORD)w, (DWORD)h, 0, 0, 0, (UINT)h,
+                                      app->peek_backdrop_bgra_.data(), &bi, DIB_RGB_COLORS);
+                } else {
+                    // Fallback when the blurred backdrop capture failed: translucent black sheet.
                     HBRUSH br = CreateSolidBrush(RGB(0, 0, 0));
                     if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
                 }
@@ -27609,8 +27781,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool ours = other && (other == app->hwnd_ || WindowOwnedByOrSelf(other, app->hwnd_));
             // Browser shortcuts stay alive while another app is in front (global hotkeys); once the
             // window is active again the normal keyboard path takes over.
-            if (activating) app->RefreshGlobalHotkeys(false);
-            else if (!ours) app->RefreshGlobalHotkeys(true);
+            if (activating) {
+                app->RefreshGlobalHotkeys(false);
+                if (app->restore_focus_pending_) app->HandoffFocusAfterRestore();
+            } else if (!ours) app->RefreshGlobalHotkeys(true);
             if (!activating && !ours) {
                 app->HideSidebarPopupNow();
                 app->HideWinCtlPopupNow();
@@ -27695,6 +27869,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (app->minimized_) {
                 app->SetMinimizedState(false);
+                app->RestoreFocusAfterMinimize();
             } else {
                 app->Layout();
             }
@@ -27826,6 +28001,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kTimerRestoreFocus) {
+                KillTimer(hwnd, kTimerRestoreFocus);
+                if (!app || !app->restore_focus_pending_) return 0;
+                if (!app->minimized_ && !IsIconic(hwnd) && !app->shutting_down_) {
+                    if (GetForegroundWindow() == hwnd) app->HandoffFocusAfterRestore();
+                    if (++app->restore_focus_tries_ < 4) {
+                        SetTimer(hwnd, kTimerRestoreFocus, app->restore_focus_tries_ == 1 ? 140 : 320, nullptr);
+                        return 0;
+                    }
+                }
+                app->restore_focus_pending_ = false;
+                app->restore_focus_tries_ = 0;
+                return 0;
+            }
             if (wp == kTimerPeekReveal) {
                 KillTimer(hwnd, kTimerPeekReveal);
                 if (app && app->peek_state_ != App::PeekClosed && app->peek_ready_ && !(app->peek_anim_active_ && app->peek_anim_closing_)) {

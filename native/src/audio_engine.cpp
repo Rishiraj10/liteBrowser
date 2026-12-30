@@ -15,6 +15,7 @@
 
 #include "audio_engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,97 +33,176 @@ const int    kSampleRate       = 48000;
 const int    kBitsPerSample    = 16;
 const int    kVoices           = 3;     // waveOut handles ("voices") opened per KeySoundPlayer
 const int    kVariants         = 4;     // click variants played round-robin
-const int    kSampleCount      = 2160;  // 45 ms at 48 kHz
+const int    kSampleCount      = 4608;  // 96 ms at 48 kHz (room for the mechanical tail)
 const float  kPeakLevel        = 0.55f; // peak of the unscaled click at 100% volume
 const int    kDefaultKeyVolume = 60;
 const double kPi               = 3.14159265358979323846;
 
-// One recipe per variant. Each produces a slightly different typewriter key strike:
-// a crisp bright "clack" (short noise burst), a light typebar thock and a short metallic ping.
+// One recipe per variant. A manual typewriter key strike is not a click and not a beep: it is a
+// hard wide-band "smack" (the type slug hitting the platen through the ribbon), a short inharmonic
+// metallic rattle of the typebar and type guide, a wooden low thump from the frame, and a soft
+// paper/carriage hiss. The layers below model those parts; their balance is what makes it read
+// as a heavy mechanical "clack" instead of a thin tick with a bell-like ping.
 struct VariantRecipe {
-    std::uint32_t seed;     // LCG seed for the noise burst
-    double clickMs;         // noise burst length in milliseconds (3..5 ms)
-    double cutoffHz;        // brightness of the click noise (5..8 kHz)
-    double clickLevel;      // amplitude of the filtered noise burst (before normalisation)
-    double bodyHz;          // pitch of the light typebar "thock" body
-    double bodyLevel;       // amplitude of the body (before normalisation)
-    double bodyTauMs;       // body decay time constant in milliseconds
-    double pingHz;          // pitch of the metallic typebar/escapement ping
-    double pingLevel;       // amplitude of the ping (before normalisation)
-    double pingTauMs;       // ping decay time constant in milliseconds
+    std::uint32_t seed;
+    double snapHz;        // corner of the initial high-passed strike snap
+    double snapMs;        // decay time constant of the snap
+    double snapLevel;
+    double clackHz;       // centre of the main resonant clack (type slug + platen)
+    double clackMs;       // decay time constant of the clack excitation
+    double clackQ;        // sharpness of the clack resonance
+    double clackLevel;
+    double ringLoHz;      // three inharmonic metal partials of the typebar / type guide
+    double ringMidHz;
+    double ringHiHz;
+    double ringMs;        // decay time constant of the metal ring
+    double ringLevel;
+    double thumpHz;       // low wooden frame / platen thump
+    double thumpMs;
+    double thumpLevel;
+    double airLevel;      // paper + carriage hiss after the strike
+    double airMs;
 };
 
 const VariantRecipe kRecipes[kVariants] = {
-    { 0x1B873593u, 3.2, 5800.0, 1.25, 430.0, 0.26, 5.5, 1720.0, 0.55, 6.0 },
-    { 0x2F9E1C4Du, 3.8, 6400.0, 1.35, 468.0, 0.24, 6.0, 1910.0, 0.52, 6.5 },
-    { 0x3C6EF372u, 4.2, 7000.0, 1.20, 505.0, 0.28, 6.2, 2100.0, 0.58, 7.0 },
-    { 0x4A1D9B27u, 4.6, 7600.0, 1.40, 548.0, 0.22, 5.8, 2320.0, 0.50, 6.2 },
+    { 0x1B873593u, 1700.0, 1.10, 1.15, 2320.0, 3.2, 2.6, 1.00, 1160.0, 2730.0, 3910.0, 8.0, 0.50, 142.0, 12.0, 0.72, 0.16, 17.0 },
+    { 0x2F9E1C4Du, 2000.0, 0.95, 1.20, 2640.0, 2.9, 2.8, 1.00, 1280.0, 2990.0, 4230.0, 7.2, 0.46, 158.0, 11.0, 0.68, 0.15, 16.0 },
+    { 0x3C6EF372u, 2300.0, 0.85, 1.10, 2080.0, 3.6, 2.4, 1.05, 1070.0, 2510.0, 3650.0, 9.0, 0.52, 132.0, 13.0, 0.76, 0.17, 18.0 },
+    { 0x4A1D9B27u, 1850.0, 1.20, 1.18, 2870.0, 2.7, 3.0, 0.95, 1370.0, 3140.0, 4470.0, 6.8, 0.44, 172.0, 10.5, 0.66, 0.14, 15.0 },
 };
 
 // Synthesise the four base click variants as floats with peak kPeakLevel.
 void BuildBaseSamples(std::vector<float> (&base)[kVariants]) {
-    const int attackSamples = static_cast<int>(std::lround(0.3 * kSampleRate / 1000.0)); // 0.3 ms attack
-    const int tailStart = static_cast<int>(kSampleCount * 0.8);                           // last 20% = decay tail
+    const int attackSamples = static_cast<int>(std::lround(0.15 * kSampleRate / 1000.0)); // 0.15 ms anti-pop ramp
+    const int tailStart = static_cast<int>(kSampleCount * 0.78);                          // last 22% = decay to zero
     const int tailLength = kSampleCount - tailStart;
-    const double tailDecay = 5.0;
+    const double tailDecay = 6.0;
     const double tailNorm = 1.0 - std::exp(-tailDecay);
+    const double sr = static_cast<double>(kSampleRate);
 
     for (int v = 0; v < kVariants; ++v) {
         const VariantRecipe& r = kRecipes[v];
         std::vector<float>& buf = base[v];
         buf.assign(kSampleCount, 0.0f);
+        std::vector<double> layer(kSampleCount, 0.0);
 
         std::uint32_t rng = r.seed;
         auto nextNoise = [&rng]() -> double {
             rng = rng * 1664525u + 1013904223u;                                // deterministic LCG
             return static_cast<double>((rng >> 8) & 0xFFFFu) / 32767.5 - 1.0;  // white noise in [-1, 1)
         };
+        // Each layer is peak-normalised on its own and then mixed at its recipe level, so the
+        // recipe values are a real mix balance instead of being dominated by the loudest part.
+        auto addLayer = [&](double level) {
+            double pk = 0.0;
+            for (int n = 0; n < kSampleCount; ++n) { double a = std::fabs(layer[n]); if (a > pk) pk = a; }
+            if (pk < 1e-12) return;
+            const double g = level / pk;
+            for (int n = 0; n < kSampleCount; ++n) buf[n] += static_cast<float>(layer[n] * g);
+        };
 
-        const int burstSamples = static_cast<int>(r.clickMs * kSampleRate / 1000.0);
-        const double lpAlpha = 1.0 - std::exp(-2.0 * kPi * r.cutoffHz / kSampleRate);
-        const double lowAlpha = 1.0 - std::exp(-2.0 * kPi * 900.0 / kSampleRate);
-        const double bodyTauSec = r.bodyTauMs / 1000.0;
-        const double pingTauSec = r.pingTauMs / 1000.0;
-        double lp = 0.0, lpLow = 0.0;
-
-        for (int n = 0; n < kSampleCount; ++n) {
-            const double t = static_cast<double>(n) / kSampleRate;
-            double s = 0.0;
-
-            // (a) typewriter clack: bright noise burst (low rumble subtracted) with a fast decay,
-            // tapered to zero over the end of the burst so it never cuts off abruptly.
-            if (n < burstSamples) {
+        // (a) Strike snap: high-passed noise with a sub-millisecond attack and ~1 ms decay; the
+        // hard, bright edge of the type slug hitting the platen.
+        {
+            double lp = 0.0;
+            const double lpAlpha = 1.0 - std::exp(-2.0 * kPi * r.snapHz / sr);
+            const double tau = r.snapMs / 1000.0;
+            const double gate = r.snapMs * 6.0 / 1000.0;
+            for (int n = 0; n < kSampleCount; ++n) {
+                const double t = n / sr;
                 const double noise = nextNoise();
                 lp += lpAlpha * (noise - lp);
-                lpLow += lowAlpha * (lp - lpLow);
-                const double u = static_cast<double>(n) / static_cast<double>(burstSamples); // 0..1
-                const double env = std::exp(-u / 0.30) * (1.0 - u) * (1.0 - u);
-                s += r.clickLevel * (lp - 0.55 * lpLow) * env;
+                layer[n] = t < gate ? (noise - lp) * std::exp(-t / tau) : 0.0;
             }
-
-            // (b) light typebar thock: shorter, higher damped sine than a mechanical key.
-            s += r.bodyLevel * std::exp(-t / bodyTauSec) * std::sin(2.0 * kPi * r.bodyHz * t);
-
-            // (c) bright metallic typebar/escapement ping with a fast attack and short decay.
-            const double pingAttack = 1.0 - std::exp(-t / 0.0005);
-            s += r.pingLevel * pingAttack * std::exp(-t / pingTauSec) * std::sin(2.0 * kPi * r.pingHz * t);
-
-            buf[n] = static_cast<float>(s);
+            addLayer(r.snapLevel);
         }
 
-        // (d) overall exponential decay tail that lands exactly on zero at the end of the buffer.
+        // (b) Main resonant clack: noise-driven 2-pole band-pass around clackHz (type slug, platen
+        // rubber and type guide ringing together). This is the "clack" the ear locks onto.
+        {
+            std::fill(layer.begin(), layer.end(), 0.0);
+            const double w0 = 2.0 * kPi * r.clackHz / sr;
+            const double alpha = std::sin(w0) / (2.0 * r.clackQ);
+            const double a0 = 1.0 + alpha;
+            const double b0 = alpha / a0, b2 = -alpha / a0;
+            const double a1 = -2.0 * std::cos(w0) / a0, a2 = (1.0 - alpha) / a0;
+            const double tau = r.clackMs / 1000.0;
+            double x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0;
+            for (int n = 0; n < kSampleCount; ++n) {
+                const double t = n / sr;
+                const double x = nextNoise() * std::exp(-t / tau) * (1.0 - std::exp(-t / 0.00012));
+                const double y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1; x1 = x; y2 = y1; y1 = y;
+                layer[n] = y;
+            }
+            addLayer(r.clackLevel);
+        }
+
+        // (c) Inharmonic metal ring: the typebar, type guide and segment rattling after impact.
+        // Three unrelated partials (not a musical fifth/octave) keep it metallic and rattly
+        // rather than bell-like; a slow amplitude flutter adds the mechanical "brrr".
+        {
+            std::fill(layer.begin(), layer.end(), 0.0);
+            const double tau = r.ringMs / 1000.0;
+            const double ph0 = std::fmod(r.seed * 0.000137, 1.0) * 2.0 * kPi;
+            const double ph1 = std::fmod(r.seed * 0.000271, 1.0) * 2.0 * kPi;
+            const double ph2 = std::fmod(r.seed * 0.000433, 1.0) * 2.0 * kPi;
+            for (int n = 0; n < kSampleCount; ++n) {
+                const double t = n / sr;
+                const double env = (1.0 - std::exp(-t / 0.0004)) * std::exp(-t / tau);
+                const double flutter = 1.0 + 0.22 * std::sin(2.0 * kPi * 63.0 * t + ph0);
+                layer[n] = env * flutter * (
+                    1.00 * std::sin(2.0 * kPi * r.ringLoHz * t + ph0) +
+                    0.62 * std::sin(2.0 * kPi * r.ringMidHz * t + ph1) +
+                    0.40 * std::sin(2.0 * kPi * r.ringHiHz * t + ph2));
+            }
+            addLayer(r.ringLevel);
+        }
+
+        // (d) Low frame thump: the heavy wooden knock of the key lever bottoming out. The pitch
+        // falls slightly as the platen gives, which reads as weight rather than a bass tone.
+        {
+            std::fill(layer.begin(), layer.end(), 0.0);
+            const double tau = r.thumpMs / 1000.0;
+            const double glide = 0.55 * tau;
+            for (int n = 0; n < kSampleCount; ++n) {
+                const double t = n / sr;
+                const double phase = 2.0 * kPi * r.thumpHz * (t + glide * (1.0 - std::exp(-t / tau)));
+                const double env = (1.0 - std::exp(-t / 0.0009)) * std::exp(-t / tau);
+                layer[n] = env * (std::sin(phase) + 0.18 * std::sin(2.0 * phase));
+            }
+            addLayer(r.thumpLevel);
+        }
+
+        // (e) Paper / carriage air: a soft high-passed hiss right after impact so the strike is not
+        // sterile, like the platen and paper absorbing the hit.
+        {
+            std::fill(layer.begin(), layer.end(), 0.0);
+            double lp = 0.0;
+            const double lpAlpha = 1.0 - std::exp(-2.0 * kPi * 1100.0 / sr);
+            const double tau = r.airMs / 1000.0;
+            for (int n = 0; n < kSampleCount; ++n) {
+                const double t = n / sr;
+                const double noise = nextNoise();
+                lp += lpAlpha * (noise - lp);
+                layer[n] = (noise - lp) * (1.0 - std::exp(-t / 0.0015)) * std::exp(-t / tau);
+            }
+            addLayer(r.airLevel);
+        }
+
+        // (f) overall exponential decay tail that lands exactly on zero at the end of the buffer.
         for (int n = tailStart; n < kSampleCount; ++n) {
             const double u = static_cast<double>(n - tailStart + 1) / static_cast<double>(tailLength); // (0..1]
             const double g = (std::exp(-tailDecay * u) - std::exp(-tailDecay)) / tailNorm;
             buf[n] *= static_cast<float>(g);
         }
 
-        // (c) very short linear attack ramp to avoid a start pop.
+        // (g) very short linear attack ramp to avoid a start pop.
         for (int n = 0; n < attackSamples && n < kSampleCount; ++n) {
             buf[n] *= static_cast<float>(static_cast<double>(n + 1) / static_cast<double>(attackSamples));
         }
 
-        // (e) peak normalisation to kPeakLevel.
+        // (h) peak normalisation to kPeakLevel.
         double peak = 0.0;
         for (int n = 0; n < kSampleCount; ++n) {
             const double a = std::fabs(static_cast<double>(buf[n]));

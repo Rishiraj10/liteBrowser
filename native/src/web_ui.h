@@ -438,14 +438,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -522,6 +530,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -551,12 +563,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -1858,14 +1865,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -1942,6 +1957,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -1969,12 +1988,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -2813,10 +2827,14 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .nav-sep{margin:7px 8px;background:var(--sep)}
 /* top bar + search */
 .topbar{padding:18px 32px 8px;border-bottom:0}
-.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:var(--lb-surface);border:1px solid var(--lb-hair);box-shadow:0 1px 2px rgba(0,0,0,.16),0 6px 16px -8px color-mix(in srgb,var(--accent) 34%,transparent);transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
-.searchbox:hover{background:color-mix(in srgb,var(--text) 6%,transparent);box-shadow:0 1px 2px rgba(0,0,0,.16),0 8px 20px -8px color-mix(in srgb,var(--accent) 42%,transparent)}
-.searchbox:focus-within{background:var(--card);border-color:color-mix(in srgb,var(--accent) 65%,transparent);box-shadow:var(--lb-focus),0 8px 22px -10px color-mix(in srgb,var(--accent) 48%,transparent)}
+/* Search stays readable on any wallpaper / see-through glass: its own near-opaque accent-tinted
+   surface instead of a 5% text wash, a visible accent border plus ring so it never blends away. */
+.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:linear-gradient(180deg,color-mix(in srgb,var(--card) 95%,var(--text) 5%),color-mix(in srgb,var(--bg-solid) 90%,var(--accent) 10%));border:1px solid color-mix(in srgb,var(--accent) 58%,var(--lb-hair));box-shadow:inset 0 1px 0 color-mix(in srgb,var(--text) 14%,transparent),0 0 0 1px rgba(0,0,0,.32),0 2px 4px rgba(0,0,0,.30),0 10px 24px -8px color-mix(in srgb,var(--accent) 62%,transparent);transition:background var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
+.searchbox:hover{background:linear-gradient(180deg,color-mix(in srgb,var(--card) 91%,var(--text) 9%),color-mix(in srgb,var(--bg-solid) 86%,var(--accent) 14%));border-color:color-mix(in srgb,var(--accent) 80%,transparent);box-shadow:inset 0 1px 0 color-mix(in srgb,var(--text) 18%,transparent),0 0 0 1px rgba(0,0,0,.32),0 2px 4px rgba(0,0,0,.32),0 12px 28px -8px color-mix(in srgb,var(--accent) 74%,transparent)}
+.searchbox:focus-within{background:var(--card);border-color:var(--accent);box-shadow:var(--lb-focus),0 0 0 1px rgba(0,0,0,.32),0 12px 28px -8px color-mix(in srgb,var(--accent) 72%,transparent)}
+.searchbox svg{color:var(--accent)}
 .searchbox input{font-size:13px}
+.searchbox input::placeholder{color:var(--muted)}
 .scroll{padding:12px 32px 56px}
 .content{width:min(700px,100%)}
 /* section headings + cards */
@@ -3690,14 +3708,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -3774,6 +3800,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -3801,12 +3831,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -5794,10 +5819,14 @@ button:focus-visible,input:focus-visible{outline:2px solid color-mix(in srgb,var
 .nav-it svg{width:17px;height:17px}
 /* top bar + search */
 .topbar{padding:18px 32px 10px;gap:14px}
-.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:var(--lb-surface);border:1px solid var(--lb-hair);box-shadow:0 1px 2px rgba(0,0,0,.16),0 6px 16px -8px color-mix(in srgb,var(--accent) 34%,transparent);transition:background-color var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
-.searchbox:hover{background:color-mix(in srgb,var(--text) 6%,transparent);box-shadow:0 1px 2px rgba(0,0,0,.16),0 8px 20px -8px color-mix(in srgb,var(--accent) 42%,transparent)}
-.searchbox:focus-within{background:var(--card);border-color:color-mix(in srgb,var(--accent) 65%,transparent);box-shadow:var(--lb-focus),0 8px 22px -10px color-mix(in srgb,var(--accent) 48%,transparent)}
+/* Search stays readable on any wallpaper / see-through glass: its own near-opaque accent-tinted
+   surface instead of a 5% text wash, a visible accent border plus ring so it never blends away. */
+.searchbox{height:40px;border-radius:12px;padding:0 14px;gap:10px;background:linear-gradient(180deg,color-mix(in srgb,var(--card) 95%,var(--text) 5%),color-mix(in srgb,var(--bg-solid) 90%,var(--accent) 10%));border:1px solid color-mix(in srgb,var(--accent) 58%,var(--lb-hair));box-shadow:inset 0 1px 0 color-mix(in srgb,var(--text) 14%,transparent),0 0 0 1px rgba(0,0,0,.32),0 2px 4px rgba(0,0,0,.30),0 10px 24px -8px color-mix(in srgb,var(--accent) 62%,transparent);transition:background var(--dur-med) var(--ease),border-color var(--dur-med) var(--ease),box-shadow var(--dur-med) var(--ease)}
+.searchbox:hover{background:linear-gradient(180deg,color-mix(in srgb,var(--card) 91%,var(--text) 9%),color-mix(in srgb,var(--bg-solid) 86%,var(--accent) 14%));border-color:color-mix(in srgb,var(--accent) 80%,transparent);box-shadow:inset 0 1px 0 color-mix(in srgb,var(--text) 18%,transparent),0 0 0 1px rgba(0,0,0,.32),0 2px 4px rgba(0,0,0,.32),0 12px 28px -8px color-mix(in srgb,var(--accent) 74%,transparent)}
+.searchbox:focus-within{background:var(--card);border-color:var(--accent);box-shadow:var(--lb-focus),0 0 0 1px rgba(0,0,0,.32),0 12px 28px -8px color-mix(in srgb,var(--accent) 72%,transparent)}
+.searchbox svg{color:var(--accent)}
 .searchbox input{font-size:13px}
+.searchbox input::placeholder{color:var(--muted)}
 .devwrap{font-size:12.5px}
 .scroll{padding:12px 32px 56px}
 .wrap{max-width:1120px}
@@ -6009,14 +6038,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -6093,6 +6130,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -6120,12 +6161,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -6855,14 +6891,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -6939,6 +6983,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -6966,12 +7014,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -7709,14 +7752,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -7793,6 +7844,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -7820,12 +7875,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -9102,14 +9152,22 @@ function lbWallResolve(s){
   var list=lbWallTokens(s.wallpaper_list);
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
+  // Picture mode: a cur token that is no longer in the library is stale (the picture was removed);
+  // it must not keep the wallpaper palette alive, otherwise switching the picture off leaves the
+  // old theme behind instead of returning to the default colours.
+  var stalePic=(mode==='picture'&&curRaw.indexOf('img:')===0&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
   var tintHex='',wallLum=-1;
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);wallLum=lbWallLumEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
   return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},lum:wallLum>=0?wallLum/100:null,interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
@@ -9186,6 +9244,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
+  // into the current dark-grey default so turning the wallpaper off returns to the default theme
+  // instead of leaving the old brown/coral palette behind.
+  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -9213,12 +9275,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
