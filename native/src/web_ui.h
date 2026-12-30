@@ -294,17 +294,21 @@ button:focus-visible,input:focus-visible{outline:2px solid color-mix(in srgb,var
 /* Split View pane chrome: focus ring, handle strip, address strip. The chrome layer's window */
 /* region is cut out over every pane page, so only these strips and the gaps receive clicks. */
 #paneLayer{position:fixed;left:0;top:0;right:0;bottom:0;z-index:4;pointer-events:none;display:none}
-#paneLayer .pane{position:absolute;box-sizing:border-box;border-radius:10px;border:2px solid rgba(var(--line-rgb,128,128,128),.36);pointer-events:none;transition:border-color .16s ease,box-shadow .16s ease}
+#paneLayer .pane{position:absolute;z-index:1;box-sizing:border-box;border-radius:10px;border:2px solid rgba(var(--line-rgb,128,128,128),.36);pointer-events:none;transition:border-color .16s ease,box-shadow .16s ease}
 #paneLayer .pane.focused{border-color:var(--accent);box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 32%,transparent)}
-#paneLayer .pane-h{position:absolute;box-sizing:border-box;display:flex;align-items:center;gap:6px;padding:0 10px;font-size:11px;font-weight:600;color:var(--muted);cursor:grab;pointer-events:auto;overflow:hidden;white-space:nowrap;touch-action:none;border-radius:10px 10px 0 0;transition:color .12s ease,background .12s ease}
+#paneLayer .pane-h{position:absolute;z-index:2;box-sizing:border-box;display:flex;align-items:center;gap:6px;padding:0 10px;font-size:11px;font-weight:600;color:var(--muted);cursor:grab;pointer-events:auto;overflow:hidden;white-space:nowrap;touch-action:none;border-radius:10px 10px 0 0;transition:color .12s ease,background .12s ease}
 #paneLayer .pane-h:hover{color:var(--text);background:rgba(var(--line-rgb,128,128,128),.10)}
 #paneLayer .pane-h.dragging{cursor:grabbing;color:var(--text)}
 #paneLayer .pane-h .grip{flex:0 0 auto;width:10px;height:14px;opacity:.6;background:radial-gradient(circle,currentColor 1.1px,transparent 1.4px) 0 0/5px 5px;pointer-events:none}
 #paneLayer .pane-h .pt{overflow:hidden;text-overflow:ellipsis;pointer-events:none}
-#paneLayer .pane-f{position:absolute;box-sizing:border-box;display:flex;align-items:center;justify-content:flex-end;gap:5px;padding:0 9px;pointer-events:auto;cursor:pointer;white-space:nowrap;overflow:hidden;border-radius:0 0 10px 10px;color:var(--muted);font-size:11px;transition:color .12s ease,background .12s ease}
+#paneLayer .pane-f{position:absolute;z-index:2;box-sizing:border-box;display:flex;align-items:center;justify-content:flex-end;gap:5px;padding:0 9px;pointer-events:auto;cursor:pointer;white-space:nowrap;overflow:hidden;border-radius:0 0 10px 10px;color:var(--muted);font-size:11px;transition:color .12s ease,background .12s ease}
 #paneLayer .pane-f:hover{color:var(--text);background:rgba(var(--line-rgb,128,128,128),.10)}
 #paneLayer .pane-f .pu{overflow:hidden;text-overflow:ellipsis;max-width:calc(100% - 16px);pointer-events:none}
 #paneLayer .pane-f .cv{flex:0 0 auto;pointer-events:none;opacity:.75;font-size:10px}
+#paneLayer .pane-div{position:absolute;z-index:3;box-sizing:border-box;pointer-events:auto;touch-action:none;border-radius:6px;background:transparent;transition:background .12s ease}
+#paneLayer .pane-div.v{cursor:col-resize}
+#paneLayer .pane-div.h{cursor:row-resize}
+#paneLayer .pane-div:hover,#paneLayer .pane-div.dragging{background:color-mix(in srgb,var(--accent) 26%,transparent)}
 </style></head>
 <body class="layout-compact">
 <div id="chrome">
@@ -1131,7 +1135,7 @@ function lbPaneHolePathNow(){
   }
   window.__lbPaneHolePath={key:key,d:d};
 }
-let paneEl=null,paneSig='',paneDrag=null,paneLastState=null;
+let paneEl=null,paneSig='',paneDrag=null,paneLastState=null,divDrag=null;const divEls=new Map();
 function lbPaneEl(){
   if(paneEl&&paneEl.parentNode)return paneEl;
   paneEl=document.createElement('div');paneEl.id='paneLayer';
@@ -1178,9 +1182,37 @@ function bindPaneHandle(hd,id){
   hd.addEventListener('lostpointercapture',e=>{if(paneDrag&&paneDrag.pid===e.pointerId)lbPaneFinishDrag(e,true);});
   hd.addEventListener('contextmenu',e=>e.preventDefault());
 }
+// Divider handles: dragging the gap between two panes resizes them (the host clamps to the minimum pane size).
+function lbDivFinish(e,cancel){
+  const g=divDrag;if(!g||e.pointerId!==g.pid)return;
+  divDrag=null;
+  try{g.el.classList.remove('dragging');}catch(_){}
+  try{g.el.releasePointerCapture(e.pointerId);}catch(_){}
+  send('splitdivend');
+  renderPanes(paneLastState);
+}
+function bindDivider(el,d){
+  el.addEventListener('pointerdown',e=>{
+    if(e.button!==0)return;
+    e.preventDefault();e.stopPropagation();
+    try{el.setPointerCapture(e.pointerId);}catch(_){}
+    divDrag={n:d.n,el:el,pid:e.pointerId};
+    el.classList.add('dragging');
+    send('splitdivstart '+d.n+' '+(d.hz?1:0));
+  });
+  el.addEventListener('pointermove',e=>{
+    const g=divDrag;if(!g||g.pid!==e.pointerId)return;
+    send('splitdivmove '+Math.round(e.screenX)+' '+Math.round(e.screenY));
+  });
+  el.addEventListener('pointerup',e=>lbDivFinish(e,false));
+  el.addEventListener('pointercancel',e=>lbDivFinish(e,true));
+  el.addEventListener('lostpointercapture',e=>{if(divDrag&&divDrag.pid===e.pointerId)lbDivFinish(e,true);});
+  el.addEventListener('contextmenu',e=>e.preventDefault());
+}
 let activeTabDragCancel=null;
 window.addEventListener('keydown',e=>{
   if(e.key!=='Escape')return;
+  if(divDrag){lbDivFinish({pointerId:divDrag.pid},true);e.preventDefault();return;}
   if(paneDrag&&paneDrag.started){const pe={pointerId:paneDrag.pid,clientX:-1,clientY:-1};lbPaneFinishDrag(pe,true);e.preventDefault();return;}
   if(paneDrag){paneDrag=null;renderPanes(paneLastState);e.preventDefault();return;}
   if(activeTabDragCancel){activeTabDragCancel();e.preventDefault();}
@@ -1191,17 +1223,20 @@ function renderPanes(s){
   if(paneDrag)return;   // never rebuild the strip under the pointer while a pane is being dragged
   const layer=lbPaneEl();
   const ps=(s.splitOn&&s.panes)?s.panes:[];
+  const dvs=(s.splitOn&&s.dividers)?s.dividers:[];
   if(ps.length<2){
-    if(paneSig!==''){paneSig='';layer.innerHTML='';}
+    if(paneSig!==''){paneSig='';layer.innerHTML='';divEls.clear();}
     layer.style.display='none';
     return;
   }
   layer.style.display='block';
   let sig='';
   for(const p of ps)sig+=p.id+':'+(p.focused?1:0)+':'+p.cx+','+p.cy+','+p.cw+','+p.ch+','+p.hx+','+p.hy+','+p.hw+','+p.hh+','+p.fx+','+p.fy+','+p.fw+','+p.fh+':'+p.title+':'+p.url+'|';
+  for(const d of dvs)sig+='d'+d.n+':'+(d.hz?1:0)+':'+d.x+','+d.y+','+d.w+','+d.h+'|';
   if(sig===paneSig)return;
   paneSig=sig;
-  layer.innerHTML='';
+  // Rebuild the rings, handles and address strips only: divider handles keep their elements (and pointer capture).
+  for(const ch of Array.prototype.slice.call(layer.children)){if(!ch.classList.contains('pane-div'))layer.removeChild(ch);}
   for(const p of ps){
     const cell=document.createElement('div');cell.className='pane'+(p.focused?' focused':'');
     cell.style.cssText='left:'+p.cx+'px;top:'+p.cy+'px;width:'+p.cw+'px;height:'+p.ch+'px';
@@ -1222,6 +1257,21 @@ function renderPanes(s){
       e.preventDefault();e.stopPropagation();
       send('panemenu '+p.id+' '+Math.round(e.screenX)+' '+Math.round(e.screenY));
     });
+  }
+  // Divider handles over the gaps between panes (drag to resize); reused by layout node across renders.
+  const keep=new Set();
+  for(const d of dvs){
+    const k=d.n+':'+(d.hz?1:0);
+    keep.add(k);
+    let el=divEls.get(k);
+    if(!el){el=document.createElement('div');bindDivider(el,d);divEls.set(k,el);layer.appendChild(el);}
+    el.className='pane-div '+(d.hz?'h':'v')+(divDrag&&divDrag.el===el?' dragging':'');
+    el.style.cssText='left:'+(d.x-3)+'px;top:'+(d.y-3)+'px;width:'+(d.w+6)+'px;height:'+(d.h+6)+'px';
+  }
+  for(const pair of Array.from(divEls.entries())){
+    if(keep.has(pair[0]))continue;
+    try{if(pair[1].parentNode===layer)layer.removeChild(pair[1]);}catch(_){}
+    divEls.delete(pair[0]);
   }
 }
 const LB_RM=window.matchMedia?window.matchMedia('(prefers-reduced-motion: reduce)'):null;

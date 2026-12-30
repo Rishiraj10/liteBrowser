@@ -75,8 +75,11 @@ private:
     void CollectInternalRec(int idx, std::vector<int>& out) const;
     int MaxDepthRec(int idx, int depth) const;
 
-    static int FirstSize(int total, int gap, int minPane, float ratio);
-    static void ChildRects(const Node& n, Rect rc, int gap, int minPane, Rect& first, Rect& second);
+    // Smallest extent a subtree needs along one axis to keep every leaf at least minPane big:
+    // children along the axis add up (plus gaps), children across the axis share the same space.
+    int MinExtent(int idx, bool horizontalAxis, int gap, int minPane) const;
+    static int FirstSize(int total, int gap, int minFirst, int minSecond, float ratio);
+    void ChildRects(const Node& n, Rect rc, int gap, int minPane, Rect& first, Rect& second) const;
     static void DividerRect(bool horizontalNode, Rect parent, const Rect& first, const Rect& second, Rect& out);
 
     void SerializeRec(int idx, std::wstring& out) const;

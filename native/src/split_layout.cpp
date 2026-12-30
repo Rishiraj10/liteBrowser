@@ -199,12 +199,22 @@ bool Layout::ReplaceTab(int oldTab, int newTab) {
     return true;
 }
 
-int Layout::FirstSize(int total, int gap, int minPane, float ratio) {
+int Layout::MinExtent(int idx, bool horizontalAxis, int gap, int minPane) const {
+    if (idx < 0 || idx >= static_cast<int>(nodes_.size())) return minPane > 0 ? minPane : 0;
+    const Node& n = nodes_[idx];
+    if (n.leaf) return minPane > 0 ? minPane : 0;
+    const int g = gap < 0 ? 0 : gap;
+    const int a = MinExtent(n.a, horizontalAxis, gap, minPane);
+    const int b = MinExtent(n.b, horizontalAxis, gap, minPane);
+    if (n.horizontal == horizontalAxis) return a + g + b;
+    return a > b ? a : b;
+}
+
+int Layout::FirstSize(int total, int gap, int minFirst, int minSecond, float ratio) {
     long long avail = static_cast<long long>(total) - static_cast<long long>(gap);
     if (avail < 0) avail = 0;
-    const long long minSize = minPane > 0 ? static_cast<long long>(minPane) : 0LL;
-    const long long lo = minSize;
-    const long long hi = avail - minSize;
+    const long long lo = minFirst > 0 ? static_cast<long long>(minFirst) : 0LL;
+    const long long hi = avail - (minSecond > 0 ? static_cast<long long>(minSecond) : 0LL);
     if (hi < lo) return static_cast<int>(avail / 2);
     double raw = static_cast<double>(avail) * static_cast<double>(ratio);
     if (raw < static_cast<double>(lo)) raw = static_cast<double>(lo);
@@ -215,13 +225,21 @@ int Layout::FirstSize(int total, int gap, int minPane, float ratio) {
     return static_cast<int>(size);
 }
 
-void Layout::ChildRects(const Node& n, Rect rc, int gap, int minPane, Rect& first, Rect& second) {
-    if (n.horizontal) {
-        const int f = FirstSize(rc.w(), gap, minPane, n.ratio);
+void Layout::ChildRects(const Node& n, Rect rc, int gap, int minPane, Rect& first, Rect& second) const {
+    const bool axisHoriz = n.horizontal;
+    const int total = axisHoriz ? rc.w() : rc.h();
+    const long long avail = static_cast<long long>(total) - (gap < 0 ? 0 : gap);
+    const int minA = MinExtent(n.a, axisHoriz, gap, minPane);
+    const int minB = MinExtent(n.b, axisHoriz, gap, minPane);
+    // Keep every nested pane at the minimum size when the space allows it; in a layout too small
+    // for that (for example four equal rows in a short window) only guard the two sides.
+    int f;
+    if (static_cast<long long>(minA) + minB <= avail) f = FirstSize(total, gap, minA, minB, n.ratio);
+    else f = FirstSize(total, gap, minPane, minPane, n.ratio);
+    if (axisHoriz) {
         first = Rect{rc.l, rc.t, rc.l + f, rc.b};
         second = Rect{rc.l + f + gap, rc.t, rc.r, rc.b};
     } else {
-        const int f = FirstSize(rc.h(), gap, minPane, n.ratio);
         first = Rect{rc.l, rc.t, rc.r, rc.t + f};
         second = Rect{rc.l, rc.t + f + gap, rc.r, rc.b};
     }
@@ -301,25 +319,29 @@ void Layout::Compute(Rect content, int gap, int minPane, std::vector<int>& outTa
     const int g = gap < 0 ? 0 : gap;
     CollectRectsRec(0, content, g, minPane, outTabs, outRects, outDividers);
 
-    // Display-only reflow for four equal columns/rows squeezed below minPane:
+    // Display-only reflow for four equal columns/rows squeezed too small:
     // show the same leaves as a 2x2 grid without mutating the tree.
     bool linearH = false;
     if (outRects.size() == 4 && IsLinear4(&linearH)) {
-        // Columns are squeezed when too narrow, rows when too short.
-        bool allNarrow = true;
-        for (const Rect& r : outRects) {
-            const int span = linearH ? r.w() : r.h();
-            if (minPane > 0 && span >= minPane) {
-                allNarrow = false;
-                break;
+        // Columns are squeezed when too narrow, rows when too short. The first panes in line
+        // hold their minimum while the last ones collapse, so look at the smallest pane: once it
+        // falls under 70% of the minimum pane size the line layout is no longer usable and the
+        // 2x2 grid takes over (four equal columns/rows that merely sit near the minimum keep
+        // their layout, for example the 4-rows preset in a normal window).
+        const int crampedBelow = (minPane * 7) / 10;
+        bool allNarrow = false;
+        if (minPane > 0) {
+            for (const Rect& r : outRects) {
+                const int span = linearH ? r.w() : r.h();
+                if (span < crampedBelow) { allNarrow = true; break; }
             }
         }
         if (allNarrow) {
             {
-                const int topH = FirstSize(content.h(), g, minPane, 0.5f);
+                const int topH = FirstSize(content.h(), g, minPane, minPane, 0.5f);
                 const Rect top{content.l, content.t, content.r, content.t + topH};
                 const Rect bottom{content.l, content.t + topH + g, content.r, content.b};
-                const int shearedW = FirstSize(content.w(), g, minPane, 0.5f);
+                const int shearedW = FirstSize(content.w(), g, minPane, minPane, 0.5f);
                 const Rect topLeft{content.l, top.t, content.l + shearedW, top.b};
                 const Rect topRight{content.l + shearedW + g, top.t, content.r, top.b};
                 const Rect bottomLeft{content.l, bottom.t, content.l + shearedW, bottom.b};
@@ -383,22 +405,36 @@ bool Layout::DragDivider(int nodeIdx, int pointerCoord, Rect content, int gap, i
     const double start = n.horizontal ? static_cast<double>(rc.l) : static_cast<double>(rc.t);
     double ratio = (static_cast<double>(pointerCoord) - start) / span;
 
-    const double minSize = minPane > 0 ? static_cast<double>(minPane) : 0.0;
-    if (span >= 2.0 * minSize) {
-        double lo = minSize / span;
-        double hi = 1.0 - lo;
+    // Each side keeps room for every pane it contains (a side that holds a sub-split needs one
+    // minimum pane per leaf plus the gaps between them), so dragging one divider never squeezes a
+    // neighbouring pane below the minimum size.
+    const bool axisHoriz = n.horizontal;
+    const double minA = static_cast<double>(MinExtent(n.a, axisHoriz, g, minPane));
+    const double minB = static_cast<double>(MinExtent(n.b, axisHoriz, g, minPane));
+    double lo = minA / span;
+    double hi = 1.0 - minB / span;
+    if (lo <= hi) {
         if (lo < 0.10) lo = 0.10;
         if (hi > 0.90) hi = 0.90;
-        if (ratio < lo) ratio = lo;
-        if (ratio > hi) ratio = hi;
     } else {
-        if (ratio < 0.25) ratio = 0.25;
-        if (ratio > 0.75) ratio = 0.75;
+        // The layout is too small for every pane at the minimum size: fall back to keeping one
+        // minimum pane on each side (nested panes are necessarily cramped at this size).
+        const double minSize = minPane > 0 ? static_cast<double>(minPane) : 0.0;
+        if (span >= 2.0 * minSize) {
+            lo = minSize / span;
+            hi = 1.0 - lo;
+        } else {
+            lo = 0.25;
+            hi = 0.75;
+        }
     }
+    if (ratio < lo) ratio = lo;
+    if (ratio > hi) ratio = hi;
 
     const float rounded = static_cast<float>(static_cast<int>(ratio * 1000.0 + 0.5)) / 1000.0f;
     if (rounded == n.ratio) return false;
     nodes_[nodeIdx].ratio = rounded;
+    preset_ = -1;   // custom proportions now: no longer the equal preset that was applied
     return true;
 }
 

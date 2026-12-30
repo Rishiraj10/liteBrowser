@@ -5966,6 +5966,8 @@ public:
     void SplitFocusPane(int id, bool focus_content);
     void SplitApplyPreset(int preset);
     std::wstring PanesJson() const;
+    std::wstring DividersJson() const;
+    void SplitDividerDragTo(int screenX, int screenY);
     void SplitSaveState();
     void SplitTryRestore();
     std::wstring SplitRestorePath() const;
@@ -18288,6 +18290,46 @@ std::wstring App::PanesJson() const {
     return s;
 }
 
+// Divider handles between panes for the chrome overlay: the gap rectangles (CSS px) with the
+// layout node they resize. Empty for a reflowed grid (display only, nothing to resize).
+std::wstring App::DividersJson() const {
+    if (!SplitOn() || split_dividers_.empty()) return L"[]";
+    std::wstring s = L"[";
+    bool first = true;
+    for (const auto& d : split_dividers_) {
+        if (!first) s += L",";
+        first = false;
+        s += L"{\"n\":" + std::to_wstring(d.node) + L",\"hz\":" + (d.horizontal ? L"true" : L"false") +
+             L",\"x\":" + CssPx(d.rc.l) + L",\"y\":" + CssPx(d.rc.t) + L",\"w\":" + CssPx(d.rc.w()) + L",\"h\":" + CssPx(d.rc.h()) + L"}";
+    }
+    s += L"]";
+    return s;
+}
+
+// A divider handle in the chrome layer is being dragged: move the split at the pointer. The chrome
+// page sends pointer positions in CSS pixels; window geometry is in physical pixels.
+void App::SplitDividerDragTo(int sx, int sy) {
+    if (!split_div_drag_ || split_div_node_ < 0 || !hwnd_) return;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    POINT pt{MulDiv(sx, dpi, 96), MulDiv(sy, dpi, 96)};
+    ScreenToClient(hwnd_, &pt);
+    bool rf = settings_.rounded_frame && !fullscreen_;
+    int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
+    int min_pane = MulDiv(160, dpi, 96);
+    const RECT& cr = last_content_rc_;
+    lbsplit::Rect content{cr.left, cr.top, cr.right, cr.bottom};
+    // DragDivider clamps to the minimum pane size; Layout() then moves the pages.
+    // Divider.horizontal means a horizontal strip (panes stacked): the pointer's y moves it; otherwise x.
+    if (split_layout_.DragDivider(split_div_node_, split_div_horiz_ ? pt.y : pt.x, content, gap, min_pane)) {
+        Layout();
+        // Layout() moves the pages but does not push state on its own: tell the chrome layer so the
+        // pane rings, handles and divider gaps follow the new geometry while the drag is running.
+        ScheduleState();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 // --- Split View persistence ---------------------------------------------------------------
 // split_restore.txt keeps the layout tree and, for every pane in leaf order, the page address.
 // Restoring reuses tabs that are already open with that address and opens the rest, so a window
@@ -21544,6 +21586,7 @@ std::wstring App::BuildStateJson() {
                      L",\"splitPreset\":" + std::to_wstring(split_layout_.Preset()) +
                      L",\"splitReflowed\":" + std::wstring(split_reflowed_ ? L"true" : L"false") +
                      L",\"panes\":" + PanesJson() +
+                     L",\"dividers\":" + DividersJson() +
                      L",\"groups\":" + GroupsJson() +
                      L",\"settings\":" + SettingsJson() + L",\"cloud\":" + CloudJson() + L",\"bookmarks\":[";
     for (size_t i = 0; i < bookmarks_.size(); ++i) {
@@ -23089,6 +23132,22 @@ void App::OnUiMessage(const std::wstring& raw) {
     } else if (cmd == L"panefocus") {
         int id = _wtoi(arg.c_str());
         if (id > 0 && FindTab(id) && split_layout_.HasTab(id)) SplitFocusPane(id, true);
+    } else if (cmd == L"splitdivstart") {
+        // <nodeIndex> <horizontal 1|0>: the gap between two panes is being dragged (chrome-layer divider handle).
+        int node = -1, hz = 0;
+        swscanf(arg.c_str(), L"%d %d", &node, &hz);
+        split_div_node_ = -1;
+        split_div_drag_ = false;
+        for (const auto& d : split_dividers_) {
+            if (d.node == node && (d.horizontal ? 1 : 0) == (hz ? 1 : 0)) { split_div_node_ = node; split_div_horiz_ = d.horizontal; split_div_drag_ = true; break; }
+        }
+    } else if (cmd == L"splitdivmove") {
+        int sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d", &sx, &sy);
+        SplitDividerDragTo(sx, sy);
+    } else if (cmd == L"splitdivend") {
+        split_div_drag_ = false;
+        split_div_node_ = -1;
     } else if (cmd == L"panedragstart") {
         // <tabId> <screenX> <screenY>: the pane handle is being dragged (move the pane, or drag it out).
         int id = 0, sx = 0, sy = 0;
@@ -24515,7 +24574,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     RECT hit{d.rc.l, d.rc.t, d.rc.r, d.rc.b};
                     InflateRect(&hit, grab, grab);
                     if (PtInRect(&hit, pt)) {
-                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZEWE : IDC_SIZENS));
+                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZENS : IDC_SIZEWE));
                         return TRUE;
                     }
                 }
@@ -24535,7 +24594,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         app->split_div_horiz_ = d.horizontal;
                         app->split_div_drag_ = true;
                         SetCapture(hwnd);
-                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZEWE : IDC_SIZENS));
+                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZENS : IDC_SIZEWE));
                         return 0;
                     }
                 }
@@ -24553,7 +24612,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const RECT& cr = app->last_content_rc_;
                 lbsplit::Rect content{cr.left, cr.top, cr.right, cr.bottom};
                 // DragDivider clamps to the minimum pane size; Layout() then moves the pages.
-                if (app->split_layout_.DragDivider(app->split_div_node_, app->split_div_horiz_ ? pt.x : pt.y,
+                if (app->split_layout_.DragDivider(app->split_div_node_, app->split_div_horiz_ ? pt.y : pt.x,
                                                    content, gap, min_pane)) {
                     app->Layout();
                     InvalidateRect(hwnd, nullptr, FALSE);
