@@ -33,6 +33,7 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <deque>
 
 #include "WebView2.h"
 #include "wv_iids.h"
@@ -49,6 +50,7 @@
 #include "shields_bridge.h"
 #include "cloud_sync.h"
 #include "browser_reg.h"
+#include "little_reg.h"
 #include <mmsystem.h>
 #include "audio_engine.h"
 #include "split_layout.h"
@@ -57,6 +59,7 @@
 #include "peek_script.h"
 #include "peek_ui.h"
 #include "cmdbar_ui.h"
+#include "little_ui.h"
 #include "keyping_script.h"
 
 namespace {
@@ -81,10 +84,12 @@ const wchar_t kCloseConfirmClass[] = L"LiteBrowser.CloseConfirm.v1";
 const wchar_t kRestoreClass[] = L"LiteBrowser.RestorePrompt.v1";
 const wchar_t kPeekClass[] = L"LiteBrowser.Peek.v1";   // Peek link preview: card, bar and dim overlay (PeekWndProc)
 const wchar_t kCmdBarClass[] = L"LiteBrowser.CommandBar.v1";   // Ctrl+K command bar popup (CmdBarWndProc)
+const wchar_t kLittleClass[] = L"LiteBrowser.LittleWindow.V1";  // Little Blake floating link window (LittleWndProc)
 const wchar_t kMutexName[] = L"Local\\LiteBrowser.SingleInstance.v2";
 const UINT WM_APP_STATE = WM_APP + 1;
 const UINT WM_APP_EXT_DONE = WM_APP + 2;
 const ULONG_PTR kCopyDataMagic = 0x4C423246;
+const ULONG_PTR kLittleLinkMagic = 0x4C42324C; // a link was relayed to the running Blake process for Little Blake
 const ULONG_PTR kTabDropOfferMagic = 0x4C423244; // a tab was dropped on another Blake window: offer it to that window
 const ULONG_PTR kTabDropAckMagic = 0x4C423241;   // target window -> source window: accepted (1) or not (0)
 const int kTimerTrim = 1;
@@ -114,6 +119,12 @@ const int kTimerEdgeFast = 26;                 // fast edge polling while an aut
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
 const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
 const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
+const int kTimerLittleReady = 30;              // Little Blake: fallback bar reveal if the bar page never reports its size
+const int kLittleBarCtlId = -17;               // Little Blake bar WebView controller/page id (not a tab)
+const size_t kLittleQueueCap = 16;
+const int kLittleBarCssBase = 56;
+const int kLittleBarCssMax = 416;
+const size_t kLittleUrlMax = 8192;
 const UINT kSideMaskSettleMs = 36;             // settle time after the resized page reports its paint before the mask is lifted
 const UINT kSideMaskFallbackMs = 160;          // fallback lift when the page never reports a paint (internal pages)
 const int kSidebarAnimMs = 170;                // full rail <-> expanded slide duration (shorter for partial distances)
@@ -4204,6 +4215,9 @@ struct AppSettings {
     std::wstring bg_music_tracks;          // pipe-separated track paths
     int bg_music_index = 0;
     bool bg_music_loop = true;
+    // Little Blake floating link window (little_blake is settings.txt-only for now + remembered window rect).
+    bool little_blake = true;
+    int little_x = 0, little_y = 0, little_w = 0, little_h = 0;
 };
 
 // Default look of a workspace window: the Forest colors in the Dark theme with Smooth motion, in the
@@ -5036,6 +5050,7 @@ struct Tab {
     bool is_newtab = true;
     bool is_settings = false;
     bool is_extensions = false;
+    bool is_little = false;                // page owned by the Little Blake floating window
     bool loading = false;
     bool can_back = false;
     bool can_forward = false;
@@ -5071,6 +5086,10 @@ struct Tab {
     std::wstring peek_mod_script_js;   // body currently registered (or being registered) for the Peek modifier; empty = none
     std::wstring peek_mod_applied;     // last Peek modifier pushed to the live document (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
+};
+
+struct LittleSavedItem {
+    std::wstring url, title, date;
 };
 
 struct DownloadItem {
@@ -5428,6 +5447,148 @@ struct SettingsFileLock {
     SettingsFileLock& operator=(const SettingsFileLock&) = delete;
 };
 
+// Cross-process lock around read-modify-write of little_saved.txt (Little Blake saved links).
+const wchar_t kLittleSavedMutexName[] = L"Local\\Blake.LittleSavedFile.v1";
+struct LittleSavedLock {
+    HANDLE h = nullptr;
+    bool owned = false;
+    LittleSavedLock() {
+        h = CreateMutexW(nullptr, FALSE, kLittleSavedMutexName);
+        if (h) {
+            DWORD w = WaitForSingleObject(h, 10000);
+            owned = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
+    }
+    ~LittleSavedLock() {
+        if (h) {
+            if (owned) ReleaseMutex(h);
+            CloseHandle(h);
+        }
+    }
+    bool ok() const { return owned; }
+    LittleSavedLock(const LittleSavedLock&) = delete;
+    LittleSavedLock& operator=(const LittleSavedLock&) = delete;
+};
+
+static std::wstring LittleToday() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[24] = {};
+    swprintf(buf, 24, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+// Tolerant JSONL reader: returns the string value of a top-level field on one object line.
+static bool LittleJsonField(const std::wstring& line, const wchar_t* key, std::wstring& out) {
+    const size_t klen = wcslen(key);
+    size_t pos = 0;
+    while (pos < line.size()) {
+        size_t q = line.find(L'"', pos);
+        if (q == std::wstring::npos) return false;
+        size_t e = q + 1;
+        std::wstring name;
+        bool closed = false;
+        while (e < line.size()) {
+            wchar_t ch = line[e++];
+            if (ch == L'\\' && e < line.size()) { name.push_back(line[e++]); continue; }
+            if (ch == L'"') { closed = true; break; }
+            name.push_back(ch);
+        }
+        if (!closed) return false;
+        if (name != key) { pos = e; continue; }
+        size_t c = e;
+        while (c < line.size() && (line[c] == L' ' || line[c] == L'\t')) ++c;
+        if (c >= line.size() || line[c] != L':') { pos = e; continue; }
+        ++c;
+        while (c < line.size() && (line[c] == L' ' || line[c] == L'\t')) ++c;
+        if (c >= line.size() || line[c] != L'"') return false;
+        ++c;
+        std::wstring val;
+        while (c < line.size()) {
+            wchar_t ch = line[c++];
+            if (ch == L'"') { out = val; return true; }
+            if (ch != L'\\') { val.push_back(ch); continue; }
+            if (c >= line.size()) break;
+            wchar_t esc = line[c++];
+            switch (esc) {
+                case L'"': val.push_back(L'"'); break;
+                case L'\\': val.push_back(L'\\'); break;
+                case L'/': val.push_back(L'/'); break;
+                case L'b': val.push_back(L'\b'); break;
+                case L'f': val.push_back(L'\f'); break;
+                case L'n': val.push_back(L'\n'); break;
+                case L'r': val.push_back(L'\r'); break;
+                case L't': val.push_back(L'\t'); break;
+                case L'u': {
+                    if (c + 4 <= line.size()) {
+                        wchar_t hex[5] = {line[c], line[c + 1], line[c + 2], line[c + 3], 0};
+                        wchar_t* endp = nullptr;
+                        unsigned long cp = wcstoul(hex, &endp, 16);
+                        if (endp && *endp == 0) { val.push_back((wchar_t)cp); c += 4; break; }
+                    }
+                    break;
+                }
+                default: val.push_back(esc); break;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+static std::string LittleJsonLine(const LittleSavedItem& it) {
+    std::string u = lb::WideToUtf8(JsonEscape(it.url));
+    std::string t = lb::WideToUtf8(JsonEscape(it.title));
+    std::string d = lb::WideToUtf8(JsonEscape(it.date));
+    return "{\"url\":\"" + u + "\",\"title\":\"" + t + "\",\"date\":\"" + d + "\"}";
+}
+
+static std::vector<LittleSavedItem> ReadLittleSavedFile(const std::wstring& path) {
+    std::vector<LittleSavedItem> items;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return items;
+    if (fad.nFileSizeHigh != 0 || fad.nFileSizeLow > 2u * 1024u * 1024u) return items; // ignore > 2 MB
+    std::string raw;
+    if (!lb::ReadFileUtf8(path, &raw)) return items;
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) raw.erase(0, 3);
+    std::wstring text = lb::Utf8ToWide(raw);
+    std::set<std::wstring> seen;
+    size_t pos = 0;
+    while (pos < text.size() && items.size() < 500) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
+        if (line.empty()) continue;
+        LittleSavedItem it;
+        if (!LittleJsonField(line, L"url", it.url)) continue;
+        it.url = Trim(it.url);
+        if (it.url.size() > kLittleUrlMax || !IsHttpUrlText(it.url)) continue;
+        LittleJsonField(line, L"title", it.title);
+        LittleJsonField(line, L"date", it.date);
+        it.title = Trim(it.title);
+        it.date = Trim(it.date);
+        if (it.title.size() > 1024) it.title.resize(1024);
+        if (it.date.size() > 32) it.date.resize(32);
+        std::wstring key = WsUrlKey(it.url);
+        if (key.empty() || seen.count(key)) continue;
+        seen.insert(key);
+        items.push_back(std::move(it));
+    }
+    return items;
+}
+
+static bool WriteLittleSavedFile(const std::wstring& path, const std::vector<LittleSavedItem>& items) {
+    std::string out;
+    size_t n = 0;
+    for (const auto& it : items) {
+        if (n >= 500) break;
+        out += LittleJsonLine(it);
+        out += "\n";
+        ++n;
+    }
+    return lb::WriteFileUtf8Atomic(path, out);
+}
+
 // Reads workspaces.txt in file order. Duplicate workspaces (same id) collapse to the first entry;
 // tabs of one workspace that share a canonical URL key collapse to one record (the preferred URL
 // variant and any non-empty title are kept). Tabs of unknown workspaces or non-http(s) URLs are
@@ -5728,6 +5889,30 @@ public:
     std::wstring last_cmdbar_state_json_, last_cmdbar_theme_json_;
     std::vector<std::wstring> cmdbar_recent_;   // full ids (tab:/space:/act:), most recent first, cap 60
     std::vector<int> cmdbar_tab_recent_;        // tab ids used this session, most recent first, cap 30 (never persisted)
+
+    // --- Little Blake floating link window (class kLittleClass, bar id kLittleBarCtlId, page tab in little_tab_) ---
+    bool little_only_ = false;                      // process started as --little host (main window hidden until "Open in space")
+    bool main_shell_started_ = false;               // main shell (UI controller, tabs, registration) has been started
+    bool ui_registered_ = false;                    // this process registered its UI window class / bg watcher
+    bool cloud_inited_ = false;                     // InitCloud already ran
+    bool little_enabled_ = true;                    // settings_.little_blake (relay target accepts links)
+    HWND little_hwnd_ = nullptr;
+    HWND little_bar_hwnd_ = nullptr;
+    ICoreWebView2Controller* little_bar_controller_ = nullptr;
+    ICoreWebView2* little_bar_webview_ = nullptr;
+    EventRegistrationToken little_tok_msg_{}, little_tok_nav_{};
+    bool little_bar_created_ = false, little_bar_ready_ = false, little_bar_reloaded_ = false;
+    std::vector<HWND> little_children_before_bar_;
+    std::wstring little_bar_path_, little_bar_url_, last_little_bar_json_, last_little_theme_json_, last_little_saved_json_;
+    bool little_active_ = false;                    // window currently shown / accepting links
+    bool little_created_ = false;
+    std::wstring little_current_url_;
+    std::deque<std::wstring> little_queue_;         // pending links, oldest first, cap kLittleQueueCap
+    int little_tab_ = 0;                            // tab id of the page shown in the Little window (0 = none)
+    std::unique_ptr<Tab> little_page_;              // Little window's own page tab (moved into tabs_ by Open in space)
+    bool little_saved_open_ = false;
+    std::wstring little_saved_path_;
+    int little_bar_css_h_ = kLittleBarCssBase;      // bar height requested by the page (CSS px)
 
     // vertical tab sidebar (owned WS_POPUP floating over live page, lazy-created only in Vertical layout)
     HWND sidebar_hwnd_ = nullptr;
@@ -6388,6 +6573,36 @@ public:
     void RecordCmdBarUse(const std::wstring& id);
     void LoadCmdBarRecents();
     void SaveCmdBarRecents();
+    // Little Blake floating link window: bar controller (-17) + one page controller (little_tab_).
+    void OnLittleLink(const std::wstring& raw);
+    void EnsureLittleWindow_();
+    void EnsureLittleBarController_();
+    void StartLittleHostFromEnv_();
+    void CreateLittlePageController_(const std::wstring& url);
+    void LoadLittleCurrent_();
+    void PromoteNextLittle_();
+    void CloseLittle_();
+    void DestroyLittleWindow_(bool exit_if_only);
+    void CloseLittleForShutdown_();
+    void OnLittleOpenSpace_();
+    void OnLittleBarController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnLittleBarMessage(const std::wstring& msg);
+    void OnLittleBarNavDone();
+    void OnLittleReadyTimer_();
+    void PushLittleTheme();
+    void UpdateLittleBar_(bool force = false);
+    void PushLittleSaved_(bool force = false);
+    void LayoutLittle();
+    void RaiseLittleBar_();
+    void PlaceLittleWindow_();
+    void PersistLittleRect_();
+    void RevealMainWindow_();
+    void StartMainShellFromEnv_();
+    void SaveLittleCurrent_();
+    void OpenLittleSaved_(int idx);
+    void RemoveLittleSaved_(int idx);
+    void SetLittleBarHeight_(int css_h);
+    std::wstring LittleSavedJson_() const;
     bool IsChromeExtPinned(const std::wstring& id) const;
     void SetChromeExtPinned(const std::wstring& id, bool pin);
     void ToggleChromeExtPin(const std::wstring& id);
@@ -6625,6 +6840,7 @@ public:
     // tabs
     Tab* FindTab(int id) {
         for (auto& t : tabs_) if (t->id == id) return t.get();
+        if (little_tab_ && id == little_tab_ && little_page_) return little_page_.get();
         return nullptr;
     }
     Tab* ActiveTab() { return FindTab(active_id_); }
@@ -6684,7 +6900,7 @@ public:
     void UpdateNavState(Tab* t, ICoreWebView2* wv);
     void BlockRequest(ICoreWebView2WebResourceRequestedEventArgs* args);
     void CreateUiController();
-    void CreateTabController(int id);
+    void CreateTabController(int id, HWND parent = nullptr);
 };
 
 // ---------------------------------------------------------------------------
@@ -6870,6 +7086,7 @@ struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompleted
         else if (id == -15) app->OnPeekController(hr, c);
         else if (id == -16) app->OnPeekBarController(hr, c);
         else if (id == -14) app->OnCmdBarController(hr, c);
+        else if (id == -17) app->OnLittleBarController(hr, c);
         else app->OnTabController(id, hr, c);
         return S_OK;
     }
@@ -6963,6 +7180,7 @@ struct WindowCloseCb : ComBase<ICoreWebView2WindowCloseRequestedEventHandler> {
         if (!app || app->shutting_down_) return S_OK;
         if (id == -4) app->HideExtPopup();
         else if (id == -15) app->ClosePeek(true);
+        else if (app->little_tab_ && id == app->little_tab_) app->CloseLittle_(); // window.close() in Little closes Little
         else app->CloseTab(id);
         return S_OK;
     }
@@ -8223,6 +8441,8 @@ void App::OnPermissionRequested(int id, ICoreWebView2PermissionRequestedEventArg
     }
     // Sound never shows Blake's prompt; if its default was edited to "ask", leave it to the engine.
     if (pid == L"autoplay") return;
+    // Little Blake never prompts for page permissions (no permission UI there): deny.
+    { Tab* lpt = FindTab(id); if (lpt && lpt->is_little) { args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY); return; } }
     // "Allow this time": remembered while this tab stays on this site (survives refresh, ends when
     // the tab moves to another host or closes).
     if (id > 0) {
@@ -8975,6 +9195,13 @@ void App::RequestCloseWindow() {
 void App::CloseWindowNow() {
     if (shutting_down_) return;
     HWND h = hwnd_;
+    if (little_only_ && !main_shell_started_) {
+        // Little-only host: the hidden owner never started the main shell and holds no tabs, so
+        // closing it (WM_CLOSE, logoff, env failure) must not overwrite session.txt with an empty session.
+        Shutdown();
+        if (h) DestroyWindow(h);
+        return;
+    }
     // Everything is saved locally as it changes; save the remaining window state (session or
     // workspace tabs) right now so the cloud hand-off below syncs exactly what is open.
     if (workspace_id_.empty()) SaveSession();
@@ -10164,6 +10391,8 @@ void App::ApplyCloudStatus(const cloud::Status& st) {
 }
 
 void App::InitCloud() {
+    if (cloud_inited_) return;
+    cloud_inited_ = true;
     // Blake Cloud Service account and sync state are shared by every window and always live in
     // the root data folder (a workspace window's data_dir_ is its own isolated folder).
     cloud_cfg_ = cloud::LoadConfig(root_data_dir_);
@@ -11236,6 +11465,9 @@ bool App::OnCreate() {
     peek_bar_url_ = FileUrlFromPath(peek_bar_path_);
     cmdbar_path_ = ui_dir_ + L"\\cmdbar.html";
     cmdbar_url_ = FileUrlFromPath(cmdbar_path_);
+    little_bar_path_ = ui_dir_ + L"\\little.html";
+    little_bar_url_ = FileUrlFromPath(little_bar_path_);
+    little_saved_path_ = data_dir_ + L"\\little_saved.txt";
     run_dir_ = data_dir_ + L"\\run";
     CreateDirectoryW(run_dir_.c_str(), nullptr);
     panel_path_ = data_dir_ + L"\\ui\\shields\\panel.html";
@@ -11258,7 +11490,7 @@ bool App::OnCreate() {
     if (!incognito_) WsRemoveOrphanDataDirs(root_data_dir_, workspaces_, workspace_id_);
     // Workspace windows keep their tabs in the workspace's saved set, not in sessions or crash
     // snapshots, so the normal-window recovery bookkeeping is skipped for them.
-    if (workspace_id_.empty() && !incognito_ && hwnd_) {
+    if (workspace_id_.empty() && !incognito_ && !little_only_ && hwnd_) {
         // This window's live page snapshot (see CheckCrashRecovery). Stale snapshots from a previous run
         // are collected first, then this window registers its own file.
         CheckCrashRecovery();
@@ -11300,7 +11532,7 @@ bool App::OnCreate() {
     RefreshMusic(false);
     RequestThemePalette();   // build the wallpaper palette in the background at startup
     StartEnvironment();
-    InitCloud();
+    if (!little_only_) InitCloud();
     return true;
 }
 
@@ -11320,6 +11552,7 @@ void App::WriteUiFiles() {
     WriteUtf8File(restore_path_, ui::kRestoreHtml);
     WriteUtf8File(peek_bar_path_, ui::kPeekBarHtml);
     WriteUtf8File(cmdbar_path_, ui::kCmdBarHtml);
+    WriteUtf8File(little_bar_path_, ui::kLittleBarHtml);
     WriteUtf8File(panel_path_, kPanelHtml);
     WriteUtf8File(lists_path_, kListsHtml);
     WriteUtf8File(settings_page_path_, kSettingsHtml);
@@ -11407,6 +11640,7 @@ void App::LoadSettings() {
     }
     zoom_mgr_.LoadState();
     chrome_h_ = CalcChromeHeight();
+    little_enabled_ = settings_.little_blake;
     settings_loaded_ = true;
     EnsureWallLum(CurrentWallToken());
 }
@@ -13900,6 +14134,23 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"see_through_alpha") {
         int n = std::max(120, std::min(245, _wtoi(v.c_str())));
         settings_.see_through_alpha = n;
+    } else if (k == L"little_blake") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.little_blake = b; little_enabled_ = b; }
+    } else if (k == L"little_x" || k == L"little_y" || k == L"little_w" || k == L"little_h") {
+        // x/y are screen coordinates and may be negative on monitors left of / above the primary.
+        const bool signed_xy = (k == L"little_x" || k == L"little_y");
+        size_t i = 0;
+        if (signed_xy && !v.empty() && v[0] == L'-') i = 1;
+        ok = v.size() > i && v.size() <= (signed_xy ? 6u : 5u);
+        for (; i < v.size() && ok; ++i) if (v[i] < L'0' || v[i] > L'9') ok = false;
+        int n = ok ? _wtoi(v.c_str()) : 0;
+        if (ok && n >= (signed_xy ? -32000 : 0) && n <= 32000) {
+            if (k == L"little_x") settings_.little_x = n;
+            else if (k == L"little_y") settings_.little_y = n;
+            else if (k == L"little_w") settings_.little_w = n;
+            else settings_.little_h = n;
+        } else ok = false;
     } else {
         ok = false;
     }
@@ -14007,6 +14258,11 @@ std::string App::SettingsFileText() const {
     ws("recolor_exceptions", settings_.recolor_exceptions.empty() ? L"-" : settings_.recolor_exceptions);
     wb("see_through", settings_.see_through);
     data += "see_through_alpha=" + std::to_string(settings_.see_through_alpha) + "\r\n";
+    wb("little_blake", settings_.little_blake);
+    data += "little_x=" + std::to_string(settings_.little_x) + "\r\n";
+    data += "little_y=" + std::to_string(settings_.little_y) + "\r\n";
+    data += "little_w=" + std::to_string(settings_.little_w) + "\r\n";
+    data += "little_h=" + std::to_string(settings_.little_h) + "\r\n";
     return data;
 }
 
@@ -14507,6 +14763,7 @@ void App::ApplyThemePaletteChange() {
     SyncPageRecolor();
     PushPeekTheme();
     PushCmdBarTheme();
+    PushLittleTheme();
 }
 
 void App::ApplySeeThrough() {
@@ -21312,7 +21569,7 @@ void App::OnDownloadStarting(int id, ICoreWebView2DownloadStartingEventArgs* arg
         wcsncpy_s(chosen, _countof(chosen), file.c_str(), _TRUNCATE);
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = hwnd_;
+        { Tab* dt = FindTab(id); ofn.hwndOwner = (dt && dt->is_little && little_hwnd_) ? little_hwnd_ : hwnd_; }
         ofn.lpstrInitialDir = init_dir.c_str();
         ofn.lpstrFile = chosen;
         ofn.nMaxFile = (DWORD)_countof(chosen);
@@ -21593,8 +21850,9 @@ void App::CreateUiController() {
     cb->Release();
     (void)hr;
 }
-void App::CreateTabController(int id) {
+void App::CreateTabController(int id, HWND parent) {
     if (!env_) return;
+    HWND target = parent ? parent : hwnd_;
     auto* cb = new ControllerCb(this, id);
     Tab* t = FindTab(id);
     if (t && !t->container.empty()) {
@@ -21613,7 +21871,7 @@ void App::CreateTabController(int id) {
                         o3->put_DefaultBackgroundColor(ControllerBg(0));
                         o3->Release();
                     }
-                    hr = env10->CreateCoreWebView2ControllerWithOptions(hwnd_, opts, cb);
+                    hr = env10->CreateCoreWebView2ControllerWithOptions(target, opts, cb);
                 }
                 opts->Release();
                 env10->Release();
@@ -21630,7 +21888,7 @@ void App::CreateTabController(int id) {
         ScheduleState();
         return;
     }
-    HRESULT hr = CreateControllerWithBg(env_, hwnd_, nullptr, ControllerBg(0), cb);
+    HRESULT hr = CreateControllerWithBg(env_, target, nullptr, ControllerBg(0), cb);
     cb->Release();
     (void)hr;
 }
@@ -21638,7 +21896,8 @@ void App::CreateTabController(int id) {
 void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
     if (shutting_down_) return;
     if (FAILED(hr) || !env) {
-        MessageBoxW(hwnd_, L"Could not start the Microsoft Edge WebView2 engine. Please install the WebView2 Runtime.", L"Blake", MB_OK | MB_ICONERROR);
+        // Little-only host has an invisible owner: never block on a message box, just exit quietly.
+        if (!little_only_) MessageBoxW(hwnd_, L"Could not start the Microsoft Edge WebView2 engine. Please install the WebView2 Runtime.", L"Blake", MB_OK | MB_ICONERROR);
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         return;
     }
@@ -21756,6 +22015,23 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
             if (shields_ready_) shields_.refresh_lists();
         }
     }
+    if (little_only_ && !main_shell_started_) { StartLittleHostFromEnv_(); return; }
+    StartMainShellFromEnv_();
+}
+
+void App::StartMainShellFromEnv_() {
+    if (main_shell_started_) return;
+    main_shell_started_ = true;
+    if (little_active_ && little_hwnd_ && env_) {
+        EnsureLittleBarController_();
+        if (!little_page_ && IsHttpUrlText(little_current_url_)) CreateLittlePageController_(little_current_url_);
+    }
+    if (!ui_registered_ && !incognito_) {
+        ui_registered_ = true;
+        UiWindowRegister();
+        LaunchBgWatcher(ResolveAppDataDir());
+    }
+    if (!cloud_inited_) InitCloud();
     CreateUiController();
     if (settings_.layout == L"vertical") { EnsureSidebarController(); EnsureWinCtlController(); }
     UpdateFramelessTimer();
@@ -21887,7 +22163,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     t->controller = c;
     c->AddRef();
     SetPalControllerBg(c, 0);
-    ApplyControllerScale(c, hwnd_);
+    ApplyControllerScale(c, (t->is_little && little_hwnd_) ? little_hwnd_ : hwnd_);
     if (FAILED(c->get_CoreWebView2(&t->webview)) || !t->webview) {
         c->Close();
         c->Release();
@@ -21896,10 +22172,10 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     }
     ICoreWebView2Settings* st = nullptr;
     if (SUCCEEDED(t->webview->get_Settings(&st)) && st) {
-        st->put_AreDefaultContextMenusEnabled(TRUE);
+        st->put_AreDefaultContextMenusEnabled(t->is_little ? FALSE : TRUE);
         st->put_IsStatusBarEnabled(FALSE);
-        st->put_IsZoomControlEnabled(TRUE);
-        st->put_AreDevToolsEnabled(TRUE);
+        st->put_IsZoomControlEnabled(t->is_little ? FALSE : TRUE);
+        st->put_AreDevToolsEnabled(t->is_little ? FALSE : TRUE);
         st->put_IsBuiltInErrorPageEnabled(TRUE);
         {
             ICoreWebView2Settings6* s6 = nullptr;
@@ -21910,7 +22186,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         }
         // The Settings page records keyboard shortcuts (Settings > System): WebView2 must not eat
         // its own browser accelerators (Ctrl+F, F5, Ctrl+P, F12, ...) while the user presses keys.
-        if (t->is_settings) {
+        if (t->is_settings || t->is_little) {
             ICoreWebView2Settings3* st3 = nullptr;
             if (SUCCEEDED(st->QueryInterface(wv_iid<ICoreWebView2Settings3>(), reinterpret_cast<void**>(&st3))) && st3) {
                 st3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
@@ -21927,7 +22203,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new SourceCb(this, id); wv->add_SourceChanged(h, &t->t_src); h->Release(); }
     { auto* h = new NewWinCb(this, id); wv->add_NewWindowRequested(h, &t->t_newwin); h->Release(); }
     { auto* h = new WindowCloseCb(this, id); wv->add_WindowCloseRequested(h, &t->t_close); h->Release(); }
-    {
+    if (!t->is_little) {
         // Containers: add "Open link in new container" to the page's link context menu (only while enabled).
         ICoreWebView2_11* wv11 = nullptr;
         if (SUCCEEDED(wv->QueryInterface(wv_iid<ICoreWebView2_11>(), reinterpret_cast<void**>(&wv11))) && wv11) {
@@ -21958,11 +22234,13 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kDevicePickJs, h); h->Release(); }
     // Codec policy: on YouTube, steer playback to hardware-decoded VP9/H.264 when AV1 is software-only.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kCodecPolicyJs, h); h->Release(); }
-    // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame.
-    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
-    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
-    // Peek modifier prelude (window.__lbPeekMod) for this tab's detector.
-    RefreshPeekModScript(t);
+    // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame (main window only).
+    if (!t->is_little) {
+        { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
+        { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
+        // Peek modifier prelude (window.__lbPeekMod) for this tab's detector.
+        RefreshPeekModScript(t);
+    }
     // Page recolor engine: driven by the host through window.__lbRecolorSet(...).
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kRecolorJs, h); h->Release(); }
     { auto* h = new AccelCb(this, id); c->add_AcceleratorKeyPressed(h, &t->t_key); h->Release(); }
@@ -22015,7 +22293,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         add_script(ad);
     }
     add_script(injected::kPageToolsJs);
-    add_script(injected::kCwsButtonJs);
+    if (!t->is_little) add_script(injected::kCwsButtonJs);
     InstallTabExtensions(t);
 
     // Internal file:// pages (New Tab, Settings, Extensions) share Chromium's file://
@@ -22028,11 +22306,26 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     // when it really is the active page.
     t->controller->put_IsVisible(FALSE);
     t->visible = false;
-    ui_raise_pending_ = true; // the new page WebView must not cover the full-window chrome layer
-    Layout();
+    if (!t->is_little) ui_raise_pending_ = true; // the new page WebView must not cover the full-window chrome layer
+    if (t->is_little) {
+        t->visible = true;
+        t->has_bounds = false;
+        LayoutLittle();
+        RaiseLittleBar_();
+        UpdateLittleBar_(true);
+        PushLittleTheme();
+        PushLittleSaved_(true);
+    } else {
+        Layout();
+    }
     std::wstring target = t->pending_url.empty() ? CurrentNewTabUrl() : t->pending_url;
     t->pending_url.clear();
     wv->Navigate(target.c_str());
+    if (t->is_little) {
+        if (t->controller) t->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        ScheduleState();
+        return;
+    }
     if (id == active_id_ && !overlay_open_) FocusActiveContent();
     ScheduleState();
 }
@@ -22100,6 +22393,7 @@ void App::ReorderTab(int id, int before_id) {
 }
 
 void App::CloseTab(int id, bool remember) {
+    if (little_tab_ && id == little_tab_) return; // Little's page tab is not a main-window tab
     if (peek_state_ != PeekClosed && peek_owner_tab_ == id) ClosePeek(false);
     if (side_mask_active_) EndSideMask(false);
     HideShieldsPanel();
@@ -23019,7 +23313,7 @@ void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) 
     Tab* t = FindTab(id);
     if (!t || !args) return;
     if (searchbar_open_ && searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
-    HideShieldsPanel();
+    if (!t->is_little) HideShieldsPanel(); // main-window panel: Little navigations leave the main window alone
     LPWSTR uri = nullptr;
     args->get_Uri(&uri);
     std::wstring url = uri ? uri : L"";
@@ -23149,7 +23443,7 @@ void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) 
     if (legacy_block_ok && blocker_.enabled() && blocker_.IsBlocked(url)) {
         args->put_Cancel(TRUE);
         blocked_++;
-        ScheduleState();
+        if (!t->is_little) ScheduleState();
         return;
     }
     t->is_extensions = IsExtensionsUrl(url);
@@ -23172,6 +23466,7 @@ void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) 
     if (t->controller) {
         ApplyTabZoom(t);
     }
+    if (t->is_little) { UpdateLittleBar_(true); return; } // no main-window layout / state
     Layout();
     ScheduleState();
 }
@@ -23194,6 +23489,7 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         return;
     }
     if (id == -14) { OnCmdBarNavDone(); return; }
+    if (id == -17) { OnLittleBarNavDone(); return; }
     Tab* t = FindTab(id);
     if (!t || !args) return;
     BOOL ok = FALSE;
@@ -23238,14 +23534,14 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         }
         (void)est;
         if (ok && !t->is_newtab && !t->is_settings && !t->is_extensions) {
-            RecordHistory(t);
+            if (!t->is_little) RecordHistory(t); // Little browsing stays out of main history
             // Apply the single global zoom value universally on every page load.
             ApplyTabZoom(t);
             ApplyFontSizeToTab(t);
         }
         // Workspace windows: the load finished, so the tab's real title is known now. Refresh the
         // saved tab set (title and page URL) to match what is open.
-        if (!workspace_id_.empty() && t->container.empty() && !nav_url.empty()) {
+        if (!t->is_little && !workspace_id_.empty() && t->container.empty() && !nav_url.empty()) {
             const bool page = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
             if (page) ws_tab_urls_[t->id] = t->url; else ws_tab_urls_.erase(t->id);
             if (ws_tabs_ready_) WorkspaceSyncTabs();
@@ -23296,6 +23592,13 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
             }
         }
     }
+    if (t->is_little) {
+        if (!t->url.empty() && IsHttpUrlText(t->url)) little_current_url_ = t->url;
+        LayoutLittle();
+        UpdateLittleBar_(true);
+        PushLittleSaved_(true);
+        return;
+    }
     if (t->is_newtab) SendNewTabState(t);
     if (t->is_settings) SendSettingsPageState(t);
     if (t->is_extensions) SendExtensionsPageState(t);
@@ -23319,6 +23622,7 @@ void App::OnTitle(int id, ICoreWebView2* sender) {
     } else {
         FreeString(title);
     }
+    if (t->is_little) { UpdateLittleBar_(true); return; }
     RecordHistory(t);
     if (!workspace_id_.empty() && t->container.empty() && ws_tabs_ready_) WorkspaceSyncTabs();
     ScheduleState();
@@ -23328,7 +23632,7 @@ void App::OnHistory(int id, ICoreWebView2* sender) {
     Tab* t = FindTab(id);
     if (!t || !sender) return;
     UpdateNavState(t, sender);
-    ScheduleState();
+    if (!t->is_little) ScheduleState();
 }
 
 void App::OnSource(int id, ICoreWebView2* sender) {
@@ -23362,13 +23666,19 @@ void App::OnSource(int id, ICoreWebView2* sender) {
             t->is_newtab = false;
             t->url = url;
             if (t->title.empty()) t->title = HostLabel(url);
-            RecordHistory(t);
-            ScheduleState();
+            if (t->is_little) {
+                // Little browsing stays out of main history and never schedules main-window state.
+                little_current_url_ = url;
+                UpdateLittleBar_(true);
+            } else {
+                RecordHistory(t);
+                ScheduleState();
+            }
         }
         // Workspace windows: the tab now shows a different page (or an internal page), so update
         // the saved tab set to match. Internal pages (New Tab / Settings / Extensions) keep no
         // entry while they are shown.
-        if (!workspace_id_.empty() && t->container.empty()) {
+        if (!t->is_little && !workspace_id_.empty() && t->container.empty()) {
             const bool page = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
             auto prev = ws_tab_urls_.find(t->id);
             const bool had = prev != ws_tab_urls_.end();
@@ -23391,6 +23701,8 @@ void App::OnNewWindow(int id, ICoreWebView2NewWindowRequestedEventArgs* args) {
     // Permission dialog backup answer channel: the overlay's window.open(lbperm.invalid) is answered
     // here and dropped (Handled is already set, no window is created).
     if (TryPermAnswerUrl(id, url)) return;
+    if (id == kLittleBarCtlId) return;
+    { Tab* lnt = FindTab(id); if (lnt && lnt->is_little) { if (IsHttpUrlText(url)) OnLittleLink(url); return; } }
     if (id == -15) {
         // Links clicked inside the Peek preview navigate the preview in place (unless http(s)).
         if (IsHttpUrlText(url)) PeekNavigate(url);
@@ -23802,6 +24114,7 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     else if (id == -15) OnPeekMessage(msg);
     else if (id == -16) OnPeekBarMessage(msg);
     else if (id == -14) OnCmdBarMessage(msg);
+    else if (id == -17) OnLittleBarMessage(msg);
     else OnTabMessage(id, msg);
 }
 
@@ -25179,6 +25492,8 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) return;
     UINT vk = 0;
     args->get_VirtualKey(&vk);
+    if (id == -17) return;
+    { Tab* lat = FindTab(id); if (lat && lat->is_little) return; }
     if (id == -4) {
         if (vk == VK_ESCAPE) { HideExtPopup(); args->put_Handled(TRUE); }
         return;
@@ -25312,14 +25627,17 @@ static bool DeleteDirRecursive(const std::wstring& dir) {
 void App::Shutdown() {
     if (shutting_down_) return;
     cloud_clearing_on_exit_ = true;
-    if (incognito_) {
-        ClearBrowsingDataMask(15, true);
-    } else if (settings_.delete_on_exit) {
-        ClearBrowsingDataMask(settings_.delete_exit_mask, true);
+    if (!little_only_) {
+        if (incognito_) {
+            ClearBrowsingDataMask(15, true);
+        } else if (settings_.delete_on_exit) {
+            ClearBrowsingDataMask(settings_.delete_exit_mask, true);
+        }
+        if (workspace_id_.empty()) SaveSession();
+        else WorkspaceSyncTabs();
     }
-    if (workspace_id_.empty()) SaveSession();
-    else WorkspaceSyncTabs();
     shutting_down_ = true;
+    CloseLittleForShutdown_();
     music_.Stop();
     key_sounds_.Shutdown();
     // Hide the owned popup windows first: WebView teardown below can take a moment, and the popups
@@ -25347,6 +25665,7 @@ void App::Shutdown() {
         cloud_timer_armed_ = false;
         KillTimer(hwnd_, kTimerMusic);
         KillTimer(hwnd_, kTimerPeekReveal);
+        KillTimer(hwnd_, kTimerLittleReady);
         KillTimer(hwnd_, 2);
     }
     if (toast_hwnd_) { DestroyWindow(toast_hwnd_); toast_hwnd_ = nullptr; }
@@ -25483,6 +25802,730 @@ void App::Shutdown() {
     if (hwnd_) KillTimer(hwnd_, kTimerContainerCleanup);
     if (env_) { env_->Release(); env_ = nullptr; }
     if (bg_brush_) { DeleteObject(bg_brush_); bg_brush_ = nullptr; }
+}
+
+void App::CloseLittleForShutdown_() {
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (little_bar_controller_) little_bar_controller_->Close();
+    if (little_bar_webview_) { little_bar_webview_->Release(); little_bar_webview_ = nullptr; }
+    if (little_bar_controller_) { little_bar_controller_->Release(); little_bar_controller_ = nullptr; }
+    little_bar_hwnd_ = nullptr;
+    little_bar_created_ = false;
+    little_bar_ready_ = false;
+    little_bar_reloaded_ = false;
+    little_tok_msg_ = {};
+    little_tok_nav_ = {};
+    if (little_page_) {
+        if (little_page_->controller) little_page_->controller->Close();
+        if (little_page_->controller) { little_page_->controller->Release(); little_page_->controller = nullptr; }
+        if (little_page_->webview) { little_page_->webview->Release(); little_page_->webview = nullptr; }
+        little_page_.reset();
+    }
+    little_tab_ = 0;
+    HWND lh = little_hwnd_;
+    little_hwnd_ = nullptr;
+    if (lh) DestroyWindow(lh);
+    little_active_ = false;
+    little_queue_.clear();
+    little_saved_open_ = false;
+    little_created_ = false;
+}
+
+void App::DestroyLittleWindow_(bool exit_if_only) {
+    // The rect is persisted by LittleWndProc on WM_EXITSIZEMOVE / WM_DESTROY (once per change).
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (little_bar_controller_) little_bar_controller_->Close();
+    if (little_bar_webview_) { little_bar_webview_->Release(); little_bar_webview_ = nullptr; }
+    if (little_bar_controller_) { little_bar_controller_->Release(); little_bar_controller_ = nullptr; }
+    little_bar_hwnd_ = nullptr;
+    little_bar_created_ = false;
+    little_bar_ready_ = false;
+    little_bar_reloaded_ = false;
+    little_tok_msg_ = {};
+    little_tok_nav_ = {};
+    if (little_page_) {
+        if (little_page_->controller) little_page_->controller->Close();
+        if (little_page_->controller) { little_page_->controller->Release(); little_page_->controller = nullptr; }
+        if (little_page_->webview) { little_page_->webview->Release(); little_page_->webview = nullptr; }
+        little_page_.reset();
+    }
+    little_tab_ = 0;
+    HWND lh = little_hwnd_;
+    little_hwnd_ = nullptr;
+    if (lh) DestroyWindow(lh);
+    little_active_ = false;
+    little_created_ = false;
+    little_queue_.clear();
+    little_current_url_.clear();
+    little_saved_open_ = false;
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    if (exit_if_only && little_only_) {
+        Shutdown();
+        if (hwnd_) DestroyWindow(hwnd_);
+    }
+}
+
+void App::RevealMainWindow_() {
+    if (!hwnd_) return;
+    if (!main_shell_started_) {
+        little_only_ = false;
+        pending_show_ = true;
+        start_transparent_ = true;
+        show_cmd_ = SW_SHOWNORMAL;
+        SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
+        SetTimer(hwnd_, kTimerReveal, 3000, nullptr);
+        // Only start the shell once the WebView2 environment exists; OnEnvCreated starts it otherwise.
+        if (env_) StartMainShellFromEnv_();
+        SetForegroundWindow(hwnd_);
+        return;
+    }
+    little_only_ = false;
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    else ShowWindow(hwnd_, SW_SHOW); // SW_SHOW keeps a maximized window maximized
+    SetForegroundWindow(hwnd_);
+}
+
+void App::PlaceLittleWindow_() {
+    if (!little_hwnd_) return;
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = GetSystemMetrics(SM_CXSCREEN); wa.bottom = GetSystemMetrics(SM_CYSCREEN); }
+    int x = 0, y = 0, w = 0, h = 0;
+    if (settings_.little_w > 0 && settings_.little_h > 0) {
+        RECT saved{ settings_.little_x, settings_.little_y, settings_.little_x + settings_.little_w, settings_.little_y + settings_.little_h };
+        HMONITOR mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+        RECT work = wa;
+        if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+        UINT dpi = 96;
+        typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT*, UINT*);
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        bool shcore_loaded = false;
+        if (!shcore) { shcore = LoadLibraryW(L"shcore.dll"); shcore_loaded = (shcore != nullptr); }
+        if (shcore) {
+            auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+            if (fn) { UINT dx = 96, dy = 96; if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx) dpi = dx; }
+            if (shcore_loaded) FreeLibrary(shcore);
+        }
+        int minW = MulDiv(320, (int)dpi, 96), minH = MulDiv(200, (int)dpi, 96);
+        int workW = (int)(work.right - work.left), workH = (int)(work.bottom - work.top);
+        w = settings_.little_w; h = settings_.little_h;
+        if (w < minW) w = minW;
+        if (h < minH) h = minH;
+        if (workW > 0 && w > workW) w = workW;
+        if (workH > 0 && h > workH) h = workH;
+        x = settings_.little_x; y = settings_.little_y;
+        if (x + w > work.right) x = (int)work.right - w;
+        if (y + h > work.bottom) y = (int)work.bottom - h;
+        if (x < work.left) x = (int)work.left;
+        if (y < work.top) y = (int)work.top;
+    } else {
+        UINT dpi = GetDpiForWindow(little_hwnd_);
+        if (!dpi) dpi = GetDpiForSystem();
+        if (!dpi) dpi = 96;
+        w = MulDiv(520, (int)dpi, 96);
+        h = MulDiv(380, (int)dpi, 96);
+        int margin = MulDiv(24, (int)dpi, 96);
+        int workW = (int)(wa.right - wa.left), workH = (int)(wa.bottom - wa.top);
+        if (w > workW) w = workW;
+        if (h > workH) h = workH;
+        x = (int)wa.right - margin - w;
+        y = (int)wa.bottom - margin - h;
+        if (x < wa.left) x = (int)wa.left;
+        if (y < wa.top) y = (int)wa.top;
+    }
+    SetWindowPos(little_hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void App::PersistLittleRect_() {
+    if (!little_hwnd_ || !settings_loaded_) return;
+    RECT r{};
+    if (!GetWindowRect(little_hwnd_, &r)) return;
+    int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
+    if (w <= 0 || h <= 0) return;
+    SetSetting(L"little_x", std::to_wstring((int)r.left), false);
+    SetSetting(L"little_y", std::to_wstring((int)r.top), false);
+    SetSetting(L"little_w", std::to_wstring(w), false);
+    SetSetting(L"little_h", std::to_wstring(h), false);
+    SaveSettings();
+}
+
+void App::EnsureLittleWindow_() {
+    if (little_hwnd_) return;
+    little_bar_css_h_ = kLittleBarCssBase;
+    little_bar_ready_ = false;
+    little_bar_reloaded_ = false;
+    little_bar_created_ = false;
+    little_bar_hwnd_ = nullptr;
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    // Unowned on purpose: an owned popup is auto-hidden by Windows while its owner (the main
+    // window) is minimized. Lifecycle is managed explicitly by DestroyLittleWindow_/Shutdown.
+    little_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kLittleClass, L"Little Blake",
+                                   WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                   100, 100, 640, 480, nullptr, nullptr, hinst_, this);
+    if (!little_hwnd_) return;
+    little_created_ = true;
+    PlaceLittleWindow_();
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(little_hwnd_, 20, &dark, sizeof(dark));
+    int corner = 2;
+    DwmSetWindowAttribute(little_hwnd_, 33, &corner, sizeof(corner));
+}
+
+void App::EnsureLittleBarController_() {
+    if (!little_hwnd_ || !env_ || little_bar_created_) return;
+    little_bar_created_ = true;
+    little_children_before_bar_.clear();
+    for (HWND ch = GetWindow(little_hwnd_, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) little_children_before_bar_.push_back(ch);
+    auto* cb = new ControllerCb(this, kLittleBarCtlId);
+    HRESULT hr = CreateControllerWithBg(env_, little_hwnd_, nullptr, ControllerBg(2), cb);
+    cb->Release();
+    (void)hr;
+}
+
+void App::OnLittleBarController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) { c->Close(); c->Release(); } return; }
+    if (FAILED(hr) || !c || !little_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        little_bar_created_ = false;
+        little_bar_ready_ = false;
+        return;
+    }
+    // Stale completion: the Little window this controller was requested for is gone (closed and
+    // possibly recreated). Drop the newcomer without touching the current window's state.
+    HWND parent = nullptr;
+    if (FAILED(c->get_ParentWindow(&parent)) || parent != little_hwnd_) {
+        c->Close();
+        c->Release();
+        return;
+    }
+    little_bar_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, little_hwnd_);
+    for (HWND ch = GetWindow(little_hwnd_, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+        if (std::find(little_children_before_bar_.begin(), little_children_before_bar_.end(), ch) != little_children_before_bar_.end()) continue;
+        wchar_t cls[64] = {};
+        if (GetClassNameW(ch, cls, 64) && wcsstr(cls, L"Chrome_WidgetWin")) { little_bar_hwnd_ = ch; break; }
+    }
+    if (FAILED(c->get_CoreWebView2(&little_bar_webview_)) || !little_bar_webview_) {
+        c->Close(); c->Release(); little_bar_controller_ = nullptr;
+        little_bar_created_ = false; little_bar_ready_ = false;
+        return;
+    }
+    little_bar_reloaded_ = false;
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(little_bar_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->put_IsZoomControlEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, little_bar_webview_);
+    { auto* h = new MessageCb(this, kLittleBarCtlId); little_bar_webview_->add_WebMessageReceived(h, &little_tok_msg_); h->Release(); }
+    { auto* h = new NavDoneCb(this, kLittleBarCtlId); little_bar_webview_->add_NavigationCompleted(h, &little_tok_nav_); h->Release(); }
+    { auto* h = new AccelCb(this, kLittleBarCtlId); c->add_AcceleratorKeyPressed(h, nullptr); h->Release(); }
+    LayoutLittle();
+    RaiseLittleBar_();
+    little_bar_webview_->Navigate(little_bar_url_.c_str());
+    if (hwnd_) SetTimer(hwnd_, kTimerLittleReady, 3000, nullptr);
+}
+
+void App::OnLittleBarNavDone() {
+    if (shutting_down_) return;
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (!little_bar_ready_) {
+        // Navigation can complete before the bar page's first message reaches us. Pushing now would
+        // be lost (the page is not listening yet) and the later "littlebarsize" would be ignored as
+        // already ready, leaving the bar stuck on "Loading...". Wait for that first message instead
+        // (the page always sends one as soon as its script runs), with the timer as a fallback.
+        if (hwnd_) SetTimer(hwnd_, kTimerLittleReady, 1500, nullptr);
+        return;
+    }
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    PushLittleTheme();
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+    LayoutLittle();
+}
+
+void App::OnLittleReadyTimer_() {
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (shutting_down_ || little_bar_ready_ || !little_bar_webview_) return;
+    if (!little_bar_reloaded_) {
+        // The bar page never sent its first message. Reopening Little in the same process can leave
+        // the new bar document with a dead WebMessage channel (the script runs, but nothing reaches
+        // the host and host pushes are never seen). Reloading the bar once gives it a fresh document
+        // and channel; "littlebarsize" from the reloaded page then completes the handshake.
+        little_bar_reloaded_ = true;
+        last_little_bar_json_.clear();
+        last_little_theme_json_.clear();
+        last_little_saved_json_.clear();
+        little_bar_webview_->Reload();
+        if (hwnd_) SetTimer(hwnd_, kTimerLittleReady, 2500, nullptr);
+        return;
+    }
+    little_bar_ready_ = true;
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    PushLittleTheme();
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+    LayoutLittle();
+}
+
+void App::OnLittleBarMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"littleshow") {
+        little_saved_open_ = !little_saved_open_;
+        PushLittleSaved_(true);
+        return;
+    }
+    if (msg == L"littlesave") {
+        SaveLittleCurrent_();
+        little_saved_open_ = true;
+        PushLittleSaved_(true);
+        return;
+    }
+    if (msg == L"littleopen") { OnLittleOpenSpace_(); return; }
+    if (msg == L"littleclose") { CloseLittle_(); return; }
+    if (msg == L"littledrag") {
+        if (little_hwnd_) {
+            ReleaseCapture();
+            SendMessageW(little_hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+        return;
+    }
+    size_t sp = msg.find(L' ');
+    std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
+    std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
+    if (cmd == L"littlebarsize") {
+        if (!arg.empty()) SetLittleBarHeight_(_wtoi(arg.c_str()));
+        return;
+    }
+    if (cmd == L"littlesavedopen" || cmd == L"littlesavedremove") {
+        if (arg.empty() || arg.size() > 6) return;
+        for (wchar_t ch : arg) if (ch < L'0' || ch > L'9') return;
+        int idx = _wtoi(arg.c_str());
+        if (cmd == L"littlesavedopen") OpenLittleSaved_(idx);
+        else RemoveLittleSaved_(idx);
+        return;
+    }
+}
+
+void App::SetLittleBarHeight_(int css_h) {
+    if (css_h < kLittleBarCssBase) css_h = kLittleBarCssBase;
+    if (css_h > kLittleBarCssMax) css_h = kLittleBarCssMax;
+    little_bar_css_h_ = css_h;
+    if (!little_bar_ready_) {
+        little_bar_ready_ = true;
+        if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+        last_little_bar_json_.clear();
+        last_little_theme_json_.clear();
+        last_little_saved_json_.clear();
+        PushLittleTheme();
+        UpdateLittleBar_(true);
+        PushLittleSaved_(true);
+    }
+    LayoutLittle();
+}
+
+void App::LayoutLittle() {
+    if (!little_hwnd_) return;
+    UINT dpi = GetDpiForWindow(little_hwnd_);
+    if (!dpi) dpi = 96;
+    RECT rc{};
+    GetClientRect(little_hwnd_, &rc);
+    int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    int barH = MulDiv(std::max(kLittleBarCssBase, std::min(kLittleBarCssMax, little_bar_css_h_)), (int)dpi, 96);
+    if (barH > h) barH = h;
+    if (little_bar_controller_) {
+        RECT br{ 0, 0, w, barH };
+        little_bar_controller_->put_Bounds(br);
+        little_bar_controller_->put_IsVisible(TRUE);
+    }
+    if (little_page_ && little_page_->controller) {
+        RECT pr{ 0, barH, w, h };
+        if (!little_page_->visible || !little_page_->has_bounds || !EqualRect(&little_page_->last_bounds, &pr)) {
+            little_page_->controller->put_Bounds(pr);
+            little_page_->last_bounds = pr;
+            little_page_->has_bounds = true;
+        }
+        little_page_->controller->put_IsVisible(TRUE);
+        little_page_->visible = true;
+    }
+    RaiseLittleBar_();
+}
+
+void App::RaiseLittleBar_() {
+    if (little_bar_hwnd_ && IsWindow(little_bar_hwnd_)) {
+        SetWindowPos(little_bar_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+void App::PushLittleTheme() {
+    if (!little_bar_webview_ || !little_bar_ready_) return;
+    UiPalette p = CurrentPalette();
+    std::wstring j = L"{\"type\":\"theme\",\"bg\":\"" + UiHex(p.bg1) + L"\",\"bg2\":\"" + UiHex(p.bg2) +
+                    L"\",\"surface\":\"" + UiHex(p.cardBase) + L"\",\"surface2\":\"" + UiHex(p.hover) +
+                    L"\",\"text\":\"" + UiHex(p.text) + L"\",\"muted\":\"" + UiHex(p.muted) +
+                    L"\",\"border\":\"" + UiHex(p.line) + L"\",\"accent\":\"" + UiHex(p.accent) +
+                    L"\",\"accentText\":\"" + UiHex(p.ink) + L"\",\"hl\":\"" + UiHex(p.accentHi) + L"\"}";
+    if (j == last_little_theme_json_) return;
+    last_little_theme_json_ = j;
+    little_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::UpdateLittleBar_(bool force) {
+    if (!little_bar_webview_ || !little_bar_ready_) return;
+    std::wstring title = little_page_ ? little_page_->title : std::wstring();
+    if (title.empty()) title = HostLabel(little_current_url_);
+    bool loading = little_page_ ? little_page_->loading : true;
+    std::wstring j = L"{\"type\":\"bar\",\"url\":\"" + JsonEscape(little_current_url_) + L"\",\"title\":\"" + JsonEscape(title) +
+                     L"\",\"loading\":" + (loading ? L"true" : L"false") + L",\"queue\":" + std::to_wstring(little_queue_.size()) + L"}";
+    if (!force && j == last_little_bar_json_) return;
+    last_little_bar_json_ = j;
+    little_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+std::wstring App::LittleSavedJson_() const {
+    std::vector<LittleSavedItem> items;
+    {
+        LittleSavedLock lock;
+        items = ReadLittleSavedFile(little_saved_path_);
+    }
+    std::wstring j = L"{\"type\":\"saved\",\"open\":";
+    j += little_saved_open_ ? L"true" : L"false";
+    j += L",\"items\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) j += L",";
+        j += L"{\"url\":\"" + JsonEscape(items[i].url) + L"\",\"title\":\"" + JsonEscape(items[i].title) +
+             L"\",\"date\":\"" + JsonEscape(items[i].date) + L"\"}";
+    }
+    j += L"]}";
+    return j;
+}
+
+void App::PushLittleSaved_(bool force) {
+    if (!little_bar_webview_ || !little_bar_ready_) return;
+    std::wstring j = LittleSavedJson_();
+    if (!force && j == last_little_saved_json_) return;
+    last_little_saved_json_ = j;
+    little_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::SaveLittleCurrent_() {
+    std::wstring url = little_current_url_;
+    if (url.empty() && little_page_) url = little_page_->url;
+    url = Trim(url);
+    if (url.empty() || !IsHttpUrlText(url) || url.size() > kLittleUrlMax) return;
+    std::wstring title = little_page_ ? little_page_->title : std::wstring();
+    title = Trim(title);
+    if (title.empty()) title = HostLabel(url);
+    if (title.size() > 1024) title.resize(1024);
+    LittleSavedItem it;
+    it.url = url;
+    it.title = title;
+    it.date = LittleToday();
+    LittleSavedLock lock;
+    std::vector<LittleSavedItem> items = ReadLittleSavedFile(little_saved_path_);
+    std::wstring key = WsUrlKey(url);
+    items.erase(std::remove_if(items.begin(), items.end(), [&](const LittleSavedItem& x) { return WsUrlKey(x.url) == key; }), items.end());
+    items.insert(items.begin(), it);
+    if (items.size() > 500) items.resize(500);
+    WriteLittleSavedFile(little_saved_path_, items);
+}
+
+void App::OpenLittleSaved_(int idx) {
+    if (idx < 0) return;
+    LittleSavedItem it;
+    {
+        LittleSavedLock lock;
+        auto items = ReadLittleSavedFile(little_saved_path_);
+        if (idx >= (int)items.size()) return;
+        it = items[idx];
+    }
+    if (!IsHttpUrlText(it.url)) return;
+    little_saved_open_ = false;
+    little_current_url_ = it.url;
+    if (little_page_) {
+        little_page_->url = it.url;
+        little_page_->title = it.title.empty() ? HostLabel(it.url) : it.title;
+        little_page_->loading = true;
+        if (little_page_->webview) little_page_->webview->Navigate(it.url.c_str());
+    } else if (env_ && little_hwnd_) {
+        CreateLittlePageController_(it.url);
+    }
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+}
+
+void App::RemoveLittleSaved_(int idx) {
+    if (idx < 0) return;
+    LittleSavedLock lock;
+    auto items = ReadLittleSavedFile(little_saved_path_);
+    if (idx >= (int)items.size()) return;
+    items.erase(items.begin() + idx);
+    WriteLittleSavedFile(little_saved_path_, items);
+    last_little_saved_json_.clear();
+    PushLittleSaved_(true);
+}
+
+void App::CreateLittlePageController_(const std::wstring& url) {
+    if (!env_ || !little_hwnd_ || !IsHttpUrlText(url)) return;
+    if (little_page_) return;
+    auto t = std::make_unique<Tab>();
+    t->id = next_id_++;
+    t->is_little = true;
+    t->is_newtab = false;
+    t->is_settings = false;
+    t->is_extensions = false;
+    t->url = url;
+    t->pending_url = url;
+    t->loading = true;
+    t->title = HostLabel(url);
+    int id = t->id;
+    little_tab_ = id;
+    little_page_ = std::move(t);
+    CreateTabController(id, little_hwnd_);
+}
+
+void App::LoadLittleCurrent_() {
+    if (!IsHttpUrlText(little_current_url_) || little_current_url_.size() > kLittleUrlMax) return;
+    little_saved_open_ = false;
+    if (little_page_ && little_page_->webview) {
+        little_page_->url = little_current_url_;
+        little_page_->title = HostLabel(little_current_url_);
+        little_page_->loading = true;
+        little_page_->webview->Navigate(little_current_url_.c_str());
+    } else if (!little_page_ && env_ && little_hwnd_) {
+        CreateLittlePageController_(little_current_url_);
+    }
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+}
+
+void App::PromoteNextLittle_() {
+    if (little_queue_.empty()) return;
+    std::wstring url = little_queue_.front();
+    little_queue_.pop_front();
+    little_current_url_ = url;
+    little_saved_open_ = false;
+    if (little_page_ && little_page_->webview) {
+        little_page_->url = url;
+        little_page_->title = HostLabel(url);
+        little_page_->loading = true;
+        little_page_->webview->Navigate(url.c_str());
+    } else if (!little_page_ && env_ && little_hwnd_) {
+        CreateLittlePageController_(url);
+    }
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+}
+
+void App::CloseLittle_() {
+    if (!little_queue_.empty()) {
+        PromoteNextLittle_();
+        return;
+    }
+    DestroyLittleWindow_(true);
+}
+
+void App::StartLittleHostFromEnv_() {
+    if (shutting_down_) return;
+    if (!little_hwnd_) EnsureLittleWindow_();
+    EnsureLittleBarController_();
+    if (!little_page_ && IsHttpUrlText(little_current_url_)) CreateLittlePageController_(little_current_url_);
+}
+
+void App::OnLittleLink(const std::wstring& raw) {
+    std::wstring url;
+    url.reserve(raw.size());
+    for (wchar_t ch : raw) if (ch != L'\0') url.push_back(ch);
+    url = Trim(url);
+    if (url.empty() || !IsHttpUrlText(url) || url.size() > kLittleUrlMax) return;
+    if (!little_enabled_) {
+        RevealMainWindow_();
+        OpenExternal(url);
+        return;
+    }
+    if (little_active_ && little_hwnd_) {
+        std::wstring key = WsUrlKey(url);
+        bool dup = (WsUrlKey(little_current_url_) == key);
+        if (!dup) for (const auto& q : little_queue_) if (WsUrlKey(q) == key) { dup = true; break; }
+        if (!dup) {
+            while (little_queue_.size() >= kLittleQueueCap) little_queue_.pop_front();
+            little_queue_.push_back(url);
+            last_little_bar_json_.clear();
+            UpdateLittleBar_(true);
+        }
+        if (IsIconic(little_hwnd_)) ShowWindow(little_hwnd_, SW_RESTORE);
+        else ShowWindow(little_hwnd_, SW_SHOWNORMAL);
+        SetWindowPos(little_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(little_hwnd_);
+        return;
+    }
+    little_active_ = true;
+    little_current_url_ = url;
+    little_saved_open_ = false;
+    little_queue_.clear();
+    EnsureLittleWindow_();
+    if (!little_hwnd_) {
+        // Could not create the window: reset state so the next link retries cleanly.
+        little_active_ = false;
+        little_current_url_.clear();
+        return;
+    }
+    if (env_ && little_hwnd_) {
+        EnsureLittleBarController_();
+        if (!little_page_) CreateLittlePageController_(url);
+    }
+    if (little_hwnd_) {
+        ShowWindow(little_hwnd_, SW_SHOWNORMAL);
+        SetWindowPos(little_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(little_hwnd_);
+    }
+}
+
+void App::OnLittleOpenSpace_() {
+    std::unique_ptr<Tab> lt;
+    if (!little_page_ || !little_page_->controller || !little_page_->webview) return;
+    if (!main_shell_started_) {
+        RevealMainWindow_();
+        if (!main_shell_started_) return;
+    }
+    ICoreWebView2Controller* c = little_page_->controller;
+    if (!hwnd_) return;
+    HRESULT pr = c->put_ParentWindow(hwnd_);
+    if (FAILED(pr)) return;
+    lt = std::move(little_page_);
+    little_tab_ = 0;
+    int id = lt->id;
+    lt->is_little = false;
+    lt->pending_url.clear();
+    lt->visible = false;
+    lt->has_bounds = false;
+    lt->suspended = false;
+    lt->internal_pending = false;
+    tabs_.push_back(std::move(lt));
+    active_id_ = id;
+    TouchMruTab(id);
+    split_layout_.SetSingle(id);
+    ApplyControllerScale(c, hwnd_);
+    ui_raise_pending_ = true;
+    Layout();
+    c->NotifyParentWindowPositionChanged();
+    Layout();
+    FocusActiveContent();
+    ScheduleState();
+    if (!little_queue_.empty()) {
+        PromoteNextLittle_();
+        if (little_hwnd_) {
+            if (IsIconic(little_hwnd_)) ShowWindow(little_hwnd_, SW_RESTORE);
+            else ShowWindow(little_hwnd_, SW_SHOW);
+            SetForegroundWindow(little_hwnd_);
+        }
+    } else {
+        DestroyLittleWindow_(false);
+    }
+}
+
+LRESULT CALLBACK LittleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        app = cs ? reinterpret_cast<App*>(cs->lpCreateParams) : nullptr;
+        if (app) {
+            app->little_hwnd_ = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (!app) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wp) return 0;
+            break;
+        case WM_NCACTIVATE:
+            return TRUE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_NCHITTEST: {
+            if (IsZoomed(hwnd)) return HTCLIENT;
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (!dpi) dpi = 96;
+            int b = MulDiv(6, (int)dpi, 96);
+            bool left = x < wr.left + b, right = x >= wr.right - b;
+            bool top = y < wr.top + b, bottom = y >= wr.bottom - b;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+            return HTCLIENT;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            if (mmi) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                if (!dpi) dpi = 96;
+                mmi->ptMinTrackSize.x = MulDiv(320, (int)dpi, 96);
+                mmi->ptMinTrackSize.y = MulDiv(200, (int)dpi, 96);
+            }
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            RECT* pr = reinterpret_cast<RECT*>(lp);
+            if (pr) SetWindowPos(hwnd, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            ApplyControllerScale(app->little_bar_controller_, hwnd);
+            ApplyControllerScale(app->little_page_ ? app->little_page_->controller : nullptr, hwnd);
+            app->LayoutLittle();
+            return 0;
+        }
+        case WM_SIZE:
+            app->LayoutLittle();
+            return 0;
+        case WM_MOVE:
+            if (app->little_page_ && app->little_page_->controller) app->little_page_->controller->NotifyParentWindowPositionChanged();
+            return 0;
+        case WM_EXITSIZEMOVE:
+            app->PersistLittleRect_();
+            return 0;
+        case WM_CLOSE:
+            app->CloseLittle_();
+            return 0;
+        case WM_DESTROY:
+            // DestroyLittleWindow_ clears little_hwnd_ before DestroyWindow, so fall back to this HWND
+            // for the one-and-only rect persist done here.
+            if (!app->little_hwnd_) app->little_hwnd_ = hwnd;
+            app->PersistLittleRect_();
+            if (app->little_hwnd_ == hwnd) {
+                app->little_hwnd_ = nullptr;
+                app->little_bar_hwnd_ = nullptr;
+            }
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // ---------------------------------------------------------------------------
@@ -26284,6 +27327,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->OnMusicWatchTimer();
                 return 0;
             }
+            if (wp == kTimerLittleReady) {
+                app->OnLittleReadyTimer_();
+                return 0;
+            }
             if (wp == kTimerContainerCleanup) {
                 app->OnContainerCleanupTimer();
                 return 0;
@@ -26360,7 +27407,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 size_t chars = cds->cbData / sizeof(wchar_t);
                 std::wstring raw(reinterpret_cast<const wchar_t*>(cds->lpData), chars);
                 while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
-                app->OpenExternal(raw);
+                if (app->little_only_ && !app->main_shell_started_) app->RevealMainWindow_();
+                if (!raw.empty()) app->OpenExternal(raw);
+                return TRUE;
+            }
+            if (cds && cds->dwData == kLittleLinkMagic && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                size_t chars = cds->cbData / sizeof(wchar_t);
+                std::wstring raw(reinterpret_cast<const wchar_t*>(cds->lpData), chars);
+                while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
+                app->OnLittleLink(raw);
                 return TRUE;
             }
             if (cds && cds->dwData == kTabDropOfferMagic && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
@@ -26436,11 +27491,116 @@ std::wstring ExtractFirstArgument() {
 
 } // namespace
 
+bool ReadLittleEnabledFromDisk(const std::wstring& dir) {
+    std::string raw;
+    if (!lb::ReadFileUtf8(dir + L"\\settings.txt", &raw)) return true;
+    std::wstring text = lb::Utf8ToWide(raw);
+    bool enabled = true;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        if (lb::ToLowerAscii(Trim(line.substr(0, eq))) != L"little_blake") continue;
+        std::wstring v = lb::ToLowerAscii(Trim(line.substr(eq + 1)));
+        if (v == L"0" || v == L"false" || v == L"off" || v == L"no") enabled = false;
+        else if (v == L"1" || v == L"true" || v == L"on" || v == L"yes") enabled = true;
+    }
+    return enabled;
+}
+
+std::wstring LittleIsolatedMutexName() {
+    std::wstring d = lb::ToLowerAscii(ResolveAppDataDir());
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t ch : d) { h ^= (unsigned short)ch; h *= 1099511628211ULL; }
+    wchar_t buf[96] = {};
+    swprintf(buf, 96, L"Local\\Blake.LittleIsolated_%016llX", h);
+    return buf;
+}
+
+struct RelaySearch { HWND found = nullptr; };
+BOOL CALLBACK RelayEnumProc(HWND h, LPARAM lp) {
+    wchar_t cls[64] = {};
+    if (!GetClassNameW(h, cls, 64) || wcscmp(cls, kMainClass) != 0) return TRUE;
+    wchar_t title[512] = {};
+    GetWindowTextW(h, title, 512);
+    std::wstring t(title);
+    if (t.rfind(kWsWindowTitlePrefix, 0) == 0) return TRUE;
+    if (t == L"Blake (Incognito)") return TRUE;
+    reinterpret_cast<RelaySearch*>(lp)->found = h;
+    return FALSE;
+}
+
+HWND FindRelayWindow() {
+    HWND exact = FindWindowW(kMainClass, L"Blake");
+    if (exact) return exact;
+    RelaySearch s;
+    EnumWindows(RelayEnumProc, reinterpret_cast<LPARAM>(&s));
+    return s.found;
+}
+
+bool ForwardLittleToExisting(HWND target, const std::wstring& url) {
+    if (!target) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(target, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    COPYDATASTRUCT cds{};
+    cds.dwData = kLittleLinkMagic;
+    cds.cbData = (DWORD)((url.size() + 1) * sizeof(wchar_t));
+    cds.lpData = const_cast<wchar_t*>(url.c_str());
+    DWORD_PTR res = 0;
+    LRESULT ok = SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 5000, &res);
+    return ok != 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::wstring arg = ExtractFirstArgument();
     std::wstring cmdline = GetCommandLineW();
+    std::wstring little_url;
+    bool little_flag = false;
+    {
+        int largc = 0;
+        LPWSTR* largv = CommandLineToArgvW(cmdline.c_str(), &largc);
+        if (largv) {
+            for (int i = 1; i < largc; ++i) {
+                std::wstring tok = largv[i] ? largv[i] : L"";
+                if (tok == L"--little") {
+                    little_flag = true;
+                    little_url = (i + 1 < largc && largv[i + 1]) ? std::wstring(largv[i + 1]) : std::wstring();
+                    if (i + 1 < largc) ++i;
+                } else if (tok.rfind(L"--little=", 0) == 0) {
+                    little_flag = true;
+                    little_url = tok.substr(9);
+                }
+            }
+            LocalFree(largv);
+        }
+    }
+    if (little_flag) {
+        std::wstring cleaned;
+        for (wchar_t ch : little_url) if (ch != L'\0') cleaned.push_back(ch);
+        little_url = Trim(cleaned);
+        if (little_url.empty() || !IsHttpUrlText(little_url) || little_url.size() > kLittleUrlMax) {
+            if (SUCCEEDED(co)) CoUninitialize();
+            return 0;
+        }
+        if (!ReadLittleEnabledFromDisk(ResolveAppDataDir())) {
+            little_flag = false;
+            arg = little_url;
+        }
+    }
+    bool little_host = little_flag;
+    bool little_isolated = false;
+    if (little_host) {
+        // Strict parse: only "1" or "true" enables the isolated Little host ("0"/anything else does not).
+        wchar_t iso[16] = {};
+        DWORD iso_n = GetEnvironmentVariableW(L"LB_LITTLE_ISOLATED", iso, 16);
+        little_isolated = (iso_n > 0 && iso_n < 16 && (wcscmp(iso, L"1") == 0 || _wcsicmp(iso, L"true") == 0));
+    }
     if (cmdline.find(L"--bg-watch") != std::wstring::npos) {
         // Detached per-window watcher: waits for its window process to end (close, crash or kill)
         // and then, as the last window, syncs to the cloud or wipes guest data.
@@ -26462,14 +27622,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (SUCCEEDED(co)) CoUninitialize();
         return 0;
     }
-    bool incognito = cmdline.find(L"--incognito") != std::wstring::npos;
+    bool incognito = !little_host && cmdline.find(L"--incognito") != std::wstring::npos;
     // --workspace=<id> opens a workspace's dedicated window (always its own process/window).
-    std::wstring ws_id = ExtractWorkspaceArg(cmdline);
+    std::wstring ws_id = little_host ? std::wstring() : ExtractWorkspaceArg(cmdline);
     bool new_window = incognito || cmdline.find(L"--new-window") != std::wstring::npos || !ws_id.empty();
     bool dev_mode = new_window || GetEnvironmentVariableW(L"LB_DEV", nullptr, 0) > 0;
-    HANDLE mutex = dev_mode ? nullptr : CreateMutexW(nullptr, FALSE, kMutexName);
+    std::wstring mutex_name = kMutexName;
+    if (little_isolated) mutex_name = LittleIsolatedMutexName();
+    bool use_mutex = little_host ? true : !dev_mode;
+    HANDLE mutex = use_mutex ? CreateMutexW(nullptr, FALSE, mutex_name.c_str()) : nullptr;
     bool already = (mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
-    if (already) {
+    if (little_host) {
+        if (already) {
+            if (!little_isolated) {
+                HWND target = nullptr;
+                for (int i = 0; i < 100 && !target; ++i) {
+                    target = FindRelayWindow();
+                    if (!target) Sleep(50);
+                }
+                if (target) ForwardLittleToExisting(target, little_url);
+            }
+            if (mutex) CloseHandle(mutex);
+            if (SUCCEEDED(co)) CoUninitialize();
+            return 0;
+        }
+        if (!little_isolated) {
+            HWND target = FindRelayWindow();
+            if (target) {
+                ForwardLittleToExisting(target, little_url);
+                if (mutex) CloseHandle(mutex);
+                if (SUCCEEDED(co)) CoUninitialize();
+                return 0;
+            }
+        }
+    } else if (already) {
         HWND target = nullptr;
         for (int i = 0; i < 30 && !target; ++i) {
             target = FindWindowW(kMainClass, nullptr);
@@ -26483,10 +27669,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     // Keep Blake listed in Settings > Apps > Default apps: registers the per-user browser entries on
     // first run and refreshes them when they already point at this executable. Skipped in dev/test
     // runs (LB_DEV / LB_DATA_DIR / --incognito / --new-window), which must not touch the real registry.
-    if (!dev_mode && GetEnvironmentVariableW(L"LB_DATA_DIR", nullptr, 0) == 0) {
+    if (!little_host && !dev_mode && GetEnvironmentVariableW(L"LB_DATA_DIR", nullptr, 0) == 0) {
         wchar_t self_path[MAX_PATH] = {};
         DWORD self_len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
-        if (self_len > 0 && self_len < MAX_PATH) lbreg::EnsureRegistered(std::wstring(self_path, self_len));
+        if (self_len > 0 && self_len < MAX_PATH) {
+            std::wstring self_exe(self_path, self_len);
+            lbreg::EnsureRegistered(self_exe);
+            if (ReadLittleEnabledFromDisk(ResolveAppDataDir())) lbreg::EnsureLittleRegistered(self_exe);
+        }
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
@@ -26632,6 +27822,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     cbwc.hbrBackground = CreateSolidBrush(RGB(32, 32, 36));
     cbwc.lpszClassName = kCmdBarClass;
     RegisterClassExW(&cbwc);
+    WNDCLASSEXW lwc{};
+    lwc.cbSize = sizeof(lwc);
+    lwc.style = CS_HREDRAW | CS_VREDRAW;
+    lwc.lpfnWndProc = LittleWndProc;
+    lwc.hInstance = hInst;
+    lwc.hIcon = icon;
+    lwc.hIconSm = icon;
+    lwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    lwc.hbrBackground = CreateSolidBrush(RGB(18, 13, 10));
+    lwc.lpszClassName = kLittleClass;
+    RegisterClassExW(&lwc);
     HDC screen = GetDC(nullptr);
     int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
     if (screen) ReleaseDC(nullptr, screen);
@@ -26669,7 +27870,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (ws_name.empty()) ws_name = L"Workspace";
         ws_title = std::wstring(kWsWindowTitlePrefix) + ws_name;
     }
-    App* app = new App(hInst, arg);
+    App* app = new App(hInst, little_host ? L"" : arg);
+    app->little_only_ = little_host;
     app->incognito_ = incognito;
     app->workspace_id_ = ws_id;
     app->workspace_name_ = ws_name;
@@ -26686,19 +27888,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (SUCCEEDED(co)) CoUninitialize();
         return 1;
     }
-    if (!incognito) {
-        UiWindowRegister();
-        LaunchBgWatcher(ResolveAppDataDir());
+    // Let an elevated Blake still receive links forwarded (WM_COPYDATA) by a non-elevated launch.
+    // Covers both the normal window and the hidden Little-only host (same window).
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    if (little_host) {
+        // Little-only host: the main window stays hidden; only the Little window is shown. The main
+        // shell (UI controller, startup tabs, registration) starts later if the user picks Open in space.
+        app->OnLittleLink(little_url);
+    } else {
+        // The window is shown right away at its off-screen parking spot: WebView2 (chrome layer, sidebar,
+        // pages) renders and composites real frames as if the window were on screen, while the user sees
+        // nothing yet. The chrome page reports when it has really painted its first state ("uipainted",
+        // sent after real animation frames) and the sidebar does the same ("sidebarpainted"); once the
+        // visible parts are painted, RevealWindow moves the window to its intended rect, and the very
+        // first on-screen frame is the finished UI. kTimerReveal is only a safety net.
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetTimer(hwnd, kTimerReveal, 3000, nullptr);
     }
-    // The window is shown right away at its off-screen parking spot: WebView2 (chrome layer, sidebar,
-    // pages) renders and composites real frames as if the window were on screen, while the user sees
-    // nothing yet. The chrome page reports when it has really painted its first state ("uipainted",
-    // sent after real animation frames) and the sidebar does the same ("sidebarpainted"); once the
-    // visible parts are painted, RevealWindow moves the window to its intended rect, and the very
-    // first on-screen frame is the finished UI. kTimerReveal is only a safety net.
-    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-    ShowWindow(hwnd, SW_SHOWNORMAL);
-    SetTimer(hwnd, kTimerReveal, 3000, nullptr);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
@@ -26717,6 +27924,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         ws_gone = true;
         for (const auto& w : ws_now) if (w.id == app->workspace_id_) { ws_gone = false; break; }
     }
+    bool ui_registered = app->ui_registered_;
     delete app;
     if (!inc_udf.empty()) {
         for (int attempt = 0; attempt < 6; ++attempt) {
@@ -26733,7 +27941,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     // The window's detached watcher (see LaunchBgWatcher) does the final cloud sync or guest
     // wipe once this process is gone, so it also covers crashes and force-kills where this
     // graceful path never runs.
-    if (!incognito) UiWindowUnregisterIsLast();
+    if (ui_registered) UiWindowUnregisterIsLast();
     if (mutex) CloseHandle(mutex);
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;

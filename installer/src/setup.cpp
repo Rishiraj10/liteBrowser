@@ -10,6 +10,7 @@
 // Silent installs log to %TEMP%\BlakeUpdate\install.log and verify the installed Blake.exe version
 // before reporting success.
 #include "common.h"
+#include "../../native/src/little_reg.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <objbase.h>
@@ -219,6 +220,8 @@ static bool InstallAll(HWND hwnd, const std::wstring& dir, bool desktop, bool st
     // Register Blake (per-user) as a browser and handler for web links and web documents, so it is
     // listed in Settings > Apps > Default apps. Best effort: a registry failure must not fail the install.
     lbreg::RegisterBrowser(target);
+    // Also register Little Blake as a separate web-link handler ("Blake.exe" --little "%1").
+    lbreg::RegisterLittleBrowser(target);
     return true;
 }
 
