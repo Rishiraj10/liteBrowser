@@ -119,6 +119,11 @@ const int kTimerEdgeFast = 26;                 // fast edge polling while an aut
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
 const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
 const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
+const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
+const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
 const int kTimerLittleReady = 30;              // Little Blake: fallback bar reveal if the bar page never reports its size
 const int kLittleBarCtlId = -17;               // Little Blake bar WebView controller/page id (not a tab)
 const size_t kLittleQueueCap = 16;
@@ -910,8 +915,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
@@ -1566,8 +1570,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
@@ -2210,8 +2213,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
@@ -2825,8 +2827,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
@@ -3409,8 +3410,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
@@ -4164,6 +4164,7 @@ struct AppSettings {
     bool show_toasts = false;
     bool swipe_nav = true;                   // touchpad swipe back/forward navigation in pages (Settings6)
     std::wstring peek_mod = L"alt";          // Peek link preview modifier: alt | ctrl | shift
+    bool peek_enabled = true;                // Peek link preview on/off (System) and shortcut
     bool containers = false;                 // "Enable containers": tabs can live in separate WebView2 profiles (isolated cookies/storage)
     std::wstring density = L"default";      // default | compact
     std::wstring shortcuts;                 // user key overrides: action=combo|action=combo (empty = defaults)
@@ -4188,8 +4189,8 @@ struct AppSettings {
     // Appearance (Settings > Appearance). Normal windows use ui_*, incognito windows use inc_*.
     std::wstring theme_mode = L"dark";     // dark | light | system
     // Default look for new users: the solid Midnight background, identical for both profiles.
-    std::wstring ui_c1 = L"#0B1020", ui_accent = L"#7DB7FF", ui_anim = L"smooth";
-    std::wstring inc_c1 = L"#0B1020", inc_accent = L"#7DB7FF", inc_anim = L"smooth";
+    std::wstring ui_c1 = L"#202020", ui_accent = L"#7DB7FF", ui_anim = L"smooth";
+    std::wstring inc_c1 = L"#202020", inc_accent = L"#7DB7FF", inc_anim = L"smooth";
     // Universal background (shared by normal and incognito windows, not per profile).
     std::wstring wallpaper_mode = L"none";   // none (solid background) | picture | slideshow
     std::wstring wallpaper_fit = L"fill";    // fill | fit | stretch | tile | center
@@ -4208,8 +4209,9 @@ struct AppSettings {
     bool see_through = false;              // see-through window transparency
     int see_through_alpha = 215;           // window opacity 120..245 while see-through is on
     // Keyboard sounds + background music (Settings > Appearance > Sound). Off by default.
-    bool key_sounds = false;
+    bool key_sounds = true;                // mechanical keyboard clicks on by default
     int key_sounds_volume = 60;
+    std::wstring key_sounds_custom;        // optional custom sound file (empty = built-in mechanical SFX)
     bool bg_music = false;
     int bg_music_volume = 70;
     std::wstring bg_music_tracks;          // pipe-separated track paths
@@ -4393,14 +4395,14 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
                                   const std::wstring& acs, const std::wstring& animIn,
                                   bool incognito, bool sysLight) {
     UiRgb c1{}, acRaw{};
-    if (!UiParseColor(c1s, &c1)) UiParseColor(incognito ? L"#0D0B18" : L"#120D0A", &c1);
-    if (!UiParseColor(acs, &acRaw)) UiParseColor(incognito ? L"#B7A6FF" : L"#FFB694", &acRaw);
+    if (!UiParseColor(c1s, &c1)) UiParseColor(L"#202020", &c1);
+    if (!UiParseColor(acs, &acRaw)) UiParseColor(L"#7DB7FF", &acRaw);
     const UiRgb WHITE{255, 255, 255}, BLACK{0, 0, 0};
     UiPalette o;
     o.profile = incognito ? L"inc" : L"ui";
     o.anim = (animIn == L"fast") ? L"fast" : L"smooth";
-    std::wstring tm = (themeMode == L"light") ? L"light" : ((themeMode == L"system") ? L"system" : L"dark");
-    bool dark = (tm == L"dark") || (tm == L"system" && !sysLight);
+    (void)themeMode; (void)sysLight;
+    bool dark = true;
     o.dark = dark;
     o.mode = dark ? L"dark" : L"light";
     bool legacy = false;
@@ -5863,11 +5865,16 @@ public:
     ICoreWebView2Controller* peek_bar_controller_ = nullptr;
     ICoreWebView2* peek_webview_ = nullptr;
     ICoreWebView2* peek_bar_webview_ = nullptr;
-    EventRegistrationToken peek_tok_msg_{}, peek_tok_key_{}, peek_tok_done_{}, peek_tok_title_{}, peek_tok_newwin_{}, peek_tok_close_{};
+    EventRegistrationToken peek_tok_msg_{}, peek_tok_key_{}, peek_tok_done_{}, peek_tok_title_{}, peek_tok_newwin_{}, peek_tok_close_{}, peek_tok_hist_{};
     EventRegistrationToken peek_tok_bar_msg_{}, peek_tok_bar_key_{}, peek_tok_bar_done_{};
     std::wstring peek_mod_token_;                 // document-created script id for the preview's __lbPeekMod prelude
     std::wstring peek_mod_script_js_;             // body of the preview script above (or being registered); empty = none
     bool peek_created_ = false, peek_ready_ = false, peek_bar_created_ = false, peek_bar_ready_ = false, peek_direct_nav_ = false;
+    bool peek_bar_doc_ready_ = false;              // bar page posted peekbarready (safe to push theme/state)
+    bool peek_anim_active_ = false;                // popup scale/dim fade-in running
+    int peek_anim_step_ = 0;
+    int peek_dim_alpha_ = 110;                     // current dim overlay alpha (animated)
+    int peek_dim_applied_ = 110;                   // last alpha applied to the dim overlay
     RECT peek_owner_rc_{};                        // owner pane page rect in physical px (captured in Layout)
     bool peek_owner_rc_valid_ = false;
     int peek_w_css_ = 860, peek_h_css_ = 600;
@@ -6092,6 +6099,9 @@ public:
     // frameless mode hover state
     bool edge_top_revealed_ = false;
     bool edge_side_revealed_ = false;
+    // Global hotkeys while inactive/minimized (WM_HOTKEY): which default actions are registered.
+    bool hotkeys_registered_ = false;
+    unsigned __int64 hotkey_used_mask_ = 0;
     bool dl_peek_active_ = false;
     bool addr_focused_ = false;
     // Tick (GetTickCount64) of the last FocusAddressUi() request, 0 when none is waiting. In frameless
@@ -6891,6 +6901,9 @@ public:
     void OnWebResource(int id, ICoreWebView2WebResourceRequestedEventArgs* args);
     void OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args);
     void OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args);
+    bool RunShortcutAction(const std::wstring& act);
+    bool HandleGlobalHotkey(int id);
+    void RefreshGlobalHotkeys(bool enable);
     void OnTabAudioChanged(int id);
     void OnTabMutedChanged(int id);
     void OnTabFullScreenChanged(int id);
@@ -6913,8 +6926,13 @@ int ZoomManager::GetZoom() const { return current_zoom_pct_; }
 void ZoomManager::SetZoom(int pct) {
     current_zoom_pct_ = std::max(kZoomMin, std::min(kZoomMax, pct));
 
-    // Apply to all tabs immediately.
+    // Apply to all tabs immediately. Internal pages (New Tab, Settings, Extensions) are browser
+    // UI and must always stay at 100%: page zoom never applies to them.
     for (auto& t : app->tabs_) {
+        if (t->is_newtab || t->is_settings || t->is_extensions) {
+            if (t->controller) t->controller->put_ZoomFactor(1.0);
+            continue;
+        }
         ApplyToController(t->controller, current_zoom_pct_);
     }
     app->ScheduleState();
@@ -6951,6 +6969,15 @@ void ZoomManager::ApplyToController(ICoreWebView2Controller* c, int pct) {
 
 void ZoomManager::SyncFromNative(ICoreWebView2Controller* c) {
     if (!c) return;
+    for (auto& t : app->tabs_) {
+        if (t->controller == c) {
+            if (t->is_newtab || t->is_settings || t->is_extensions) {
+                c->put_ZoomFactor(1.0);
+                return;
+            }
+            break;
+        }
+    }
     double factor = 1.0;
     if (FAILED(c->get_ZoomFactor(&factor))) return;
     int pct = static_cast<int>(std::round(factor * 100.0));
@@ -11673,9 +11700,13 @@ bool App::PinTopBar() const {
 }
 
 bool App::ShouldShowTopBar() const {
-    if (fullscreen_) return false;
     // Vertical layout has no top bar: the sidebar panel carries all of the browser chrome.
     if (settings_.layout == L"vertical") return false;
+    if (fullscreen_) {
+        // Fullscreen: the top bar auto-hides and is revealed by hovering the top edge of the screen.
+        if (edge_top_revealed_ || menu_visible_ || addr_focused_ || AddrFocusHold() || tab_drag_active_) return true;
+        return false;
+    }
     if (!settings_.frameless || PinTopBar() || menu_visible_ || addr_focused_ || AddrFocusHold() || edge_top_revealed_ || tab_drag_active_) {
         return true;
     }
@@ -11698,7 +11729,8 @@ bool App::CloseConfirmActive() const {
 }
 
 bool App::ShouldShowSidebar() const {
-    if (fullscreen_ || settings_.layout != L"vertical") return false;
+    // In fullscreen the vertical sidebar is hover-revealed from the screen edge (docked/rail are off).
+    if (settings_.layout != L"vertical") return false;
     if (CloseConfirmActive()) return false; // the close-all dialog owns the whole window until answered
     if (IsSidebarDocked()) return true;
     if (edge_side_revealed_) return true;
@@ -11941,7 +11973,10 @@ int App::CalcChromeHeight() const {
 // revealed (hover) the toolbar is painted over the top strip of the page without moving or resizing
 // the page (see PageTopPx and FrameHoleRect).
 bool App::TopBarOverlay() const {
-    return settings_.layout != L"vertical" && settings_.frameless && !fullscreen_ && !PinTopBar();
+    if (settings_.layout == L"vertical") return false;
+    // Fullscreen: the revealed top bar overlays the page (never resizes it).
+    if (fullscreen_) return true;
+    return settings_.frameless && !PinTopBar();
 }
 
 // Top edge of the page container in window client pixels. Shared with any overlay panel that has to
@@ -11995,7 +12030,7 @@ int App::SidebarTopPx() const {
 
 void App::UpdateFramelessTimer() {
     if (!hwnd_) return;
-    bool need_edge = settings_.frameless || (settings_.layout == L"vertical");
+    bool need_edge = settings_.frameless || (settings_.layout == L"vertical") || fullscreen_;
     if (need_edge) SetTimer(hwnd_, kTimerEdge, 110, nullptr);
     else {
         KillTimer(hwnd_, kTimerEdge);
@@ -12036,9 +12071,11 @@ void App::OnDlPeekTimer() {
 }
 
 void App::OnEdgeTimer() {
-    if (!hwnd_ || shutting_down_ || fullscreen_) return;
+    if (!hwnd_ || shutting_down_) return;
     if (CloseConfirmActive()) return; // modal close-all dialog: no hover reveals behind it
-    bool watch_top = settings_.layout != L"vertical" && settings_.frameless && !PinTopBar();
+    // Fullscreen keeps the top bar (other layouts) and the sidebar (vertical) reachable: both
+    // auto-hide and reveal when the pointer reaches the matching screen edge.
+    bool watch_top = settings_.layout != L"vertical" && (fullscreen_ || (settings_.frameless && !PinTopBar()));
     bool rail_mode = IsSidebarRail() && settings_.auto_expand_tabs;
     bool watch_side = (settings_.layout == L"vertical" && (!IsSidebarDocked() || rail_mode));
     if (!watch_top && !watch_side) return;
@@ -12153,7 +12190,7 @@ void App::OnEdgeTimer() {
     // If a transient main-window state (e.g. right after exiting fullscreen) hid the popup while
     // edge_side_revealed_ stayed true, the normal hover comparison above is a no-op; recover here
     // so the next edge tick brings the panel back instead of waiting for the pointer to leave.
-    if (want_side && sidebar_ready_ && !fullscreen_) {
+    if (want_side && sidebar_ready_) {
         if (!sidebar_visible_) {
             PositionSidebarPopup();
         } else if (sidebar_alpha_hidden_ && sidebar_alpha_since_ &&
@@ -13384,6 +13421,7 @@ static void WallTokens(const std::wstring& list, std::vector<std::wstring>* out)
 static std::wstring WallJoinTokens(const std::vector<std::wstring>& toks, const std::wstring& fallback);
 static void WallPlaylistTokens(const std::wstring& slideshowList, const std::wstring& library, std::vector<std::wstring>* out);
 static const wchar_t kWallLibraryDefault[] = L"";
+static void WallDeleteTokenFile(const std::wstring& uiDir, const std::wstring& token, std::wstring* tintsField);
 // Rust background engine (wallscore.dll): playlists, shuffle next pick, slideshow wake-up delay.
 static WallBridge g_wall;
 
@@ -13629,6 +13667,8 @@ static const wchar_t* const kShortcutDefaults[][2] = {
     {L"sidebar", L"Ctrl+S"},
     {L"searchbar", L"Ctrl+Space"},
     {L"cmdbar", L"Ctrl+K"},
+    {L"peek", L"Alt+P"},
+    {L"little_blake", L"Alt+Shift+L"},
 };
 
 static bool ShortcutActionKnown(const std::wstring& a) {
@@ -13831,6 +13871,19 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         } else ok = false;
     } else if (k == L"wallpaper_mode") {
         if (v == L"none" || v == L"picture" || v == L"slideshow") {
+            if (settings_.wallpaper_mode == L"none" && v != L"none") {
+                // Switching from None to Picture/Slideshow always starts with no pictures: drop and
+                // delete the previous pictures instead of bringing an old library back.
+                std::vector<std::wstring> old, olds;
+                WallTokens(settings_.wallpaper_list, &old);
+                WallTokens(settings_.wallpaper_slideshow, &olds);
+                for (const auto& tk : olds) if (std::find(old.begin(), old.end(), tk) == old.end()) old.push_back(tk);
+                for (const auto& tk : old) WallDeleteTokenFile(ui_dir_, tk, &settings_.wallpaper_tints);
+                settings_.wallpaper_list.clear();
+                settings_.wallpaper_slideshow.clear();
+                settings_.wallpaper_album.clear();
+                settings_.wallpaper_cur.clear();
+            }
             // Starting the slideshow: the first rotation happens one full interval later.
             if (v == L"slideshow" && settings_.wallpaper_mode != L"slideshow")
                 wall_reset = true;
@@ -13988,6 +14041,13 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         } else {
             ok = false;
         }
+    } else if (k == L"peek_enabled") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) {
+            settings_.peek_enabled = b;
+            SyncPeekMod();
+            if (!b && peek_state_ != PeekClosed) ClosePeek(false, false);
+        }
     } else if (k == L"shortcuts") {
         // Full override list from settings.txt ("action=Ctrl+X|..."); entries are validated.
         std::wstring cleaned = CleanLineText(raw);
@@ -14005,6 +14065,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
             joined += next[i].first + L"=" + next[i].second;
         }
         settings_.shortcuts = joined;
+        if (hotkeys_registered_) { RefreshGlobalHotkeys(false); RefreshGlobalHotkeys(true); }
     } else if (k == L"shortcut") {
         // Single binding from Settings > System: "action <combo>" (empty / "default" resets it).
         // Duplicate bindings are never allowed: a combo already used by another action (its override
@@ -14042,6 +14103,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
                     joined += next[i].first + L"=" + next[i].second;
                 }
                 settings_.shortcuts = joined;
+        if (hotkeys_registered_) { RefreshGlobalHotkeys(false); RefreshGlobalHotkeys(true); }
             }
         }
     } else if (k == L"gpc") {
@@ -14095,6 +14157,10 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"key_sounds") {
         ok = ParseBoolVal(v, &b);
         if (ok) { settings_.key_sounds = b; RefreshKeySounds(); }
+    } else if (k == L"key_sounds_custom") {
+        std::wstring p = Trim(raw);
+        if (p == L"-") p.clear();
+        settings_.key_sounds_custom = p;
     } else if (k == L"key_sounds_volume") {
         int n = std::max(0, std::min(100, _wtoi(v.c_str())));
         settings_.key_sounds_volume = n;
@@ -14213,6 +14279,7 @@ std::string App::SettingsFileText() const {
     wb("containers", settings_.containers);
     ws("density", settings_.density);
     ws("peek_mod", settings_.peek_mod);
+    wb("peek_enabled", settings_.peek_enabled);
     ws("shortcuts", settings_.shortcuts.empty() ? L"-" : settings_.shortcuts);
     wb("gpc", settings_.gpc);
     wb("dnt", settings_.dnt);
@@ -14251,6 +14318,7 @@ std::string App::SettingsFileText() const {
     ws("wallpaper_last", settings_.wallpaper_last);
     wb("key_sounds", settings_.key_sounds);
     data += "key_sounds_volume=" + std::to_string(settings_.key_sounds_volume) + "\r\n";
+    ws("key_sounds_custom", settings_.key_sounds_custom.empty() ? L"-" : settings_.key_sounds_custom);
     wb("bg_music", settings_.bg_music);
     data += "bg_music_volume=" + std::to_string(settings_.bg_music_volume) + "\r\n";
     ws("bg_music_tracks", settings_.bg_music_tracks.empty() ? L"-" : settings_.bg_music_tracks);
@@ -15241,6 +15309,25 @@ static void WallSetTint(const std::wstring& name, const std::wstring& tint, std:
     *tintsField = tints;
 }
 
+
+// Deletes the picture file (and poster + tint entry) behind an "img:<name>" wallpaper token.
+static void WallDeleteTokenFile(const std::wstring& uiDir, const std::wstring& token, std::wstring* tintsField) {
+    if (token.rfind(L"img:", 0) != 0) return;
+    std::wstring name = token.substr(4);
+    if (name.empty() || name.find(L"..") != std::wstring::npos || name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) return;
+    DeleteFileW((uiDir + L"\\wallpapers\\" + name).c_str());
+    DeleteFileW((uiDir + L"\\wallpapers\\.posters\\" + name + L".poster.jpg").c_str());
+    if (tintsField) {
+        std::vector<std::wstring> items, keep;
+        WallTokens(*tintsField, &items);
+        for (const auto& item : items) {
+            size_t eq = item.find(L'=');
+            std::wstring k2 = eq == std::wstring::npos ? item : item.substr(0, eq);
+            if (k2 != name) keep.push_back(item);
+        }
+        *tintsField = WallJoinTokens(keep, L"");
+    }
+}
 // Older libraries stored only the tint colour of each picture. Sample the current picture once more
 // (WIC, same as on import) so its brightness is stored too and the UI can switch to the light scheme
 // over bright pictures. Runs only when the entry has no "@" part, so normally it costs one string check.
@@ -15352,13 +15439,26 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
         // canvas sampler stays only as a fallback for cases the host cannot sample.
         WallEnsurePoster(dir, name);
         WallSetTint(name, tint, &settings_.wallpaper_tints);
-        settings_.wallpaper_list = WallAddToLibrary(settings_.wallpaper_list, token);
+        // Picture mode holds exactly one picture: adding a new wallpaper replaces and deletes the
+        // old library/slideshow pictures, so an old picture can never reappear after removing it.
+        {
+            std::vector<std::wstring> old, olds;
+            WallTokens(settings_.wallpaper_list, &old);
+            WallTokens(settings_.wallpaper_slideshow, &olds);
+            for (const auto& tk : olds) if (std::find(old.begin(), old.end(), tk) == old.end()) old.push_back(tk);
+            for (const auto& tk : old) if (tk != token) WallDeleteTokenFile(ui_dir_, tk, &settings_.wallpaper_tints);
+            settings_.wallpaper_slideshow.clear();
+            settings_.wallpaper_album.clear();
+            settings_.wallpaper_list = token;
+        }
         settings_.wallpaper_cur = token;
         settings_.wallpaper_mode = L"picture";
         settings_.wallpaper_last = std::to_wstring((long long)time(nullptr));
         if (incognito_) {
             PersistAppearanceKey(L"wallpaper_tints");
             PersistAppearanceKey(L"wallpaper_list");
+            PersistAppearanceKey(L"wallpaper_slideshow");
+            PersistAppearanceKey(L"wallpaper_album");
             PersistAppearanceKey(L"wallpaper_cur");
             PersistAppearanceKey(L"wallpaper_mode");
             PersistAppearanceKey(L"wallpaper_last");
@@ -15550,9 +15650,17 @@ void App::RemoveMruTab(int id) {
 }
 
 void App::ApplyFontSizeToTab(Tab* t) {
-    if (!t || !t->webview || t->is_newtab || t->is_settings || t->is_extensions) return;
+    if (!t || !t->webview) return;
     int fs = settings_.font_size;
     if (fs != 12 && fs != 14 && fs != 16 && fs != 20 && fs != 24) fs = 16;
+    if (t->is_newtab || t->is_settings || t->is_extensions) {
+        // Internal pages are the browser interface: scale the whole page so Font size changes the UI.
+        double z = (double)fs / 16.0;
+        wchar_t zb[32]; swprintf(zb, 32, L"%.4f", z);
+        std::wstring js = std::wstring(L"(function(){try{document.documentElement.style.zoom='") + zb + L"';}catch(e){}})();";
+        t->webview->ExecuteScript(js.c_str(), nullptr);
+        return;
+    }
     // Medium (16) is the default and must leave the page's own root font-size alone: sites like
     // YouTube set an inline font-size on <html> (e.g. 62.5%) that every rem-sized element depends
     // on, so clearing it inflated their text. Only a non-default choice overrides the root size,
@@ -16037,6 +16145,7 @@ std::wstring App::SettingsJson() const {
            L"\",\"show_toasts\":" + jb(settings_.show_toasts) +
            L",\"swipe_nav\":" + jb(settings_.swipe_nav) +
            L",\"peek_mod\":\"" + JsonEscape(settings_.peek_mod) + L"\"" +
+            L",\"peek_enabled\":" + jb(settings_.peek_enabled) +
         L",\"containers\":" + jb(settings_.containers) +
            L",\"density\":\"" + JsonEscape(settings_.density) +
            L"\",\"shortcuts\":\"" + JsonEscape(settings_.shortcuts) +
@@ -16080,6 +16189,8 @@ std::wstring App::SettingsJson() const {
             L",\"content_x\":" + std::to_wstring(ContentOffsetCssX()) +
             L",\"sidebar_x\":" + std::to_wstring(SidebarOffsetCssX()) +
             L",\"key_sounds\":" + jb(settings_.key_sounds) +
+             L",\"key_sounds_custom\":\"" + JsonEscape(settings_.key_sounds_custom) + L"\"" +
+             L",\"little_blake\":" + jb(settings_.little_blake) +
             L",\"key_sounds_volume\":" + std::to_wstring(settings_.key_sounds_volume) +
             L",\"bg_music\":" + jb(settings_.bg_music) +
             L",\"bg_music_volume\":" + std::to_wstring(settings_.bg_music_volume) +
@@ -18200,6 +18311,8 @@ void App::SetFullscreen(bool on) {
         }
     } else {
         fullscreen_ = false;
+        edge_top_revealed_ = false;
+        edge_side_revealed_ = false;
         int corner = 2; // DWMWCP_ROUND
         DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));
         SetWindowLongPtrW(hwnd_, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
@@ -18207,6 +18320,7 @@ void App::SetFullscreen(bool on) {
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     }
+    UpdateFramelessTimer();
     ApplyWindowTheme();
     Layout();
     ScheduleState();
@@ -19030,6 +19144,11 @@ std::vector<std::wstring> App::MusicTracks() const {
 }
 
 void App::RefreshKeySounds() {
+    if (settings_.key_sounds && !settings_.key_sounds_custom.empty()) {
+        key_sounds_.Shutdown();
+        key_sounds_failed_logged_ = false;
+        return;
+    }
     if (settings_.key_sounds) {
         key_sounds_.SetVolume(settings_.key_sounds_volume);
         if (!key_sounds_.Ready()) {
@@ -19046,6 +19165,12 @@ void App::RefreshKeySounds() {
 
 void App::OnKeyPing() {
     if (!settings_.key_sounds) return;
+    if (!settings_.key_sounds_custom.empty()) {
+        if (GetFileAttributesW(settings_.key_sounds_custom.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            PlaySoundW(settings_.key_sounds_custom.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+            return;
+        }
+    }
     if (!key_sounds_.Ready()) RefreshKeySounds();
     key_sounds_.Play();
 }
@@ -19883,6 +20008,10 @@ static std::wstring PeekModValue(const std::wstring& raw) {
     if (m == L"ctrl" || m == L"shift" || m == L"alt") return m;
     return L"alt";
 }
+// Active detector token: the chosen modifier, or "off" while Peek is disabled (links stay normal).
+static std::wstring PeekModCurrent(const AppSettings& s) {
+    return s.peek_enabled ? PeekModValue(s.peek_mod) : std::wstring(L"off");
+}
 // Document-creation prelude: sets window.__lbPeekMod before any page script runs.
 static std::wstring PeekModScriptJs(const std::wstring& mod) {
     return L"window.__lbPeekMod='" + mod + L"';";
@@ -19995,6 +20124,31 @@ static std::wstring PeekErrorPage(const UiPalette& p, const std::wstring& url, c
     return html;
 }
 
+
+// Blurred, dark backdrop behind the Peek card (DWM accent blur-behind; no-op on builds without it).
+struct LbAccentPolicy { DWORD AccentState; DWORD AccentFlags; DWORD GradientColor; DWORD AnimationId; };
+struct LbWinCompAttrData { DWORD Attribute; PVOID pData; SIZE_T SizeOfData; };
+static void PeekApplyBlur(HWND hwnd) {
+    if (!hwnd) return;
+    typedef BOOL(WINAPI* Fn)(HWND, LbWinCompAttrData*);
+    static Fn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(u, "SetWindowCompositionAttribute")));
+    }
+    if (!fn) return;
+    LbAccentPolicy ap{};
+    ap.AccentState = 3;                 // ACCENT_ENABLE_BLURBEHIND
+    ap.AccentFlags = 0;
+    ap.GradientColor = 0xB4101014;      // darkened blurred backdrop (AABBGGRR)
+    LbWinCompAttrData d{};
+    d.Attribute = 19;                   // WCA_ACCENT_POLICY
+    d.pData = &ap;
+    d.SizeOfData = sizeof(ap);
+    fn(hwnd, &d);
+}
 // ===========================================================================
 // Peek link preview: host methods
 // ===========================================================================
@@ -20050,7 +20204,7 @@ HRESULT App::CreatePeekCardController() {
 void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
     (void)x;
     (void)y;
-    if (shutting_down_ || !env_ || !hwnd_) return;
+    if (shutting_down_ || !env_ || !hwnd_ || !settings_.peek_enabled) return;
     Tab* o = FindTab(ownerTab);
     if (!o || !o->webview) return;
     if (!IsHttpUrlText(url)) return;
@@ -20116,7 +20270,9 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
                                          0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
         if (peek_dim_hwnd_) {
             SetWindowLongPtrW(peek_dim_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            peek_dim_applied_ = 110;
             SetLayeredWindowAttributes(peek_dim_hwnd_, 0, 110, LWA_ALPHA);
+            PeekApplyBlur(peek_dim_hwnd_);
         }
         peek_created_ = true;
         peek_ready_ = false;
@@ -20146,7 +20302,9 @@ void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
 
 void App::ClosePeek(bool restoreFocus, bool unloadContent) {
     if (peek_state_ == PeekClosed) return;
-    if (hwnd_) KillTimer(hwnd_, kTimerPeekReveal);
+    if (hwnd_) { KillTimer(hwnd_, kTimerPeekReveal); KillTimer(hwnd_, kTimerPeekAnim); }
+    peek_anim_active_ = false;
+    peek_anim_step_ = 0;
     if (peek_hwnd_) ShowWindow(peek_hwnd_, SW_HIDE);
     if (peek_bar_hwnd_) ShowWindow(peek_bar_hwnd_, SW_HIDE);
     if (peek_dim_hwnd_) ShowWindow(peek_dim_hwnd_, SW_HIDE);
@@ -20250,6 +20408,7 @@ void App::OnPeekController(HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new NavDoneCb(this, -15); peek_webview_->add_NavigationCompleted(h, &peek_tok_done_); h->Release(); }
     { auto* h = new TitleCb(this, -15); peek_webview_->add_DocumentTitleChanged(h, &peek_tok_title_); h->Release(); }
     { auto* h = new NewWinCb(this, -15); peek_webview_->add_NewWindowRequested(h, &peek_tok_newwin_); h->Release(); }
+    { auto* h = new HistoryCb(this, -15); peek_webview_->add_HistoryChanged(h, &peek_tok_hist_); h->Release(); }
     { auto* h = new WindowCloseCb(this, -15); peek_webview_->add_WindowCloseRequested(h, &peek_tok_close_); h->Release(); }
     // Document-creation scripts: Peek link detector, page recolor engine, keyping signal.
     { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
@@ -20315,9 +20474,10 @@ void App::OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new AccelCb(this, -16); c->add_AcceleratorKeyPressed(h, &peek_tok_bar_key_); h->Release(); }
     { auto* h = new NavDoneCb(this, -16); peek_bar_webview_->add_NavigationCompleted(h, &peek_tok_bar_done_); h->Release(); }
     peek_bar_ready_ = true;
+    peek_bar_doc_ready_ = false;
+    last_peek_bar_json_.clear();
+    last_peek_theme_json_.clear();
     PositionPeek();
-    PushPeekTheme();
-    PushPeekBarState();
     if (!peek_bar_url_.empty()) peek_bar_webview_->Navigate(peek_bar_url_.c_str());
 }
 
@@ -20399,22 +20559,42 @@ void App::OnPeekMessage(const std::wstring& raw) {
 void App::OnPeekBarMessage(const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     if (msg.empty()) return;
-    if (msg == L"peekclose") ClosePeek(true);
+    if (msg == L"peekbarready") {
+        // The bar page is loaded and listening: push the theme and state it missed while loading.
+        peek_bar_doc_ready_ = true;
+        last_peek_bar_json_.clear();
+        last_peek_theme_json_.clear();
+        PushPeekTheme();
+        PushPeekBarState();
+    } else if (msg == L"peekclose") ClosePeek(true);
     else if (msg == L"peekexpand") PeekExpand();
+    else if (msg == L"peekback") {
+        BOOL c = FALSE;
+        if (peek_webview_ && peek_state_ != PeekClosed && SUCCEEDED(peek_webview_->get_CanGoBack(&c)) && c) peek_webview_->GoBack();
+    } else if (msg == L"peekfwd") {
+        BOOL c = FALSE;
+        if (peek_webview_ && peek_state_ != PeekClosed && SUCCEEDED(peek_webview_->get_CanGoForward(&c)) && c) peek_webview_->GoForward();
+    }
 }
 
 void App::PushPeekBarState() {
-    if (!peek_bar_webview_ || !peek_bar_ready_ || peek_state_ == PeekClosed) return;
+    if (!peek_bar_webview_ || !peek_bar_ready_ || !peek_bar_doc_ready_ || peek_state_ == PeekClosed) return;
     const wchar_t* st = peek_state_ == PeekLoading ? L"loading" : (peek_state_ == PeekOpen ? L"open" : L"failed");
+    bool canB = false, canF = false;
+    if (peek_webview_) {
+        BOOL b = FALSE, f = FALSE;
+        if (SUCCEEDED(peek_webview_->get_CanGoBack(&b))) canB = b != FALSE;
+        if (SUCCEEDED(peek_webview_->get_CanGoForward(&f))) canF = f != FALSE;
+    }
     std::wstring j = L"{\"type\":\"bar\",\"url\":\"" + JsonEscape(peek_url_) + L"\",\"title\":\"" + JsonEscape(peek_title_) +
-                     L"\",\"state\":\"" + st + L"\"}";
+                     L"\",\"state\":\"" + st + L"\",\"back\":" + (canB ? L"true" : L"false") + L",\"fwd\":" + (canF ? L"true" : L"false") + L"}";
     if (j == last_peek_bar_json_) return;
     last_peek_bar_json_ = j;
     peek_bar_webview_->PostWebMessageAsJson(j.c_str());
 }
 
 void App::PushPeekTheme() {
-    if (!peek_bar_webview_ || !peek_bar_ready_ || peek_state_ == PeekClosed) return;
+    if (!peek_bar_webview_ || !peek_bar_ready_ || !peek_bar_doc_ready_ || peek_state_ == PeekClosed) return;
     std::wstring j = PeekThemeJson(CurrentPalette());
     if (j == last_peek_theme_json_) return;
     last_peek_theme_json_ = j;
@@ -20459,6 +20639,28 @@ void App::PositionPeek() {
     RECT dim_rc = peek_owner_rc_;
     if (peek_has_geom_ && EqualRect(&card_rc, &peek_last_card_rc_) && EqualRect(&bar_rc, &peek_last_bar_rc_) &&
         EqualRect(&dim_rc, &peek_last_dim_rc_)) return;
+    if (peek_anim_active_) {
+        double t = (double)peek_anim_step_ / 8.0;
+        if (t > 1.0) t = 1.0;
+        double e = 1.0 - (1.0 - t) * (1.0 - t);
+        double sc = 0.965 + 0.035 * e;
+        auto scale_rc = [&](RECT& r) {
+            int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
+            int nw = (int)(w * sc + 0.5), nh = (int)(h * sc + 0.5);
+            int cx = (int)((r.left + r.right) / 2), cy = (int)((r.top + r.bottom) / 2);
+            r.left = cx - nw / 2; r.right = r.left + nw;
+            r.top = cy - nh / 2; r.bottom = r.top + nh;
+        };
+        scale_rc(bar_rc);
+        scale_rc(card_rc);
+        peek_dim_alpha_ = 20 + (int)(90 * e + 0.5);
+    } else {
+        peek_dim_alpha_ = 110;
+    }
+    if (peek_dim_hwnd_ && peek_dim_alpha_ != peek_dim_applied_) {
+        SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_alpha_, LWA_ALPHA);
+        peek_dim_applied_ = peek_dim_alpha_;
+    }
     if (peek_dim_hwnd_) {
         SetWindowPos(peek_dim_hwnd_, HWND_TOP, dim_rc.left, dim_rc.top, dim_rc.right - dim_rc.left, dim_rc.bottom - dim_rc.top, SWP_NOACTIVATE);
     }
@@ -21005,7 +21207,7 @@ void App::RefreshPeekModScript(Tab* t) {
 
 bool App::RefreshPeekPreviewModScript() {
     if (!peek_webview_) return false;
-    std::wstring js = PeekModScriptJs(PeekModValue(settings_.peek_mod));
+    std::wstring js = PeekModScriptJs(PeekModCurrent(settings_));
     if (peek_mod_script_js_ == js) return false;
     peek_mod_script_js_ = js;
     if (!peek_mod_token_.empty()) {
@@ -21032,7 +21234,7 @@ void App::OnPeekModScriptAdded(int tab_id, const std::wstring& js, LPCWSTR id) {
 }
 
 void App::SyncPeekMod() {
-    std::wstring mod = PeekModValue(settings_.peek_mod);
+    std::wstring mod = PeekModCurrent(settings_);
     for (auto& tp : tabs_) {
         Tab* t = tp.get();
         if (!t->webview) continue;
@@ -21780,6 +21982,8 @@ void App::StartEnvironment() {
     // LB_WV2_ARGS / LB_WV2_DEBUG_PORT are optional test hooks.
     std::wstring args = L"--no-first-run --no-default-browser-check --disable-background-networking "
                         L"--disable-sync --disable-breakpad "
+                        L"--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding "
+                        L"--autoplay-policy=no-user-gesture-required "
                         L"--disable-domain-reliability --disable-client-side-phishing-detection --metrics-recording-only --no-pings "
                         L"--disable-component-extensions-with-background-pages "
                         L"--disable-features=msEdgeTranslate,Translate,msWebOOUI,msPdfOOUI,msSmartScreenProtection,"
@@ -22605,7 +22809,9 @@ void App::SwitchTab(int id) {
     // Read the ACTUAL native ZoomFactor from the new tab's controller so the
     // toolbar and menu reflect the real zoom (Chrome-like tab switching).
     if (Tab* t = ActiveTab()) {
-        if (t->controller) {
+        if (t->controller && (t->is_newtab || t->is_settings || t->is_extensions)) {
+            t->controller->put_ZoomFactor(1.0);
+        } else if (t->controller) {
             zoom_mgr_.SyncFromNative(t->controller);
         }
     }
@@ -22789,15 +22995,18 @@ void App::Layout() {
     if (split_layout_.Empty() && FindTab(active_id_)) split_layout_.SetSingle(active_id_);
     SplitEnsure();
     bool do_split = SplitOn();
-    int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
+    // Fullscreen Split View fills the screen edge to edge: no outer/inner gaps and no reserved
+    // handle/address strips (the chrome layer that draws them is hidden in fullscreen).
+    int gap = fullscreen_ ? 0 : (rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96));
     int min_pane = MulDiv(160, dpi, 96);
-    int pane_hh = MulDiv(26, dpi, 96);   // handle strip above each pane
-    int pane_fh = MulDiv(22, dpi, 96);   // address strip below each pane
+    int pane_hh = fullscreen_ ? 0 : MulDiv(26, dpi, 96);   // handle strip above each pane
+    int pane_fh = fullscreen_ ? 0 : MulDiv(22, dpi, 96);   // address strip below each pane
     panes_.clear();
     split_dividers_.clear();
     split_hole_rcs_.clear();
     split_reflowed_ = false;
-    const int chrome_top = std::max((int)cr.top, (int)chrome_h_);
+    // Fullscreen: a revealed top bar overlays the panes (it never pushes them down / resizes them).
+    const int chrome_top = fullscreen_ ? (int)cr.top : std::max((int)cr.top, (int)chrome_h_);
     if (do_split) {
         std::vector<int> ptabs;
         std::vector<lbsplit::Rect> prects;
@@ -23091,7 +23300,19 @@ void App::SetMinimizedState(bool min) {
             bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
             if (is_active && t->webview) SetWebViewMemoryLow(t->webview, false);
         }
+        // Restoring from minimize: the page/chrome WebViews were hidden while minimized and could
+        // come back with a stale blank surface until something else forced a relayout. Give every
+        // layer fresh bounds/visibility, repaint the window and refresh the page composition.
+        has_last_ui_rc_ = false;
+        for (auto& t : tabs_) t->has_bounds = false;
         Layout();
+        for (auto& t : tabs_) {
+            if (t->controller && t->visible) t->controller->NotifyParentWindowPositionChanged();
+        }
+        if (hwnd_) {
+            InvalidateRect(hwnd_, nullptr, TRUE);
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+        }
     }
 }
 
@@ -23632,6 +23853,7 @@ void App::OnTitle(int id, ICoreWebView2* sender) {
 }
 
 void App::OnHistory(int id, ICoreWebView2* sender) {
+    if (id == -15) { PushPeekBarState(); return; }
     Tab* t = FindTab(id);
     if (!t || !sender) return;
     UpdateNavState(t, sender);
@@ -24870,6 +25092,20 @@ void App::OnUiMessage(const std::wstring& raw) {
         SetZoom(_wtoi(arg.c_str()));
     } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
         if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
+    } else if (cmd == L"pickkeysound") {
+        wchar_t file[MAX_PATH * 2];
+        file[0] = 0;
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"WAV audio (*.wav)\0*.wav\0";
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH * 2;
+        ofn.lpstrTitle = L"Choose a key sound";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        if (GetOpenFileNameW(&ofn)) {
+            if (SetSetting(L"key_sounds_custom", file, true)) AfterSettingsChanged();
+        }
     } else if (cmd == L"setting") {
         size_t sp2 = arg.find(L' ');
         if (sp2 != std::wstring::npos) {
@@ -25488,6 +25724,134 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     }
 }
 
+// Runs one rebindable shortcut action. Returns false when the action does not apply right now and
+// the key should fall through to the page (same contract as before).
+bool App::RunShortcutAction(const std::wstring& act) {
+    if (act == L"newtab") { NewTab(); FocusActiveContent(); }
+    else if (act == L"newwindow") LaunchWindow(false);
+    else if (act == L"incognito") LaunchWindow(true);
+    else if (act == L"reopenclosed") ReopenClosed();
+    else if (act == L"closetab") { if (ActiveTab()) CloseTab(active_id_); }
+    else if (act == L"copyurl") { if (settings_.quick_copy) CopyActiveUrl(); else return false; }
+    else if (act == L"fullscreen") ToggleFullscreen();
+    else if (act == L"devtools") OpenDevTools();
+    else if (act == L"deletedata") OpenDeleteDataModal();
+    else if (act == L"reload") Reload();
+    else if (act == L"back") GoBack();
+    else if (act == L"forward") GoForward();
+    else if (act == L"focusaddr") FocusAddressUi();
+    else if (act == L"cmdbar") { if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar(); }
+    else if (act == L"bookmark") ToggleBookmark();
+    else if (act == L"history") OpenMenuSub(L"history");
+    else if (act == L"downloads") ToggleDownloadsPopup();
+    else if (act == L"bookmarks") OpenMenuSub(L"bookmarks");
+    else if (act == L"find") FocusFind();
+    else if (act == L"print") PrintPage();
+    else if (act == L"viewsource") RequestViewSource(ActiveTab());
+    else if (act == L"bookmarkall") BookmarkAllTabs();
+    else if (act == L"opensettings") OpenSettingsTab(L"bookmarks");
+    else if (act == L"sidebar") {
+        if (settings_.layout == L"vertical" && settings_.ctrl_s_sidebar) ToggleVerticalSidebar();
+        else return false;
+    } else if (act == L"searchbar") {
+        // Vertical layout only: the floating search bar. Other layouts leave the key to the page,
+        // so Ctrl+Space keeps working for web apps and IME input switching there.
+        if (settings_.layout == L"vertical") ToggleFloatingSearch();
+        else return false;
+    } else if (act == L"peek") {
+        if (SetSetting(L"peek_enabled", settings_.peek_enabled ? L"0" : L"1", true)) AfterSettingsChanged();
+    } else if (act == L"little_blake") {
+        if (SetSetting(L"little_blake", settings_.little_blake ? L"0" : L"1", true)) AfterSettingsChanged();
+    } else return false;
+    return true;
+}
+
+// ---- Global hotkeys (shortcuts while the window is inactive or minimized) -----------------------
+// While another window is in front, every rebindable action is registered with RegisterHotKey so
+// the shortcut still runs without clicking Blake first. On activation they are unregistered again
+// so normal in-window key handling owns them (no double firing, no system-wide interception).
+static UINT ShortcutModsFromCombo(const std::wstring& combo, UINT* vkOut) {
+    UINT mods = 0, vk = 0;
+    size_t p = 0;
+    while (p <= combo.size()) {
+        size_t q = combo.find(L'+', p);
+        std::wstring part = Trim(combo.substr(p, q == std::wstring::npos ? std::wstring::npos : q - p));
+        std::wstring low = lb::ToLowerAscii(part);
+        if (low == L"ctrl" || low == L"control") mods |= MOD_CONTROL;
+        else if (low == L"alt") mods |= MOD_ALT;
+        else if (low == L"shift") mods |= MOD_SHIFT;
+        else if (!low.empty()) {
+            if (low.size() == 1) {
+                wchar_t c = low[0];
+                if (c >= L'a' && c <= L'z') vk = (UINT)(c - L'a' + 'A');
+                else if (c >= L'0' && c <= L'9') vk = (UINT)c;
+            } else if (low[0] == L'f') {
+                int n = _wtoi(low.c_str() + 1);
+                if (n >= 1 && n <= 12) vk = (UINT)(VK_F1 + n - 1);
+            } else if (low == L"left") vk = VK_LEFT;
+            else if (low == L"right") vk = VK_RIGHT;
+            else if (low == L"up") vk = VK_UP;
+            else if (low == L"down") vk = VK_DOWN;
+            else if (low == L"space") vk = VK_SPACE;
+            else if (low == L"tab") vk = VK_TAB;
+            else if (low == L"enter") vk = VK_RETURN;
+            else if (low == L"esc" || low == L"escape") vk = VK_ESCAPE;
+            else if (low == L"backspace") vk = VK_BACK;
+            else if (low == L"insert") vk = VK_INSERT;
+            else if (low == L"del" || low == L"delete") vk = VK_DELETE;
+            else if (low == L"home") vk = VK_HOME;
+            else if (low == L"end") vk = VK_END;
+            else if (low == L"pageup") vk = VK_PRIOR;
+            else if (low == L"pagedown") vk = VK_NEXT;
+            else if (low == L"plus") vk = VK_OEM_PLUS;
+            else if (low == L"minus") vk = VK_OEM_MINUS;
+            else if (low == L"comma") vk = VK_OEM_COMMA;
+            else if (low == L"period") vk = VK_OEM_PERIOD;
+            else if (low == L"slash") vk = VK_OEM_2;
+        }
+        if (q == std::wstring::npos) break;
+        p = q + 1;
+    }
+    if (vkOut) *vkOut = vk;
+    return mods;
+}
+
+void App::RefreshGlobalHotkeys(bool enable) {
+    if (!hwnd_ || shutting_down_ || little_only_) return;
+    if (enable == hotkeys_registered_) return;
+    hotkeys_registered_ = enable;
+    hotkey_used_mask_ = 0;
+    int n = (int)(sizeof(kShortcutDefaults) / sizeof(kShortcutDefaults[0]));
+    if (!enable) {
+        for (int i = 0; i < n && i < 64; ++i) UnregisterHotKey(hwnd_, kHotkeyIdBase + i);
+        return;
+    }
+    auto ov = ParseShortcutOverrides(settings_.shortcuts);
+    for (int i = 0; i < n && i < 64; ++i) {
+        std::wstring eff = kShortcutDefaults[i][1];
+        for (const auto& b : ov) if (b.first == kShortcutDefaults[i][0]) { eff = b.second; break; }
+        UINT vk = 0;
+        UINT mods = ShortcutModsFromCombo(eff, &vk);
+        if (!vk) continue;
+        // Plain typing keys can never be global hotkeys (a bare letter would be stolen everywhere).
+        if (mods == 0 && !(vk >= VK_F1 && vk <= VK_F12)) continue;
+        if (RegisterHotKey(hwnd_, kHotkeyIdBase + i, mods | MOD_NOREPEAT, vk)) hotkey_used_mask_ |= (1ULL << i);
+    }
+}
+
+bool App::HandleGlobalHotkey(int id) {
+    int i = id - kHotkeyIdBase;
+    int n = (int)(sizeof(kShortcutDefaults) / sizeof(kShortcutDefaults[0]));
+    if (i < 0 || i >= n || i >= 64 || !(hotkey_used_mask_ & (1ULL << i))) return false;
+    std::wstring act = kShortcutDefaults[i][0];
+    RefreshGlobalHotkeys(false);
+    if (minimized_ || IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    else ShowWindow(hwnd_, SW_SHOW);
+    SetForegroundWindow(hwnd_);
+    BringWindowToTop(hwnd_);
+    RunShortcutAction(act);
+    return true;
+}
 void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     if (!args) return;
     COREWEBVIEW2_KEY_EVENT_KIND kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
@@ -25550,38 +25914,7 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     //    the defaults. The chrome page uses the same table for keys pressed while it has focus.
     std::wstring act = ShortcutActionFor(settings_.shortcuts, vk, ctrl, alt, shift);
     if (!act.empty()) {
-        if (act == L"newtab") { NewTab(); FocusActiveContent(); }
-        else if (act == L"newwindow") LaunchWindow(false);
-        else if (act == L"incognito") LaunchWindow(true);
-        else if (act == L"reopenclosed") ReopenClosed();
-        else if (act == L"closetab") { if (ActiveTab()) CloseTab(active_id_); }
-        else if (act == L"copyurl") { if (settings_.quick_copy) CopyActiveUrl(); else handled = false; }
-        else if (act == L"fullscreen") ToggleFullscreen();
-        else if (act == L"devtools") OpenDevTools();
-        else if (act == L"deletedata") OpenDeleteDataModal();
-        else if (act == L"reload") Reload();
-        else if (act == L"back") GoBack();
-        else if (act == L"forward") GoForward();
-        else if (act == L"focusaddr") FocusAddressUi();
-        else if (act == L"cmdbar") { if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar(); }
-        else if (act == L"bookmark") ToggleBookmark();
-        else if (act == L"history") OpenMenuSub(L"history");
-        else if (act == L"downloads") ToggleDownloadsPopup();
-        else if (act == L"bookmarks") OpenMenuSub(L"bookmarks");
-        else if (act == L"find") FocusFind();
-        else if (act == L"print") PrintPage();
-        else if (act == L"viewsource") RequestViewSource(ActiveTab());
-        else if (act == L"bookmarkall") BookmarkAllTabs();
-        else if (act == L"opensettings") OpenSettingsTab(L"bookmarks");
-        else if (act == L"sidebar") {
-            if (settings_.layout == L"vertical" && settings_.ctrl_s_sidebar) ToggleVerticalSidebar();
-            else handled = false;
-        } else if (act == L"searchbar") {
-            // Vertical layout only: the floating search bar. Other layouts leave the key to the page,
-            // so Ctrl+Space keeps working for web apps and IME input switching there.
-            if (settings_.layout == L"vertical") ToggleFloatingSearch();
-            else handled = false;
-        } else handled = false;
+        if (!RunShortcutAction(act)) handled = false;
     }
     // 2) Fixed keys: never rebindable, so tab cycling, zoom and stop always work.
     else if (ctrl && !alt && vk == VK_TAB) CycleTab(shift ? -1 : 1);
@@ -25640,6 +25973,7 @@ void App::Shutdown() {
         else WorkspaceSyncTabs();
     }
     shutting_down_ = true;
+    RefreshGlobalHotkeys(false);
     CloseLittleForShutdown_();
     music_.Stop();
     key_sounds_.Shutdown();
@@ -26987,6 +27321,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->panel_visible_) app->PositionShieldsPanel();
             return 0;
         }
+        case WM_HOTKEY:
+            if (app && app->HandleGlobalHotkey((int)wp)) return 0;
+            break;
         case WM_ACTIVATE: {
             HWND other = reinterpret_cast<HWND>(lp);
             bool activating = LOWORD(wp) != WA_INACTIVE;
@@ -26997,6 +27334,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // (shield panel, menu, child WebView) keeps the shell popups alive; anything else means
             // another app or another window is in front, so these popups must not float over it.
             bool ours = other && (other == app->hwnd_ || WindowOwnedByOrSelf(other, app->hwnd_));
+            // Browser shortcuts stay alive while another app is in front (global hotkeys); once the
+            // window is active again the normal keyboard path takes over.
+            if (activating) app->RefreshGlobalHotkeys(false);
+            else if (!ours) app->RefreshGlobalHotkeys(true);
             if (!activating && !ours) {
                 app->HideSidebarPopupNow();
                 app->HideWinCtlPopupNow();
@@ -27070,6 +27411,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->menu_visible_) app->HideMenu();
             if (wp == SIZE_MINIMIZED) {
                 app->SetMinimizedState(true);
+                app->RefreshGlobalHotkeys(true);
                 // Also handles the case where minimized_ was already true (early return above):
                 // the popups must never stay visible over the taskbar/desktop.
                 app->HideSidebarPopupNow();
@@ -27214,10 +27556,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kTimerPeekReveal) {
                 KillTimer(hwnd, kTimerPeekReveal);
                 if (app && app->peek_state_ != App::PeekClosed && app->peek_ready_) {
+                    app->peek_anim_active_ = true;
+                    app->peek_anim_step_ = 0;
+                    app->peek_has_geom_ = false;
                     app->PositionPeek();
                     app->ShowPeekWindows();
                     if (app->peek_controller_) app->peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    SetTimer(hwnd, kTimerPeekAnim, 15, nullptr);
                 }
+                return 0;
+            }
+            if (wp == kTimerPeekAnim) {
+                if (!app || app->peek_state_ == App::PeekClosed) {
+                    KillTimer(hwnd, kTimerPeekAnim);
+                    if (app) app->peek_anim_active_ = false;
+                    return 0;
+                }
+                app->peek_anim_step_++;
+                if (app->peek_anim_step_ >= 8) {
+                    KillTimer(hwnd, kTimerPeekAnim);
+                    app->peek_anim_active_ = false;
+                }
+                app->peek_has_geom_ = false;
+                app->PositionPeek();
                 return 0;
             }
             if (wp == kTimerReveal) {

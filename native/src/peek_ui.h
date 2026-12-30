@@ -22,7 +22,7 @@ body{background:linear-gradient(180deg,var(--bg,#14131a),var(--bg2,#1d1b26));col
 .rnd:active{background:var(--border,#35323f)}
 .rnd:focus-visible{outline:2px solid var(--accent,#ffb694);outline-offset:1px}
 .rnd svg{width:15px;height:15px}
-#ld{position:absolute;left:0;right:0;bottom:0;height:2px;overflow:hidden;opacity:0;pointer-events:none;transition:opacity .15s}
+.rnd:disabled{opacity:.4;cursor:default;pointer-events:none}#ld{position:absolute;left:0;right:0;bottom:0;height:2px;overflow:hidden;opacity:0;pointer-events:none;transition:opacity .15s}
 #ld i{position:absolute;top:0;bottom:0;left:-40%;width:40%;background:linear-gradient(90deg,transparent,var(--accent,#ffb694),transparent);animation:lbslide 1.1s linear infinite}
 body.loading #ld{opacity:1}
 body.loading .pill{animation:lbpulse 1.1s ease-in-out infinite}
@@ -38,6 +38,8 @@ body.failed .pill{background:var(--surface2,#2a2833);border-color:var(--border,#
   <span class="sp"></span>
   <span id="t"></span>
   <span class="btns">
+    <button type="button" class="rnd" id="b" title="Back" aria-label="Back" disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.8 4.6L6.4 10l5.4 5.4"/></svg></button>
+    <button type="button" class="rnd" id="f" title="Forward" aria-label="Forward" disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.2 4.6L13.6 10l-5.4 5.4"/></svg></button>
     <button type="button" class="rnd" id="e" title="Open in new tab" aria-label="Open in new tab"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 4.5h4v4M15.3 4.7L9.2 10.8"/><path d="M8 6H4.5v9.5H14V12"/></svg></button>
     <button type="button" class="rnd" id="x" title="Close preview" aria-label="Close preview"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5.2 5.2l9.6 9.6M14.8 5.2l-9.6 9.6"/></svg></button>
   </span>
@@ -56,10 +58,11 @@ body.failed .pill{background:var(--surface2,#2a2833);border-color:var(--border,#
     }catch(e){}
   }
   var bar=document.getElementById('bar'),uEl=document.getElementById('u'),tEl=document.getElementById('t');
+  var bEl=document.getElementById('b'),fEl=document.getElementById('f');
   function setBar(m){
     var url=String(m.url==null?'':m.url),title=String(m.title==null?'':m.title);
     var st=String(m.state==null?'':m.state);
-    uEl.textContent=url;uEl.title=url;
+    try{if(bEl)bEl.disabled=!m.back;if(fEl)fEl.disabled=!m.fwd;}catch(_){}    uEl.textContent=url;uEl.title=url;
     tEl.textContent=title;tEl.title=title;
     try{
       bar.classList.toggle('notitle',!title);
@@ -71,6 +74,9 @@ body.failed .pill{background:var(--surface2,#2a2833);border-color:var(--border,#
       if(st==='loading')uEl.textContent=url||'Loading…';
     }catch(_){}
   }
+  if(bEl)bEl.addEventListener('click',function(){send('peekback');});
+  if(fEl)fEl.addEventListener('click',function(){send('peekfwd');});
+  send('peekbarready');
   document.getElementById('x').addEventListener('click',function(){send('peekclose');});
   document.getElementById('e').addEventListener('click',function(){send('peekexpand');});
   document.addEventListener('keydown',function(e){

@@ -403,7 +403,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -523,8 +523,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -1824,7 +1823,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -1944,8 +1943,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -2948,7 +2946,7 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
     <button class="nav-it" data-sec="system"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>System</button>
     <button class="nav-it" data-sec="reset"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset settings</button>
     <div class="nav-sep"></div>
-    <button class="nav-it" data-extlink="1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path transform="translate(-1 2.5)" d="M19.5 11.5h-2a2 2 0 1 1 0-4h2v-2a1.5 1.5 0 0 0-1.5-1.5h-3a2 2 0 1 0-4 0h-3A1.5 1.5 0 0 0 6.5 5.5v3a2 2 0 1 1 0 4v3A1.5 1.5 0 0 0 8 17h3a2 2 0 1 1 4 0h3a1.5 1.5 0 0 0 1.5-1.5v-4Z"/></svg>Extensions<svg class="ext-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M14 4h6v6M10 14 20 4M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></button>
+    <button class="nav-it" data-extlink="1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8h1.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h4.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H19a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5Z"/></svg>Extensions<svg class="ext-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M14 4h6v6M10 14 20 4M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></button>
     <button class="nav-it" data-sec="about"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>About Blake</button>
   </aside>
 
@@ -3034,10 +3032,6 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
         <div class="sec-h">Theme</div>
         <div class="card th-card" id="thCard">
           <div class="srow th-row-top">
-            <div class="lbl"><div class="t">Mode</div><div class="d">Light, dark, or match Windows.</div><div class="d" id="thModeBright" style="display:none;margin-top:3px"></div></div>
-            <div class="seg" id="thMode" role="group" aria-label="Theme mode"><button type="button" data-thmode="light">Light</button><button type="button" data-thmode="dark">Dark</button><button type="button" data-thmode="system">Device</button></div>
-          </div>
-          <div class="srow th-row-top">
             <div class="lbl"><div class="t" id="thTargetTitle">Window profile</div><div class="d" id="thTargetDesc">Choose Normal or Incognito. Each keeps its own colors and animation.</div></div>
             <div class="seg" id="thTarget" role="group" aria-label="Window profile"><button type="button" data-thtarget="ui" id="thTargetUi">Normal</button><button type="button" data-thtarget="inc" id="thTargetInc">Incognito</button><button type="button" data-thtarget="ui" id="thTargetWs">Workspace</button></div>
           </div>
@@ -3055,8 +3049,8 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
                 <button type="button" class="sw" data-bool="wallpaper_theme" role="switch" aria-label="Wallpaper theme"></button>
               </div>
               <div class="th-bg-row">
-                <div class="lbl"><div class="t">Recolor web pages</div><div class="d">Tint page backgrounds, text, links and borders to match the theme. Photos, videos and canvas apps keep their own colors.</div></div>
-                <button type="button" class="sw" data-bool="recolor_pages" role="switch" aria-label="Recolor web pages"></button>
+                <div class="lbl"><div class="t">Recolor web pages (Experimental)</div><div class="d">Tint page backgrounds, text, links and borders to match the theme. Photos, videos and canvas apps keep their own colors.</div></div>
+                <button type="button" class="sw" data-bool="recolor_pages" role="switch" aria-label="Recolor web pages (Experimental)"></button>
               </div>
               <div class="th-bg-row">
                 <div class="lbl"><div class="t">Sites that keep their own colors</div><div class="d">Exceptions to page recoloring. Separate sites with commas or spaces.</div></div>
@@ -3120,7 +3114,7 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
           <div class="srow"><div class="lbl"><div class="t">Show home button</div></div><button class="sw" data-bool="show_home"></button></div>
           <div class="srow"><div class="lbl"><div class="t">Bookmarks bar</div><div class="d">Hidden automatically when no bookmarks are saved</div></div><select class="sel" data-sel="bookmarks_bar"><option value="newtab">Only show on New Tab page</option><option value="always">Always show</option><option value="never">Never show</option></select></div>
           <div class="srow"><div class="lbl"><div class="t">Font size</div></div><select class="sel" data-sel="font_size"><option value="12">Very small</option><option value="14">Small</option><option value="16">Medium (Recommended)</option><option value="20">Large</option><option value="24">Very large</option></select></div>
-          <div class="srow"><div class="lbl"><div class="t">Font</div><div class="d">Applies to the browser interface.</div></div><select class="sel" id="fontSel"><option value="-">Default</option></select></div>
+          <div class="srow"><div class="lbl"><div class="t">Font</div><div class="d">Applies to the browser interface. Pick an installed font or enter any custom font family.</div></div><div style="display:flex;gap:8px;align-items:center"><select class="sel" id="fontSel"><option value="-">Default</option></select><button class="btn" id="fontAdd" type="button">Custom…</button></div></div>
           <div class="srow"><div class="lbl"><div class="t">Page zoom</div></div><select class="sel" id="zoomSel"><option value="75">75%</option><option value="80">80%</option><option value="90">90%</option><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="150">150%</option><option value="175">175%</option><option value="200">200%</option></select></div>
           <div class="srow indent"><div class="lbl"><div class="t">Show the zoom indicator in the address bar</div></div><button class="sw" data-bool="zoom_indicator"></button></div>
         </div>
@@ -3136,8 +3130,9 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
 
         <div class="sec-h">Sound</div>
         <div class="card" id="sndCard">
-          <div class="srow"><div class="lbl"><div class="t">Keyboard sounds</div><div class="d">A soft mechanical click as you type. Off by default; Blake only hears that a key was pressed, never which key.</div></div><button class="sw" data-bool="key_sounds" role="switch" aria-label="Keyboard sounds"></button></div>
+          <div class="srow"><div class="lbl"><div class="t">Keyboard sounds</div><div class="d">Mechanical keyboard clicks as you type. On by default; Blake only hears that a key was pressed, never which key.</div></div><button class="sw" data-bool="key_sounds" role="switch" aria-label="Keyboard sounds"></button></div>
           <div class="srow indent"><div class="lbl"><div class="t">Keyboard sound volume</div></div><select class="sel" data-sel="key_sounds_volume" aria-label="Keyboard sound volume"><option value="20">20%</option><option value="40">40%</option><option value="60">60%</option><option value="80">80%</option><option value="100">100%</option></select></div>
+          <div class="srow indent"><div class="lbl"><div class="t">Custom key sound</div><div class="d">Use your own .wav file instead of the mechanical keyboard</div></div><div style="display:flex;gap:8px;align-items:center"><button class="btn" id="ksPick" type="button">Choose…</button><button class="btn" id="ksClear" type="button">Reset</button></div></div>
           <div class="srow"><div class="lbl"><div class="t">Background music</div><div class="d">Plays your chosen tracks while you browse. Pauses while a tab plays audio and resumes when it stops.</div></div><button class="sw" data-bool="bg_music" role="switch" aria-label="Background music"></button></div>
           <div class="srow indent"><div class="lbl"><div class="t">Music volume</div></div><select class="sel" data-sel="bg_music_volume" aria-label="Music volume"><option value="20">20%</option><option value="40">40%</option><option value="60">60%</option><option value="80">80%</option><option value="100">100%</option></select></div>
           <div class="srow indent"><div class="lbl"><div class="t">Repeat the music list</div><div class="d">When off, Blake moves to the next track and stops after the last one.</div></div><button class="sw" data-bool="bg_music_loop" role="switch" aria-label="Repeat the music list"></button></div>
@@ -3494,7 +3489,9 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
           <button class="srow click" type="button" data-sact="capsettings"><div class="lbl"><div class="t">Caption preferences</div><div class="d">Caption size and style for Live Caption</div></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
           <div class="srow"><div class="lbl"><div class="t">Interface density</div></div><select class="sel" data-sel="density"><option value="default">Default</option><option value="compact">Compact</option></select></div>
           <div class="srow"><div class="lbl"><div class="t">Swipe between pages</div><div class="d">Navigate back and forward with a swipe gesture</div></div><button class="sw" data-bool="swipe_nav"></button></div>
-          <div class="srow"><div class="lbl"><div class="t">Peek link preview</div><div class="d">Hold this key and click a link to preview it</div></div><select class="sel" data-sel="peek_mod"><option value="alt">Alt</option><option value="ctrl">Ctrl</option><option value="shift">Shift</option></select></div>
+          <div class="srow"><div class="lbl"><div class="t">Peek link preview</div><div class="d">Hold a key and click a link to preview it right on the page</div></div><button class="sw" data-bool="peek_enabled" role="switch" aria-label="Peek link preview"></button></div>
+          <div class="srow indent"><div class="lbl"><div class="t">Peek modifier key</div></div><select class="sel" data-sel="peek_mod" aria-label="Peek modifier key"><option value="alt">Alt</option><option value="ctrl">Ctrl</option><option value="shift">Shift</option></select></div>
+          <div class="srow"><div class="lbl"><div class="t">Little Blake</div><div class="d">Floating link preview window that follows your cursor</div></div><button class="sw" data-bool="little_blake" role="switch" aria-label="Little Blake"></button></div>
           <div class="srow"><div class="lbl"><div class="t">Background action confirmation toasts</div><div class="d">Show a floating notice for downloads, copied links and shield changes</div></div><button class="sw" data-bool="show_toasts"></button></div>
         </div>
       </section>
@@ -3658,7 +3655,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -3778,8 +3775,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -4369,9 +4365,10 @@ const SC_ACTIONS=[
   ['devtools','Developer tools'],['fullscreen','Fullscreen'],['bookmark','Bookmark this page'],
   ['bookmarkall','Bookmark all tabs'],['history','History'],['downloads','Downloads'],['bookmarks','Bookmarks'],
   ['reload','Reload page'],['back','Back'],['forward','Forward'],['opensettings','Open bookmarks manager'],
-  ['sidebar','Toggle vertical tabs (Vertical layout)'],['searchbar','Search bar (Vertical layout)'],['deletedata','Delete browsing data'],['cmdbar','Command bar']
+  ['sidebar','Toggle vertical tabs (Vertical layout)'],['searchbar','Search bar (Vertical layout)'],['deletedata','Delete browsing data'],['cmdbar','Command bar'],
+  ['peek','Toggle Peek link preview'],['little_blake','Toggle Little Blake']
 ];
-const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space',cmdbar:'Ctrl+K'};
+const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space',cmdbar:'Ctrl+K',peek:'Alt+P',little_blake:'Alt+Shift+L'};
 function scParse(s){const o={};String(s||'').split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i).trim().toLowerCase()]=p.slice(i+1).trim();});return o;}
 function scKeyToken(e){
   const c=e.code||'';
@@ -4835,6 +4832,15 @@ const _bOC=$('#btnOpenCust');if(_bOC)_bOC.onclick=()=>toggleCustDrawer();
 const _bCC=$('#btnCloseCust');if(_bCC)_bCC.onclick=()=>toggleCustDrawer(false);
 document.querySelectorAll('select[data-sel]').forEach(sel=>sel.onchange=()=>setSetting(sel.dataset.sel,sel.value));
 const _fontSel=$('#fontSel');if(_fontSel)_fontSel.onchange=()=>setSetting('font_family',_fontSel.value==='-'?'-':_fontSel.value);
+const _fontAdd=$('#fontAdd');if(_fontAdd)_fontAdd.onclick=function(){
+  var cur=String((data&&data.settings&&data.settings.font_family)||'');
+  var name=prompt('Enter a font family name (any font installed on Windows):',cur);
+  if(name===null)return;
+  name=name.trim();
+  setSetting('font_family',name||'-');
+};
+const _ksPick=$('#ksPick');if(_ksPick)_ksPick.onclick=function(){send('pickkeysound');};
+const _ksClear=$('#ksClear');if(_ksClear)_ksClear.onclick=function(){setSetting('key_sounds_custom','-');};
 document.querySelectorAll('.rrow[data-radio]').forEach(r=>r.onclick=()=>setSetting(r.dataset.radio,r.dataset.val));
 document.querySelectorAll('[data-sact]').forEach(b=>b.onclick=()=>send(b.dataset.sact));
 $('#zoomSel').onchange=()=>send('zoom '+$('#zoomSel').value);
@@ -5466,8 +5472,6 @@ function renderTheme(){
   if(isWs)thTarget='ui';
   else if(!thInited){thInited=true;thTarget=data.incognito?'inc':'ui';}
   var s=data.settings||{};
-  var mode=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  document.querySelectorAll('#thMode button').forEach(function(b){b.classList.toggle('on',b.dataset.thmode===mode);});
   document.querySelectorAll('#thTarget button').forEach(function(b){b.classList.toggle('on',b.dataset.thtarget===thTarget);});
   var d=LB_APPEARANCE_DEFAULTS[thTarget];
   var c1=thColorOf(s[thKey('c1')],d.bg),ac=thColorOf(s[thKey('accent')],d.ac);
@@ -5517,7 +5521,6 @@ function renderTheme(){
       b.onclick=function(){fn(b.dataset[attr]);};
     });
   };
-  bindSeg('thMode','thmode',function(v){setSetting('theme_mode',v);});
   bindSeg('thTarget','thtarget',function(v){thTarget=(v==='inc')?'inc':'ui';renderTheme();});
   bindSeg('thAnim','thanim',function(v){setSetting(thKey('anim'),v);});
   var bindColor=function(id,key){
@@ -5557,12 +5560,6 @@ function renderWallpaper(){
   if(!data||!data.settings)return;
   var s=data.settings||{},w=lbWallResolve(s);
   var box=document.getElementById('thWallBox');if(box)box.dataset.mode=w.mode;
-  var brightNote=document.getElementById('thModeBright');
-  if(brightNote){
-    var isBright=!!(w.on&&w.lum!=null&&w.lum>=0.55);
-    brightNote.style.display=isBright?'':'none';
-    brightNote.textContent=isBright?'Your background picture is bright, so the window switches to the light scheme for readability. Darker pictures use the mode above.':'';
-  }
   var modeSel=document.getElementById('thBgMode');if(modeSel&&modeSel.value!==w.mode)modeSel.value=w.mode;
   var fitSel=document.getElementById('thBgFit');if(fitSel&&fitSel.value!==w.fit)fitSel.value=w.fit;
   var intSel=document.getElementById('thBgInt');
@@ -5977,7 +5974,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -6097,8 +6094,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -6824,7 +6820,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -6944,8 +6940,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -7679,7 +7674,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -7799,8 +7794,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -8420,8 +8414,8 @@ function render(){
     if(presets.length){
       host.appendChild(mk('div','sech','Layout'));
       presets.forEach(([lbl,n])=>{
-        const b=btn(lbl,'',()=>send('panepreset '+n),IC_PANE);
-        if(+state.splitPreset===n){b.classList.add('on');const d=b.querySelector('.dot');if(d)d.style.color='var(--accent)';}
+        const b=iconBtn(IC_PANE,lbl,'',()=>send('panepreset '+n));
+        if(+state.splitPreset===n){b.classList.add('on');b.style.color='var(--accent)';}
         host.appendChild(b);
       });
       host.appendChild(mk('div','sep'));
@@ -9073,7 +9067,7 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{bg:'#120D0A',ac:'#FFB694',anim:'smooth'},inc:{bg:'#0D0B18',ac:'#B7A6FF',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
@@ -9193,8 +9187,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
+  var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0,sidebar_x:+(s.sidebar_x)||0,sidebar_y:+(s.sidebar_y)||0};
@@ -9962,7 +9955,7 @@ function openSearch(){
 }
 
 /* ---------- keyboard shortcuts (same table as the chrome page) ---------- */
-const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space',cmdbar:'Ctrl+K'};
+const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space',cmdbar:'Ctrl+K',peek:'Alt+P',little_blake:'Alt+Shift+L'};
 function scParse(s){const o={};String(s||'').split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i).trim().toLowerCase()]=p.slice(i+1).trim();});return o;}
 function scKeyToken(e){
   const c=e.code||'';

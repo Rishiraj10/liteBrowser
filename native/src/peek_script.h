@@ -11,7 +11,7 @@ inline const wchar_t* const kPeekJs = LR"LBJS(
     window.__lbPeekAgent = true;
     if (typeof window.__lbPeekMod !== 'string') window.__lbPeekMod = 'alt';
 
-    var MODS = { alt: 1, ctrl: 1, shift: 1, meta: 1 };
+    var MODS = { alt: 1, ctrl: 1, shift: 1, meta: 1, off: 1 };
 
     window.__lbPeekSetMod = function (m) {
       m = String(m || '').toLowerCase();
@@ -21,6 +21,7 @@ inline const wchar_t* const kPeekJs = LR"LBJS(
 
     function modHeld(e) {
       var m = window.__lbPeekMod;
+      if (m === 'off') return false;
       if (m === 'ctrl') return !!e.ctrlKey;
       if (m === 'shift') return !!e.shiftKey;
       if (m === 'meta') return !!e.metaKey;
