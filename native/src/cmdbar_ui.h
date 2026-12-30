@@ -162,13 +162,24 @@ function lbRank(query, items, mru){
     try{
       var q=qEl.value||'';
       var res=lbRank(q,items,state.mru);
-      var byG={Tabs:[],Spaces:[],Actions:[]};
+      var byG={Recent:[],Tabs:[],Spaces:[],Actions:[]};
+      // Empty query: recently used rows rise above the sections they belong to.
+      var ord=GROUPS,mset={},mcount=0,ml=state.mru||[],mi,mid;
+      var useRecent=!q.trim()&&ml.length>0;
+      if(useRecent){
+        for(mi=0;mi<ml.length&&mcount<8;mi++){mid=ml[mi];if(mid!=null&&!mset[mid]){mset[mid]=true;mcount++;}}
+        ord=['Recent','Tabs','Spaces','Actions'];
+      }
       var i,g,arr;
-      for(i=0;i<res.length&&i<CAP;i++){g=res[i].group;if(byG[g])byG[g].push(res[i]);}
+      for(i=0;i<res.length&&i<CAP;i++){
+        var it0=res[i];
+        if(useRecent&&mset[it0.id]){if(byG.Recent.length<8)byG.Recent.push(it0);continue;}
+        g=it0.group;if(byG[g])byG[g].push(it0);
+      }
       var frag=document.createDocumentFragment();
       rows=[];sel=-1;
-      for(var gi=0;gi<GROUPS.length;gi++){
-        g=GROUPS[gi];arr=byG[g];if(!arr.length)continue;
+      for(var gi=0;gi<ord.length;gi++){
+        g=ord[gi];arr=byG[g];if(!arr.length)continue;
         var hd=document.createElement('div');hd.className='sec';hd.textContent=g;frag.appendChild(hd);
         for(var j=0;j<arr.length;j++){
           var it=arr[j];

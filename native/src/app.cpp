@@ -56,6 +56,7 @@
 #include "recolor_script.h"
 #include "peek_script.h"
 #include "peek_ui.h"
+#include "cmdbar_ui.h"
 #include "keyping_script.h"
 
 namespace {
@@ -79,6 +80,7 @@ const wchar_t kToastClass[] = L"LiteBrowser.Toast.v1";
 const wchar_t kCloseConfirmClass[] = L"LiteBrowser.CloseConfirm.v1";
 const wchar_t kRestoreClass[] = L"LiteBrowser.RestorePrompt.v1";
 const wchar_t kPeekClass[] = L"LiteBrowser.Peek.v1";   // Peek link preview: card, bar and dim overlay (PeekWndProc)
+const wchar_t kCmdBarClass[] = L"LiteBrowser.CommandBar.v1";   // Ctrl+K command bar popup (CmdBarWndProc)
 const wchar_t kMutexName[] = L"Local\\LiteBrowser.SingleInstance.v2";
 const UINT WM_APP_STATE = WM_APP + 1;
 const UINT WM_APP_EXT_DONE = WM_APP + 2;
@@ -5714,6 +5716,19 @@ public:
     RECT peek_last_card_rc_{}, peek_last_bar_rc_{}, peek_last_dim_rc_{};   // last geometry applied by PositionPeek
     bool peek_has_geom_ = false;
 
+    // Command bar (Ctrl+K): own popup WebView (id -14) rendering ui::kCmdBarHtml. Floats centred over
+    // the top of this window; the page ranks tabs/spaces/actions and posts back "cmdbarrun <id>".
+    std::wstring cmdbar_path_, cmdbar_url_;
+    HWND cmdbar_hwnd_ = nullptr;
+    ICoreWebView2Controller* cmdbar_controller_ = nullptr;
+    ICoreWebView2* cmdbar_webview_ = nullptr;
+    EventRegistrationToken cmdbar_tok_msg_{}, cmdbar_tok_key_{}, cmdbar_tok_done_{};
+    bool cmdbar_created_ = false, cmdbar_ready_ = false, cmdbar_open_ = false, cmdbar_want_open_ = false;
+    bool cmdbar_recent_loaded_ = false;
+    std::wstring last_cmdbar_state_json_, last_cmdbar_theme_json_;
+    std::vector<std::wstring> cmdbar_recent_;   // full ids (tab:/space:/act:), most recent first, cap 60
+    std::vector<int> cmdbar_tab_recent_;        // tab ids used this session, most recent first, cap 30 (never persisted)
+
     // vertical tab sidebar (owned WS_POPUP floating over live page, lazy-created only in Vertical layout)
     HWND sidebar_hwnd_ = nullptr;
     ICoreWebView2Controller* sidebar_controller_ = nullptr;
@@ -6359,6 +6374,20 @@ public:
     bool RefreshPeekPreviewModScript();
     void OnPeekModScriptAdded(int tab_id, const std::wstring& js, LPCWSTR id);
     void OnPeekCardScriptsReady();
+    // Command bar (Ctrl+K): popup WebView -14 rendering ui::kCmdBarHtml (see kCmdBarClass / CmdBarWndProc).
+    void OpenCmdBar();
+    void HideCmdBar(bool restoreFocus);
+    void PositionCmdBar();
+    void OnCmdBarController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnCmdBarMessage(const std::wstring& msg);
+    void OnCmdBarNavDone();
+    void PushCmdBarTheme();
+    void PushCmdBarState(bool force = false);
+    std::wstring BuildCmdBarStateJson();
+    void RunCmdBarAction(const std::wstring& id);
+    void RecordCmdBarUse(const std::wstring& id);
+    void LoadCmdBarRecents();
+    void SaveCmdBarRecents();
     bool IsChromeExtPinned(const std::wstring& id) const;
     void SetChromeExtPinned(const std::wstring& id, bool pin);
     void ToggleChromeExtPin(const std::wstring& id);
@@ -6840,6 +6869,7 @@ struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompleted
         else if (id == -12) app->OnRestoreController(hr, c);
         else if (id == -15) app->OnPeekController(hr, c);
         else if (id == -16) app->OnPeekBarController(hr, c);
+        else if (id == -14) app->OnCmdBarController(hr, c);
         else app->OnTabController(id, hr, c);
         return S_OK;
     }
@@ -11204,6 +11234,8 @@ bool App::OnCreate() {
     restore_url_ = FileUrlFromPath(restore_path_);
     peek_bar_path_ = ui_dir_ + L"\\peekbar.html";
     peek_bar_url_ = FileUrlFromPath(peek_bar_path_);
+    cmdbar_path_ = ui_dir_ + L"\\cmdbar.html";
+    cmdbar_url_ = FileUrlFromPath(cmdbar_path_);
     run_dir_ = data_dir_ + L"\\run";
     CreateDirectoryW(run_dir_.c_str(), nullptr);
     panel_path_ = data_dir_ + L"\\ui\\shields\\panel.html";
@@ -11287,6 +11319,7 @@ void App::WriteUiFiles() {
     WriteUtf8File(close_path_, ui::kCloseConfirmHtml);
     WriteUtf8File(restore_path_, ui::kRestoreHtml);
     WriteUtf8File(peek_bar_path_, ui::kPeekBarHtml);
+    WriteUtf8File(cmdbar_path_, ui::kCmdBarHtml);
     WriteUtf8File(panel_path_, kPanelHtml);
     WriteUtf8File(lists_path_, kListsHtml);
     WriteUtf8File(settings_page_path_, kSettingsHtml);
@@ -13358,6 +13391,7 @@ static const wchar_t* const kShortcutDefaults[][2] = {
     {L"opensettings", L"Ctrl+Shift+O"},
     {L"sidebar", L"Ctrl+S"},
     {L"searchbar", L"Ctrl+Space"},
+    {L"cmdbar", L"Ctrl+K"},
 };
 
 static bool ShortcutActionKnown(const std::wstring& a) {
@@ -13514,6 +13548,14 @@ static std::wstring ShortcutActionFor(const std::wstring& shortcuts, UINT vk, bo
 static bool ShortcutOverridden(const std::wstring& shortcuts, const wchar_t* action) {
     for (const auto& b : ParseShortcutOverrides(shortcuts)) if (b.first == action) return true;
     return false;
+}
+
+// Effective binding of an action as display text: user override if present, otherwise its default
+// ("" for actions that have no shortcut). Used for the command bar row hints.
+static std::wstring ShortcutEffectiveLabel(const std::wstring& shortcuts, const wchar_t* action) {
+    for (const auto& b : ParseShortcutOverrides(shortcuts)) if (b.first == action) return b.second;
+    for (const auto& d : kShortcutDefaults) if (action == d[0]) return d[1];
+    return L"";
 }
 
 bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool save) {
@@ -14464,6 +14506,7 @@ void App::ApplyThemePaletteChange() {
     ScheduleState();
     SyncPageRecolor();
     PushPeekTheme();
+    PushCmdBarTheme();
 }
 
 void App::ApplySeeThrough() {
@@ -14784,6 +14827,7 @@ void App::AfterSettingsChanged() {
     SyncPageRecolor();
     SyncPeekMod();
     PushPeekTheme();
+    PushCmdBarTheme();
     Layout();
     BroadcastNewTabState();
     BroadcastSettingsState();
@@ -20198,6 +20242,493 @@ void App::ShowPeekWindows() {
     if (peek_controller_) peek_controller_->put_IsVisible(TRUE);
 }
 
+// ===========================================================================
+// Command bar (Ctrl+K): host methods
+// ===========================================================================
+// Whitelist of actions the bar can run (act:<id>). Each one maps to an existing App member so the
+// bar performs exactly the same operation as the toolbar buttons, menus and shortcuts.
+static const wchar_t* const kCmdBarActionIds[] = {
+    L"newtab", L"newwindow", L"incognito", L"closetab", L"reopenclosed", L"back", L"forward", L"reload",
+    L"focusaddr", L"find", L"print", L"viewsource", L"copyurl", L"savepage", L"togglebookmark",
+    L"bookmarkall", L"deletedata", L"history", L"bookmarks", L"downloads", L"opensettings", L"openext",
+    L"devtools", L"fullscreen", L"tabsplit", L"tabsplitoff", L"swapsplit"};
+static bool CmdBarActionKnown(const std::wstring& id) {
+    for (const wchar_t* a : kCmdBarActionIds) if (id == a) return true;
+    return false;
+}
+// tab:<n> is parsed strictly: ASCII digits only, no sign, no overflow, positive.
+static bool CmdBarParseTabId(const std::wstring& digits, int* out) {
+    if (digits.empty() || digits.size() > 9) return false;
+    long long v = 0;
+    for (wchar_t c : digits) {
+        if (c < L'0' || c > L'9') return false;
+        v = v * 10 + (c - L'0');
+    }
+    if (v <= 0 || v > 2147483647LL) return false;
+    if (out) *out = (int)v;
+    return true;
+}
+
+// Recents live in root_data_dir_\cmdbar.txt (shared by all normal windows). Only act:<whitelisted>
+// and space:<hex id> entries are persisted: tab ids are window-local and restart every launch.
+void App::LoadCmdBarRecents() {
+    if (cmdbar_recent_loaded_) return;
+    cmdbar_recent_loaded_ = true;
+    cmdbar_recent_.clear();
+    if (incognito_) return;   // incognito windows neither read nor write the shared list
+    std::string raw;
+    if (!lb::ReadFileUtf8(root_data_dir_ + L"\\cmdbar.txt", &raw)) return;
+    std::wstring text = lb::Utf8ToWide(raw);
+    size_t pos = 0;
+    while (pos < text.size() && cmdbar_recent_.size() < 60) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = nl == std::wstring::npos ? text.size() : nl + 1;
+        if (line.empty()) continue;
+        bool valid = false;
+        if (StartsWithI(line, L"act:")) valid = CmdBarActionKnown(line.substr(4));
+        else if (StartsWithI(line, L"space:")) valid = IsWsHexId(line.substr(6));
+        // "tab:" lines are never accepted from disk (a stale id would point at a different tab).
+        if (!valid) continue;
+        bool dup = false;
+        for (const auto& r : cmdbar_recent_) if (r == line) { dup = true; break; }
+        if (!dup) cmdbar_recent_.push_back(line);
+    }
+}
+
+void App::SaveCmdBarRecents() {
+    if (incognito_) return;
+    std::string out;
+    int n = 0;
+    for (const auto& r : cmdbar_recent_) {
+        if (n >= 60) break;
+        if (!StartsWithI(r, L"act:") && !StartsWithI(r, L"space:")) continue;   // tabs are session-only
+        out += lb::WideToUtf8(r);
+        out += "\n";
+        ++n;
+    }
+    lb::WriteFileUtf8Atomic(root_data_dir_ + L"\\cmdbar.txt", out);
+}
+
+void App::RecordCmdBarUse(const std::wstring& id) {
+    if (id.empty()) return;
+    bool is_tab = StartsWithI(id, L"tab:");
+    bool is_space = StartsWithI(id, L"space:");
+    bool is_act = StartsWithI(id, L"act:");
+    int tab_n = 0;
+    if (is_tab) { if (!CmdBarParseTabId(id.substr(4), &tab_n)) return; }
+    else if (is_space) { if (!IsWsHexId(id.substr(6))) return; }
+    else if (is_act) { if (!CmdBarActionKnown(id.substr(4))) return; }
+    else return;
+    LoadCmdBarRecents();
+    cmdbar_recent_.erase(std::remove(cmdbar_recent_.begin(), cmdbar_recent_.end(), id), cmdbar_recent_.end());
+    cmdbar_recent_.insert(cmdbar_recent_.begin(), id);
+    if (cmdbar_recent_.size() > 60) cmdbar_recent_.resize(60);
+    if (is_tab) {
+        cmdbar_tab_recent_.erase(std::remove(cmdbar_tab_recent_.begin(), cmdbar_tab_recent_.end(), tab_n), cmdbar_tab_recent_.end());
+        cmdbar_tab_recent_.insert(cmdbar_tab_recent_.begin(), tab_n);
+        if (cmdbar_tab_recent_.size() > 30) cmdbar_tab_recent_.resize(30);
+    }
+    SaveCmdBarRecents();   // no-op in incognito (memory only)
+}
+
+std::wstring App::BuildCmdBarStateJson() {
+    LoadCmdBarRecents();
+    // Tab recents only mean something while the tab exists: closed tabs drop out right here.
+    cmdbar_tab_recent_.erase(std::remove_if(cmdbar_tab_recent_.begin(), cmdbar_tab_recent_.end(),
+                                            [this](int id) { return FindTab(id) == nullptr; }),
+                             cmdbar_tab_recent_.end());
+    // Workspaces: none in incognito windows.
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> wstabs;
+    if (!incognito_) ReadWorkspacesFile(root_data_dir_, &ws, &wstabs);
+    // Workspace window: its tab rows carry the workspace name as a chip.
+    std::wstring ws_name;
+    if (!workspace_id_.empty()) {
+        for (const auto& w : ws) if (w.id == workspace_id_) { ws_name = w.name; break; }
+        if (ws_name.empty()) ws_name = workspace_name_;
+    }
+    std::wstring s = L"{\"type\":\"state\",\"tabs\":[";
+    bool first = true;
+    for (const auto& tp : tabs_) {
+        const Tab* t = tp.get();
+        if (!t) continue;
+        if (!first) s += L",";
+        first = false;
+        s += L"{\"id\":" + std::to_wstring(t->id) + L",\"title\":\"" + JsonEscape(t->title) + L"\",\"url\":\"" + JsonEscape(t->url) + L"\"";
+        if (!ws_name.empty()) s += L",\"space\":\"" + JsonEscape(ws_name) + L"\"";
+        s += L"}";
+    }
+    s += L"],\"spaces\":[";
+    for (size_t i = 0; i < ws.size(); ++i) {
+        int n = 0;
+        for (const auto& t : wstabs) if (t.ws == ws[i].id) ++n;
+        std::wstring label = ws[i].name.empty() ? ws[i].id : ws[i].name;
+        std::wstring hint = std::to_wstring(n) + L" tabs";
+        if (ws[i].id == workspace_id_) hint += L" \u00B7 current";
+        if (i) s += L",";
+        s += L"{\"id\":\"" + JsonEscape(ws[i].id) + L"\",\"label\":\"" + JsonEscape(label) + L"\",\"hint\":\"" + JsonEscape(hint) +
+             L"\",\"kw\":\"" + JsonEscape(L"workspace space " + ws[i].id) + L"\"}";
+    }
+    s += L"],\"actions\":[";
+    // Only actions whose precondition currently holds are sent: every row the bar shows can run.
+    bool first_act = true;
+    auto addAct = [&](const wchar_t* id, const std::wstring& label, const std::wstring& hint, const wchar_t* kw) {
+        if (!first_act) s += L",";
+        first_act = false;
+        s += L"{\"id\":\"" + std::wstring(id) + L"\",\"label\":\"" + JsonEscape(label) + L"\",\"hint\":\"" + JsonEscape(hint) +
+             L"\",\"kw\":\"" + JsonEscape(kw) + L"\"}";
+    };
+    auto sh = [this](const wchar_t* a) { return ShortcutEffectiveLabel(settings_.shortcuts, a); };
+    Tab* at = ActiveTab();
+    bool can_back = false, can_fwd = false;
+    if (at && at->webview) {
+        BOOL b = FALSE, f = FALSE;
+        if (SUCCEEDED(at->webview->get_CanGoBack(&b))) can_back = b != FALSE;
+        if (SUCCEEDED(at->webview->get_CanGoForward(&f))) can_fwd = f != FALSE;
+    }
+    bool split = SplitOn();
+    int panes = split ? split_layout_.PaneCount() : 0;
+    addAct(L"newtab", L"New tab", sh(L"newtab"), L"tab");
+    addAct(L"newwindow", L"New window", sh(L"newwindow"), L"window");
+    addAct(L"incognito", L"New Incognito window", sh(L"incognito"), L"window private");
+    if (at) addAct(L"closetab", L"Close tab", sh(L"closetab"), L"close");
+    if (!recent_closed_.empty()) addAct(L"reopenclosed", L"Reopen closed tab", sh(L"reopenclosed"), L"undo");
+    if (can_back) addAct(L"back", L"Back", sh(L"back"), L"history");
+    if (can_fwd) addAct(L"forward", L"Forward", sh(L"forward"), L"history");
+    if (at) addAct(L"reload", L"Reload page", sh(L"reload"), L"refresh");
+    addAct(L"focusaddr", L"Focus address bar", sh(L"focusaddr"), L"url");
+    if (at) {
+        addAct(L"find", L"Find in page", sh(L"find"), L"search");
+        addAct(L"print", L"Print", sh(L"print"), L"");
+        addAct(L"viewsource", L"View page source", sh(L"viewsource"), L"source html");
+        addAct(L"copyurl", L"Copy page link", sh(L"copyurl"), L"link");
+        addAct(L"savepage", L"Save page as...", L"", L"download");
+    }
+    // Same precondition as ToggleBookmark itself (it refuses incognito windows, new tab pages and
+    // non-http(s) pages); the label follows the current bookmark state of the active page.
+    if (!incognito_ && at && !at->is_newtab && IsHttpUrlText(at->url)) {
+        addAct(L"togglebookmark", IsBookmarked(at->url) ? L"Remove bookmark" : L"Bookmark this page", sh(L"bookmark"), L"star favorite");
+    }
+    if (tabs_.size() > 1) addAct(L"bookmarkall", L"Bookmark all tabs", sh(L"bookmarkall"), L"favorite");
+    addAct(L"deletedata", L"Delete browsing data", sh(L"deletedata"), L"clear history cookies cache");
+    addAct(L"history", L"History", sh(L"history"), L"");
+    addAct(L"bookmarks", L"Bookmarks", sh(L"bookmarks"), L"favorites");
+    addAct(L"downloads", L"Downloads", sh(L"downloads"), L"files");
+    addAct(L"opensettings", L"Open settings", sh(L"opensettings"), L"preferences options");
+    addAct(L"openext", L"Extensions", L"", L"addons");
+    addAct(L"devtools", L"Developer tools", sh(L"devtools"), L"inspect");
+    addAct(L"fullscreen", L"Fullscreen", sh(L"fullscreen"), L"");
+    if (!split && at) addAct(L"tabsplit", L"Split view: add this tab", L"", L"split pane");
+    if (split && panes >= 2) {
+        addAct(L"tabsplitoff", L"Separate split view", L"", L"unsplit close pane");
+        addAct(L"swapsplit", L"Swap split panes", L"", L"switch");
+    }
+    s += L"],\"mru\":[";
+    {
+        std::vector<std::wstring> seen;
+        bool first_mru = true;
+        auto addMru = [&](const std::wstring& id) {
+            for (const auto& x : seen) if (x == id) return;
+            seen.push_back(id);
+            if (!first_mru) s += L",";
+            first_mru = false;
+            s += L"\"" + JsonEscape(id) + L"\"";
+        };
+        // Session tab recents (only tabs that still exist), then the persisted list.
+        for (int id : cmdbar_tab_recent_) if (id > 0 && FindTab(id)) addMru(L"tab:" + std::to_wstring(id));
+        for (const auto& r : cmdbar_recent_) addMru(r);
+    }
+    s += L"]}";
+    return s;
+}
+
+void App::RunCmdBarAction(const std::wstring& id) {
+    if (!CmdBarActionKnown(id)) return;   // unknown ids are ignored
+    HideCmdBar(true);
+    // Same as an accelerator that opens a popup: anchor popups at their default spot.
+    vert_anchor_x_ = -1;
+    vert_anchor_y_ = -1;
+    if (id == L"newtab") { NewTab(); FocusActiveContent(); }
+    else if (id == L"newwindow") LaunchWindow(false);
+    else if (id == L"incognito") LaunchWindow(true);
+    else if (id == L"closetab") { if (ActiveTab()) CloseTab(active_id_); }
+    else if (id == L"reopenclosed") ReopenClosed();
+    else if (id == L"back") GoBack();
+    else if (id == L"forward") GoForward();
+    else if (id == L"reload") Reload();
+    else if (id == L"focusaddr") FocusAddressUi();
+    else if (id == L"find") FocusFind();
+    else if (id == L"print") PrintPage();
+    else if (id == L"viewsource") RequestViewSource(ActiveTab());
+    else if (id == L"copyurl") CopyActiveUrl();
+    else if (id == L"savepage") SaveActivePage();
+    else if (id == L"togglebookmark") { ToggleBookmark(); Layout(); BroadcastSettingsState(); }
+    else if (id == L"bookmarkall") BookmarkAllTabs();
+    else if (id == L"deletedata") OpenDeleteDataModal();
+    else if (id == L"history") OpenMenuSub(L"history");
+    else if (id == L"bookmarks") OpenMenuSub(L"bookmarks");
+    else if (id == L"downloads") ToggleDownloadsPopup();
+    else if (id == L"opensettings") OpenSettingsTab(L"");
+    else if (id == L"openext") OpenExtensionsTab();
+    else if (id == L"devtools") OpenDevTools();
+    else if (id == L"fullscreen") ToggleFullscreen();
+    else if (id == L"tabsplit") ToggleSplitView(active_id_);
+    else if (id == L"tabsplitoff") SeparateSplitView();
+    else if (id == L"swapsplit") SwapSplitPanes();
+}
+
+void App::OpenCmdBar() {
+    if (shutting_down_ || !hwnd_ || !env_) return;
+    if (cmdbar_open_ && cmdbar_ready_) {
+        // Already showing: refresh the lists and reset the page to a fresh, empty query.
+        PositionCmdBar();
+        PushCmdBarTheme();
+        PushCmdBarState(true);
+        if (cmdbar_hwnd_) {
+            ShowWindow(cmdbar_hwnd_, SW_SHOWNOACTIVATE);
+            SetForegroundWindow(cmdbar_hwnd_);
+        }
+        if (cmdbar_controller_) cmdbar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        if (cmdbar_webview_) cmdbar_webview_->PostWebMessageAsJson(L"{\"type\":\"open\"}");
+        return;
+    }
+    cmdbar_open_ = true;
+    cmdbar_want_open_ = true;
+    if (!cmdbar_created_) {
+        cmdbar_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kCmdBarClass, L"",
+                                       WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                       0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (!cmdbar_hwnd_) {
+            cmdbar_open_ = false;
+            cmdbar_want_open_ = false;
+            return;
+        }
+        SetWindowLongPtrW(cmdbar_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ApplyPopupRoundCorners(cmdbar_hwnd_);
+        cmdbar_created_ = true;
+        cmdbar_ready_ = false;
+        cmdbar_tok_msg_ = {};
+        cmdbar_tok_key_ = {};
+        cmdbar_tok_done_ = {};
+        last_cmdbar_state_json_.clear();
+        last_cmdbar_theme_json_.clear();
+        auto* cb = new ControllerCb(this, -14);
+        HRESULT hr = CreateControllerWithBg(env_, cmdbar_hwnd_, nullptr, ControllerBg(2), cb);
+        cb->Release();
+        if (FAILED(hr)) {
+            // Creation failed right away: tear down completely so the next Ctrl+K retries cleanly.
+            if (cmdbar_hwnd_) { DestroyWindow(cmdbar_hwnd_); cmdbar_hwnd_ = nullptr; }
+            cmdbar_created_ = false;
+            cmdbar_ready_ = false;
+            cmdbar_open_ = false;
+            cmdbar_want_open_ = false;
+        }
+        return;   // OnCmdBarController / OnCmdBarNavDone continue once the page is ready
+    }
+    if (!cmdbar_ready_) return;   // still loading (or recovering): the ready callback opens it
+    PositionCmdBar();
+    PushCmdBarTheme();
+    PushCmdBarState(true);
+    if (cmdbar_hwnd_) {
+        ShowWindow(cmdbar_hwnd_, SW_SHOWNOACTIVATE);
+        SetForegroundWindow(cmdbar_hwnd_);
+    }
+    if (cmdbar_controller_) cmdbar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    if (cmdbar_webview_) cmdbar_webview_->PostWebMessageAsJson(L"{\"type\":\"open\"}");
+}
+
+void App::HideCmdBar(bool restoreFocus) {
+    if (!cmdbar_open_ && !cmdbar_want_open_) return;
+    // Clear the flags BEFORE hiding: the hide itself produces a WA_INACTIVE on the popup, which must
+    // not re-enter this function.
+    cmdbar_open_ = false;
+    cmdbar_want_open_ = false;
+    if (cmdbar_hwnd_) ShowWindow(cmdbar_hwnd_, SW_HIDE);
+    if (restoreFocus && !shutting_down_) {
+        // Hand the foreground back to the browser window first so keys land on the page again, then
+        // focus the active tab's WebView (the focused split pane when a split view is open).
+        if (hwnd_ && IsWindowVisible(hwnd_) && !overlay_open_) SetForegroundWindow(hwnd_);
+        FocusActiveContent();
+    }
+}
+
+void App::PositionCmdBar() {
+    if (!hwnd_ || !cmdbar_hwnd_) return;
+    UINT dpi = GetDpiForWindow(cmdbar_hwnd_);
+    if (!dpi) dpi = 96;
+    RECT wr{};
+    if (!GetWindowRect(hwnd_, &wr)) return;
+    // Centre over the part of the main window that is on its monitor's work area.
+    RECT area = wr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+        area.left = std::max(wr.left, (LONG)mi.rcWork.left);
+        area.right = std::min(wr.right, (LONG)mi.rcWork.right);
+        area.top = std::max(wr.top, (LONG)mi.rcWork.top);
+        area.bottom = std::min(wr.bottom, (LONG)mi.rcWork.bottom);
+        if (area.right <= area.left) { area.left = mi.rcWork.left; area.right = mi.rcWork.right; }
+        if (area.bottom <= area.top) { area.top = mi.rcWork.top; area.bottom = mi.rcWork.bottom; }
+    }
+    int margin = MulDiv(8, dpi, 96);
+    int w = MulDiv(660, dpi, 96);
+    int h = MulDiv(440, dpi, 96);
+    int avail_w = (int)(area.right - area.left) - 2 * margin;
+    int avail_h = (int)(area.bottom - area.top) - 2 * margin;
+    if (avail_w > 0 && w > avail_w) w = std::max(1, avail_w);
+    if (avail_h > 0 && h > avail_h) h = std::max(1, avail_h);
+    int x = (int)area.left + (((int)(area.right - area.left)) - w) / 2;
+    int y = (int)area.top + MulDiv(96, dpi, 96);
+    if (x < area.left + margin) x = (int)area.left + margin;
+    if (x + w > area.right - margin) x = (int)area.right - margin - w;
+    if (y < area.top + margin) y = (int)area.top + margin;
+    if (y + h > area.bottom - margin) y = (int)area.bottom - margin - h;
+    if (x < area.left) x = (int)area.left;
+    if (y < area.top) y = (int)area.top;
+    SetWindowPos(cmdbar_hwnd_, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+    ApplyPopupRoundCorners(cmdbar_hwnd_);
+    int rad = MulDiv(14, dpi, 96);
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
+    if (rgn && !SetWindowRgn(cmdbar_hwnd_, rgn, FALSE)) DeleteObject(rgn);
+    if (cmdbar_controller_) {
+        RECT b{0, 0, w, h};
+        cmdbar_controller_->put_Bounds(b);
+        cmdbar_controller_->put_IsVisible(TRUE);
+    }
+}
+
+void App::OnCmdBarController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) { c->Close(); c->Release(); } return; }
+    auto teardown = [this]() {
+        if (cmdbar_controller_) { cmdbar_controller_->Close(); cmdbar_controller_->Release(); cmdbar_controller_ = nullptr; }
+        if (cmdbar_webview_) { cmdbar_webview_->Release(); cmdbar_webview_ = nullptr; }
+        if (cmdbar_hwnd_) { DestroyWindow(cmdbar_hwnd_); cmdbar_hwnd_ = nullptr; }
+        cmdbar_created_ = false;
+        cmdbar_ready_ = false;
+        cmdbar_open_ = false;
+        cmdbar_want_open_ = false;
+        cmdbar_tok_msg_ = {};
+        cmdbar_tok_key_ = {};
+        cmdbar_tok_done_ = {};
+        last_cmdbar_state_json_.clear();
+        last_cmdbar_theme_json_.clear();
+    };
+    if (FAILED(hr) || !c || !cmdbar_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        teardown();
+        return;
+    }
+    cmdbar_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&cmdbar_webview_)) || !cmdbar_webview_) {
+        c->Close();
+        cmdbar_controller_->Release();
+        cmdbar_controller_ = nullptr;
+        c->Release();
+        teardown();
+        return;
+    }
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(cmdbar_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, cmdbar_webview_);
+    { auto* h = new MessageCb(this, -14); cmdbar_webview_->add_WebMessageReceived(h, &cmdbar_tok_msg_); h->Release(); }
+    { auto* h = new AccelCb(this, -14); c->add_AcceleratorKeyPressed(h, &cmdbar_tok_key_); h->Release(); }
+    { auto* h = new NavDoneCb(this, -14); cmdbar_webview_->add_NavigationCompleted(h, &cmdbar_tok_done_); h->Release(); }
+    PositionCmdBar();
+    if (!cmdbar_url_.empty()) cmdbar_webview_->Navigate(cmdbar_url_.c_str());
+}
+
+void App::OnCmdBarNavDone() {
+    // The bar page just (re)loaded: its message listener is only ready now (earlier posts are dropped).
+    last_cmdbar_state_json_.clear();
+    last_cmdbar_theme_json_.clear();
+    cmdbar_ready_ = true;
+    if (shutting_down_) return;
+    PushCmdBarTheme();
+    PushCmdBarState(true);
+    if (!cmdbar_open_) return;
+    PositionCmdBar();
+    if (cmdbar_hwnd_) {
+        ShowWindow(cmdbar_hwnd_, SW_SHOWNOACTIVATE);
+        SetForegroundWindow(cmdbar_hwnd_);
+    }
+    if (cmdbar_controller_) cmdbar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    // "open" goes after the state so the page clears its query and renders the fresh list.
+    if (cmdbar_want_open_ && cmdbar_webview_) cmdbar_webview_->PostWebMessageAsJson(L"{\"type\":\"open\"}");
+    cmdbar_want_open_ = false;
+}
+
+void App::OnCmdBarMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"cmdbarclose") { HideCmdBar(true); return; }
+    if (!StartsWithI(msg, L"cmdbarrun ")) return;
+    std::wstring id = Trim(msg.substr(10));
+    if (id.empty() || !cmdbar_open_) return;
+    if (StartsWithI(id, L"tab:")) {
+        int n = 0;
+        if (!CmdBarParseTabId(id.substr(4), &n)) return;
+        if (!FindTab(n)) {
+            // The tab closed while the list was showing: run nothing, keep the bar open and push a
+            // fresh state so the dead row disappears.
+            PushCmdBarState(true);
+            return;
+        }
+        RecordCmdBarUse(L"tab:" + std::to_wstring(n));
+        HideCmdBar(true);
+        SwitchTab(n);
+        FocusActiveContent();   // SwitchTab focuses the pane holding the tab in split view
+        return;
+    }
+    if (StartsWithI(id, L"space:")) {
+        std::wstring wid = id.substr(6);
+        if (incognito_ || !IsWsHexId(wid)) return;
+        std::vector<WorkspaceInfo> ws;
+        std::vector<WorkspaceTabRec> wstabs;
+        ReadWorkspacesFile(root_data_dir_, &ws, &wstabs);
+        bool exists = false;
+        for (const auto& w : ws) if (w.id == wid) { exists = true; break; }
+        if (!exists) { PushCmdBarState(true); return; }
+        RecordCmdBarUse(L"space:" + wid);
+        HideCmdBar(true);
+        LaunchWorkspaceWindow(wid);
+        return;
+    }
+    if (StartsWithI(id, L"act:")) {
+        std::wstring aid = id.substr(4);
+        if (!CmdBarActionKnown(aid)) return;
+        RecordCmdBarUse(L"act:" + aid);
+        RunCmdBarAction(aid);
+        return;
+    }
+    // Unknown ids are ignored.
+}
+
+void App::PushCmdBarTheme() {
+    if (!cmdbar_webview_ || !cmdbar_ready_) return;
+    // Same palette mapping as the Peek bar (--bg/--surface/--accent/... from the current palette).
+    std::wstring j = PeekThemeJson(CurrentPalette());
+    if (j == last_cmdbar_theme_json_) return;
+    last_cmdbar_theme_json_ = j;
+    cmdbar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::PushCmdBarState(bool force) {
+    if (!cmdbar_webview_ || !cmdbar_ready_) return;
+    std::wstring j = BuildCmdBarStateJson();
+    if (!force && j == last_cmdbar_state_json_) return;
+    last_cmdbar_state_json_ = j;
+    cmdbar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
 void App::RefreshPeekModScript(Tab* t) {
     if (!t || !t->webview) return;
     std::wstring js = PeekModScriptJs(PeekModValue(settings_.peek_mod));
@@ -21577,6 +22108,8 @@ void App::CloseTab(int id, bool remember) {
         if (tabs_[i]->id == id) { idx = i; break; }
     }
     if (idx == tabs_.size()) return;
+    // Command bar recents: a closed tab must not linger in the session-only tab history.
+    cmdbar_tab_recent_.erase(std::remove(cmdbar_tab_recent_.begin(), cmdbar_tab_recent_.end(), id), cmdbar_tab_recent_.end());
     if (searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
     Tab* t = tabs_[idx].get();
     // Workspace windows: remember this page was open here, so a sync never re-opens a tab that
@@ -22464,6 +22997,9 @@ void App::SendStateNow() {
     if (menu_visible_ && menu_webview_ && menu_ready_) menu_webview_->PostWebMessageAsJson(j.c_str());
     if (submenu_visible_ && submenu_webview_ && submenu_ready_) submenu_webview_->PostWebMessageAsJson(j.c_str());
     if (panel_visible_ && panel_webview_) PushPanelState(true);
+    // Command bar open: refresh its lists live (tab closed, title/url changed, split toggled, ...).
+    // PushCmdBarState dedupes against the last JSON sent, so this is cheap when nothing relevant changed.
+    if (cmdbar_open_ && cmdbar_ready_ && cmdbar_webview_) PushCmdBarState();
 }
 
 void App::ScheduleTrim() {
@@ -22657,6 +23193,7 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         PushPeekBarState();
         return;
     }
+    if (id == -14) { OnCmdBarNavDone(); return; }
     Tab* t = FindTab(id);
     if (!t || !args) return;
     BOOL ok = FALSE;
@@ -23264,6 +23801,7 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     else if (id == -12) OnRestoreMessage(msg);
     else if (id == -15) OnPeekMessage(msg);
     else if (id == -16) OnPeekBarMessage(msg);
+    else if (id == -14) OnCmdBarMessage(msg);
     else OnTabMessage(id, msg);
 }
 
@@ -24055,6 +24593,9 @@ void App::OnUiMessage(const std::wstring& raw) {
         }
     } else if (cmd == L"togglesidebar") {
         ToggleVerticalSidebar();
+    } else if (cmd == L"opencommandbar") {
+        // Chrome / sidebar shortcut page (Ctrl+K or a rebind) asks for the command bar.
+        if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar();
     } else if (cmd == L"tabsplit") {
         ToggleSplitView(active_id_);
     } else if (cmd == L"togglebookmark") {
@@ -24642,6 +25183,20 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
         if (vk == VK_ESCAPE) { HideExtPopup(); args->put_Handled(TRUE); }
         return;
     }
+    if (id == -14) {
+        // Command bar (-14): Escape closes it and returns focus to the page. The Ctrl+K binding
+        // toggles it closed again; every other key is left to the page (typing, arrows, F5, ...).
+        std::wstring act = ShortcutActionFor(settings_.shortcuts, vk, (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                                             (GetKeyState(VK_MENU) & 0x8000) != 0, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        if (vk == VK_ESCAPE && act.empty()) {
+            if (cmdbar_open_) HideCmdBar(true);
+            args->put_Handled(TRUE);
+        } else if (act == L"cmdbar") {
+            if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar();
+            args->put_Handled(TRUE);
+        }
+        return;
+    }
     if (id == -15 || id == -16) {
         // Peek card (-15) and bar (-16): Escape closes the preview; Back (Alt+Left / mouse back /
         // browser back key) navigates inside the preview, or closes it when there is no history.
@@ -24690,6 +25245,7 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
         else if (act == L"back") GoBack();
         else if (act == L"forward") GoForward();
         else if (act == L"focusaddr") FocusAddressUi();
+        else if (act == L"cmdbar") { if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar(); }
         else if (act == L"bookmark") ToggleBookmark();
         else if (act == L"history") OpenMenuSub(L"history");
         else if (act == L"downloads") ToggleDownloadsPopup();
@@ -24816,6 +25372,16 @@ void App::Shutdown() {
     peek_ready_ = false;
     peek_bar_created_ = false;
     peek_bar_ready_ = false;
+    // Command bar popup: hide and release its WebView2 controller/handles (shutting_down_ is set, so
+    // no focus hand-back and no HideCmdBar/SendState side effects).
+    cmdbar_open_ = false;
+    cmdbar_want_open_ = false;
+    if (cmdbar_controller_) { cmdbar_controller_->Close(); }
+    if (cmdbar_webview_) { cmdbar_webview_->Release(); cmdbar_webview_ = nullptr; }
+    if (cmdbar_controller_) { cmdbar_controller_->Release(); cmdbar_controller_ = nullptr; }
+    if (cmdbar_hwnd_) { DestroyWindow(cmdbar_hwnd_); cmdbar_hwnd_ = nullptr; }
+    cmdbar_created_ = false;
+    cmdbar_ready_ = false;
     if (sidebar_controller_) { sidebar_controller_->Close(); }
     if (sidebar_webview_) { sidebar_webview_->Release(); sidebar_webview_ = nullptr; }
     if (sidebar_controller_) { sidebar_controller_->Release(); sidebar_controller_ = nullptr; }
@@ -25172,6 +25738,33 @@ LRESULT CALLBACK PeekWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Command bar popup (Ctrl+K). Its own class: never looks like kMenuClass or kPeekClass, so neither
+// the menu nor the peek lifecycle ever mistakes it for one of their windows.
+LRESULT CALLBACK CmdBarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_ACTIVATE:
+            // Clicking anywhere outside the bar (the page, the toolbar, another app) deactivates it:
+            // close it without stealing focus back, the click already went where the user aimed.
+            if (LOWORD(wp) == WA_INACTIVE && app && app->cmdbar_open_ && hwnd == app->cmdbar_hwnd_) {
+                app->HideCmdBar(false);
+            }
+            return 0;
+        case WM_CLOSE:
+            if (app) app->HideCmdBar(false);
+            return 0;
+        case WM_DPICHANGED:
+            if (app) app->PositionCmdBar();
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+
 // Invisible child over the page area while a permission prompt is open: swallows mouse input so the
 // page under the dialog cannot be clicked or scrolled. It never covers the top bar or vertical sidebar.
 LRESULT CALLBACK PermBlockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -25344,6 +25937,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->ApplyDpiScaleAll();
             app->Layout();
             if (app->peek_state_ != App::PeekClosed) app->PositionPeek();
+            if (app->cmdbar_open_) app->PositionCmdBar();
             if (app->panel_visible_) app->PositionShieldsPanel();
             return 0;
         }
@@ -25405,6 +25999,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->toast_hwnd_ && app->toast_visible_) app->PositionToastPopup();
             if (app->perm_hwnd_ && IsWindowVisible(app->perm_hwnd_)) app->PositionPermPrompt();
             if (app->peek_state_ != App::PeekClosed) app->PositionPeek();
+            if (app->cmdbar_open_) app->PositionCmdBar();
             return 0;
         case WM_SHOWWINDOW:
             if (!wp) {
@@ -25424,6 +26019,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // the popups must never stay visible over the taskbar/desktop.
                 app->HideSidebarPopupNow();
                 app->HideWinCtlPopupNow();
+                app->HideCmdBar(false);
                 EmptyWorkingSet(GetCurrentProcess());
                 return 0;
             }
@@ -25432,6 +26028,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 app->Layout();
             }
+            if (app->cmdbar_open_) app->PositionCmdBar();
             app->ScheduleState();
             return 0;
         case WM_SETTINGCHANGE: {
@@ -26026,6 +26623,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     pkwc.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
     pkwc.lpszClassName = kPeekClass;
     RegisterClassExW(&pkwc);
+    WNDCLASSEXW cbwc{};
+    cbwc.cbSize = sizeof(cbwc);
+    cbwc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
+    cbwc.lpfnWndProc = CmdBarWndProc;
+    cbwc.hInstance = hInst;
+    cbwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cbwc.hbrBackground = CreateSolidBrush(RGB(32, 32, 36));
+    cbwc.lpszClassName = kCmdBarClass;
+    RegisterClassExW(&cbwc);
     HDC screen = GetDC(nullptr);
     int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
     if (screen) ReleaseDC(nullptr, screen);

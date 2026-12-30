@@ -1600,7 +1600,7 @@ function focusAddr(){
   const tick=()=>{if(!hidden()||++n>120){go();return;}requestAnimationFrame(tick);};
   requestAnimationFrame(tick);
 }
-const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S'};
+const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',cmdbar:'Ctrl+K'};
 function scParse(s){const o={};String(s||'').split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i).trim().toLowerCase()]=p.slice(i+1).trim();});return o;}
 function scKeyToken(e){
   const c=e.code||'';
@@ -1664,6 +1664,7 @@ function scDispatch(a){
     case 'bookmarkall':send('bookmarkall');return true;
     case 'opensettings':send('opensettings bookmarks');return true;
     case 'sidebar':if(settings.layout==='vertical'&&settings.ctrl_s_sidebar!==false){send('togglesidebar');return true;}return false;
+    case 'cmdbar':send('opencommandbar');return true;
   }
   return false;
 }
@@ -4368,9 +4369,9 @@ const SC_ACTIONS=[
   ['devtools','Developer tools'],['fullscreen','Fullscreen'],['bookmark','Bookmark this page'],
   ['bookmarkall','Bookmark all tabs'],['history','History'],['downloads','Downloads'],['bookmarks','Bookmarks'],
   ['reload','Reload page'],['back','Back'],['forward','Forward'],['opensettings','Open bookmarks manager'],
-  ['sidebar','Toggle vertical tabs (Vertical layout)'],['searchbar','Search bar (Vertical layout)'],['deletedata','Delete browsing data']
+  ['sidebar','Toggle vertical tabs (Vertical layout)'],['searchbar','Search bar (Vertical layout)'],['deletedata','Delete browsing data'],['cmdbar','Command bar']
 ];
-const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space'};
+const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space',cmdbar:'Ctrl+K'};
 function scParse(s){const o={};String(s||'').split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i).trim().toLowerCase()]=p.slice(i+1).trim();});return o;}
 function scKeyToken(e){
   const c=e.code||'';
@@ -9961,7 +9962,7 @@ function openSearch(){
 }
 
 /* ---------- keyboard shortcuts (same table as the chrome page) ---------- */
-const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space'};
+const SC_DEFAULTS={newtab:'Ctrl+T',newwindow:'Ctrl+N',incognito:'Ctrl+Shift+N',reopenclosed:'Ctrl+Shift+T',closetab:'Ctrl+W',copyurl:'Ctrl+Shift+C',fullscreen:'F11',devtools:'Ctrl+Shift+I',deletedata:'Ctrl+Shift+Del',reload:'Ctrl+R',back:'Alt+Left',forward:'Alt+Right',focusaddr:'Ctrl+L',bookmark:'Ctrl+D',history:'Ctrl+H',downloads:'Ctrl+J',bookmarks:'Ctrl+Shift+B',find:'Ctrl+F',print:'Ctrl+P',viewsource:'Ctrl+U',bookmarkall:'Ctrl+Shift+D',opensettings:'Ctrl+Shift+O',sidebar:'Ctrl+S',searchbar:'Ctrl+Space',cmdbar:'Ctrl+K'};
 function scParse(s){const o={};String(s||'').split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i).trim().toLowerCase()]=p.slice(i+1).trim();});return o;}
 function scKeyToken(e){
   const c=e.code||'';
@@ -10036,6 +10037,7 @@ function scDispatch(a){
     case 'bookmarkall':send('bookmarkall');return true;
     case 'opensettings':send('opensettings bookmarks');return true;
     case 'sidebar':if(settings.layout==='vertical'&&settings.ctrl_s_sidebar!==false){send('togglesidebar');return true;}return false;
+    case 'cmdbar':send('opencommandbar');return true;
     case 'searchbar':if(settings.layout==='vertical'){send('searchbar');return true;}return false;
   }
   return false;
