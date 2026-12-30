@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (for example v1.0.6). Must match kAppVersion in installer\src\common.h.'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and publish (for example v1.0.6). Must match kAppVersion in installer\src\common.h.'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install MinGW-w64 GCC (MSYS2)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+          suppress-deprecation-warnings: msystem-mingw64
+
+      - name: Put MinGW-w64 on PATH
+        shell: pwsh
+        run: |
+          $msys = '${{ steps.msys2.outputs.msys2-location }}'
+          $mingw = Join-Path $msys 'mingw64'
+          "$mingw\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "W64DEVKIT_HOME=$mingw" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $mingw 'bin\g++.exe') --version | Select-Object -First 1
+
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup run stable-x86_64-pc-windows-gnu rustc --version
+
+      - name: Check version sources agree
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/check-version.ps1 -SkipBinaries -Tag $env:TAG
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+
+      - name: Build Blake (native host + Rust cores)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1
+
+      - name: Build installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./installer/build_setup.ps1
+
+      - name: Check built binaries, embedded payload and tag
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/check-version.ps1 -Tag $env:TAG
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+
+      - name: Sandboxed install / failure / upgrade test
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./tools/verify-install.ps1
+
+      - name: Validate release
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./installer/release.ps1 -Tag $env:TAG
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+
+      - name: Create GitHub Release
+        shell: powershell
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $setup = 'installer\BlakeSetup.exe'
+          $versionedName = "Blake_Setup_$tag.exe"
+          $versioned = Join-Path 'installer' $versionedName
+          Copy-Item -LiteralPath $setup -Destination $versioned -Force
+          $notesFile = Join-Path 'docs\release-notes' ($tag + '.md')
+          # Ship a single installer asset: the versioned copy only. The plain build name
+          # (installer\BlakeSetup.exe) stays in the repo and inside the installer payload.
+          $ghArgs = @('release', 'create', $tag, $versioned, '--repo', $env:REPO, '--title', "Blake $tag", '--verify-tag')
+          if (Test-Path -LiteralPath $notesFile) {
+            $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item -LiteralPath $setup).Length.ToString('N0')
+            $body = [IO.File]::ReadAllText($notesFile).Replace('@@SIZE@@', $size).Replace('@@SHA@@', $sha)
+            $tmpNotes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            [IO.File]::WriteAllText($tmpNotes, $body, (New-Object System.Text.UTF8Encoding($false)))
+            $ghArgs += @('--notes-file', $tmpNotes)
+          } else {
+            $ghArgs += '--generate-notes'
+          }
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)." }
+          $asset = gh release view $tag --repo $env:REPO --json url,assets | ConvertFrom-Json
+          $exeAssets = @($asset.assets | Where-Object { $_.name -like '*.exe' })
+          if ($exeAssets.Count -ne 1 -or $exeAssets[0].name -ne $versionedName) {
+            throw "Expected exactly one installer asset named $versionedName; found: $((@($exeAssets | ForEach-Object { $_.name })) -join ', ')"
+          }
+          $remote = $exeAssets[0]
+          Write-Host ("Asset {0}: {1} bytes  digest: {2}" -f $remote.name, $remote.size, $remote.digest)
+          Write-Host ("Published {0}: {1}" -f $tag, $asset.url)

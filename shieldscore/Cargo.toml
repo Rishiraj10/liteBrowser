@@ -1,0 +1,28 @@
+[package]
+name = "shieldscore"
+version = "0.1.0"
+edition = "2024"
+description = "Blake Shields core: adblock engine, settings, decision function, cosmetic filtering."
+license = "MIT"
+
+[lib]
+# cdylib so the C++ WebView2 host can load shieldscore.dll at runtime and call the FFI API.
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+# Brave's adblock-rust engine. Pinned at 0.13.11; single-thread disabled so Engine is Send+Sync.
+adblock = { version = "0.13.11", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+# Base64 encoding for custom scriptlet resources handed to adblock-rust.
+base64 = "0.22"
+# Public Suffix List (registrable domain) - reuses the same resolver adblock-rust embeds.
+addr = { version = "0.15", features = ["psl"] }
+# Lock-free reads of the hot-swapped engine (ArcSwap) for the UI-thread request hook.
+arc-swap = "1.8"
+# Settings + engine cache serialization.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Synchronous HTTPS client for background list/download updates (no tokio).
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+opt-level = 3
