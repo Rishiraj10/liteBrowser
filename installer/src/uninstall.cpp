@@ -3,6 +3,7 @@
 // (or passes /DELETEDATA in silent mode).
 // Silent mode: uninstall.exe /S [/DELETEDATA]
 #include "common.h"
+#include "../../native/src/little_reg.h"
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <objbase.h>
@@ -81,6 +82,7 @@ static bool DoRemove(bool deleteData) {
     RemoveShortcuts();
     // Removes the Default apps registration only when it points at this copy of Blake.
     lbreg::UnregisterBrowser(g_dir + L"\\Blake.exe");
+    lbreg::UnregisterLittleBrowser(g_dir + L"\\Blake.exe");
     SHDeleteKeyW(HKEY_CURRENT_USER, kUninstallKey);
     if (deleteData) RemoveDataDir();
     RemoveAppFiles(g_dir);

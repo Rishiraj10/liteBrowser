@@ -192,7 +192,7 @@ stable id and a hybrid logical clock (HLC, roughly `timestamp-counter-device`, e
   merged from another device arrives on the next start; `SaveSettings` writes the workspace's
   own file and refreshes the overlay. The normal window never reads `ws.*` lines, so it keeps
   its own look and settings. A workspace with no settings yet starts from the workspace
-  default look (dark, Forest colours `#0C140B`/`#23391B`/`#A3E635`, clear glass, smooth
+  default look (dark, Forest colours `#0C140B`/`#A3E635`, smooth
   motion, dynamic layout, centred address bar, minimal URL, address progress) and persists
   it. Only the workspace's saved tabs and its look/settings (through this overlay) sync; the
   rest of a workspace's profile — history, bookmarks, pinned tabs, site permissions,

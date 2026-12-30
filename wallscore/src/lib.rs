@@ -12,15 +12,6 @@
 
 use std::ffi::c_int;
 
-/// Built-in gradient backgrounds; always present in the library, in this order.
-pub const BUILTINS: [&str; 5] = [
-    "builtin:aurora",
-    "builtin:violet",
-    "builtin:ember",
-    "builtin:jade",
-    "builtin:rose",
-];
-
 pub const MIN_INTERVAL_SECS: i64 = 5;
 pub const MAX_INTERVAL_SECS: i64 = 86_400;
 pub const DEFAULT_INTERVAL_SECS: i64 = 1800;
@@ -34,10 +25,14 @@ pub fn tokens(list: &str) -> Vec<String> {
         .collect()
 }
 
-/// Canonical library: built-ins first, then every other token once, in its original order.
+/// Canonical library: every imported picture once, in its original order. Retired builtin:
+/// tokens from older settings files are dropped.
 pub fn library_tokens(library: &str) -> Vec<String> {
-    let mut out: Vec<String> = BUILTINS.iter().map(|s| s.to_string()).collect();
+    let mut out: Vec<String> = Vec::new();
     for t in tokens(library) {
+        if t.starts_with("builtin:") {
+            continue;
+        }
         if !out.contains(&t) {
             out.push(t);
         }
@@ -46,8 +41,8 @@ pub fn library_tokens(library: &str) -> Vec<String> {
 }
 
 /// Slideshow playlist: exactly the pictures of the chosen folder (the album). The library
-/// (built-in gradients + imported photos) never leaks into the slideshow, so an empty album
-/// yields an empty playlist and the host can show the plain gradient instead.
+/// (imported photos) never leaks into the slideshow, so an empty album yields an empty
+/// playlist and the host can show the plain background instead.
 pub fn playlist_tokens(slideshow: &str, _library: &str) -> Vec<String> {
     tokens(slideshow)
 }
@@ -187,7 +182,7 @@ pub unsafe extern "C" fn wall_playlist(slideshow: *const u16, library: *const u1
     write_wide(&v.join("|"), out, cap)
 }
 
-/// Canonical library string: built-ins first, then imported pictures, duplicates dropped.
+/// Canonical library string: imported pictures, duplicates dropped (retired built-in tokens removed).
 #[no_mangle]
 pub unsafe extern "C" fn wall_library_normalize(list: *const u16, out: *mut u16, cap: c_int) -> c_int {
     let v = library_tokens(&read_wide(list));
@@ -224,9 +219,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn library_keeps_builtins_first_and_dedupes() {
+    fn library_dedupes_and_drops_retired_builtins() {
         let v = library_tokens("img:b.png|builtin:aurora|img:a.png|img:b.png");
-        assert_eq!(v, vec!["builtin:aurora", "builtin:violet", "builtin:ember", "builtin:jade", "builtin:rose", "img:b.png", "img:a.png"]);
+        assert_eq!(v, vec!["img:b.png", "img:a.png"]);
     }
 
     #[test]
@@ -289,7 +284,7 @@ mod tests {
         assert_eq!(got, "img:b.png");
         let mut buf2 = [0u16; 256];
         let empty = wide("");
-        // Empty album -> empty playlist (never the library / built-ins).
+        // Empty album -> empty playlist (never the library).
         let pn = unsafe { wall_playlist(empty.as_ptr(), lib.as_ptr(), buf2.as_mut_ptr(), 256) };
         assert_eq!(pn, 0);
         let pn2 = unsafe { wall_playlist(slide.as_ptr(), lib.as_ptr(), buf2.as_mut_ptr(), 256) };

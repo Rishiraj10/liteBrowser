@@ -10,6 +10,7 @@
 // Silent installs log to %TEMP%\BlakeUpdate\install.log and verify the installed Blake.exe version
 // before reporting success.
 #include "common.h"
+#include "../../native/src/little_reg.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <objbase.h>
@@ -219,6 +220,8 @@ static bool InstallAll(HWND hwnd, const std::wstring& dir, bool desktop, bool st
     // Register Blake (per-user) as a browser and handler for web links and web documents, so it is
     // listed in Settings > Apps > Default apps. Best effort: a registry failure must not fail the install.
     lbreg::RegisterBrowser(target);
+    // Also register Little Blake as a separate web-link handler ("Blake.exe" --little "%1").
+    lbreg::RegisterLittleBrowser(target);
     return true;
 }
 
@@ -328,7 +331,7 @@ static void CreateControls(HWND hwnd) {
     HINSTANCE inst = g_inst;
     (void)inst;
     MakeCtl(L"STATIC", L"Welcome to Blake Setup", WS_VISIBLE, 28, 90, 540, 28, IDC_HEAD_OPT, g_fontHead);
-    MakeCtl(L"STATIC", L"Setup will install Blake, a fast and glassy web browser for Windows.\nClick Install to continue, or Cancel to exit.",
+    MakeCtl(L"STATIC", L"Setup will install Blake, a fast web browser for Windows.\nClick Install to continue, or Cancel to exit.",
             WS_VISIBLE, 28, 124, 544, 44, IDC_BODY_OPT, g_font);
     MakeCtl(L"STATIC", L"Install Blake in:", WS_VISIBLE, 28, 184, 300, 18, IDC_DIR_LABEL, g_font);
     MakeCtl(L"EDIT", L"", WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 28, 206, 452, 24, IDC_DIR_EDIT, g_font);

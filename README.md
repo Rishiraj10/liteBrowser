@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/media/banner.jpg" alt="Blake - a fast, glassy, native web browser for Windows" width="100%">
+  <img src="docs/media/banner.jpg" alt="Blake - a fast, native web browser for Windows" width="100%">
 </div>
 
 <div align="center">
@@ -9,7 +9,7 @@
 [![downloads](https://img.shields.io/github/downloads/Rishiraj10/liteBrowser/total?style=flat-square&label=downloads)](https://github.com/Rishiraj10/liteBrowser/releases)
 [![license](https://img.shields.io/github/license/Rishiraj10/liteBrowser?style=flat-square&label=license)](LICENSE)
 
-**A fast, glassy, native web browser for Windows.**
+**A fast, native web browser for Windows.**
 
 Blake is a small Win32/C++ host around the Chromium-based Microsoft Edge WebView2 engine. Tabs, Shields, workspaces, extensions, cloud sync and the built-in tools are Blake's own UI and Rust code.
 
@@ -23,7 +23,7 @@ Blake is a small Win32/C++ host around the Chromium-based Microsoft Edge WebView
 
 A desktop browser for Windows. A C++/Win32 host draws the windows, tabs, menus, Settings pages and popups, and hosts Microsoft Edge WebView2 for page rendering. Two Rust libraries do the heavier lifting: `shieldscore.dll` for ad and tracker blocking and `wallscore.dll` for wallpaper slideshows.
 
-- **Frosted glass.** The toolbar, menus, Settings and sidebar draw real backdrop blur over your gradient or picture wallpaper. Each window profile can pick Solid, Frosted or Clear glass.
+- **Clean solid surfaces.** The toolbar, menus, Settings and sidebar sit on solid surfaces over a solid background colour or your picture wallpaper. Each window profile can pick its own background and accent colours.
 - **Workspaces.** A named workspace is its own profile with its own look and saved tabs, in its own window. Tab sets and look are reconciled across devices as a set union.
 - **Blake Shields.** Filter-list ad and tracker blocking, HTTPS upgrading, fingerprinting protection, cookie controls, scriptlets and cosmetic filtering, with a per-site panel and live blocked counts.
 - **Optional cloud sync.** Sign in with Google to sync settings, appearance, history, bookmarks, pinned tabs, site permissions and workspace tab sets. The cloud copy is encrypted; passwords and ordinary open tabs never leave the device.
@@ -35,11 +35,11 @@ A desktop browser for Windows. A C++/Win32 host draws the windows, tabs, menus, 
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/media/appearance.jpg"><img src="docs/media/appearance.jpg" alt="Settings > Appearance with Frosted glass selected, Smooth motion, and a picture wallpaper from the library"></a><br><sub><b>Settings › Appearance</b> — layouts, theme, glass, accents, motion, wallpapers and slideshow folders.</sub></td>
+    <td width="50%"><a href="docs/media/appearance.jpg"><img src="docs/media/appearance.jpg" alt="Settings > Appearance with background and accent colours, Smooth motion, and a picture wallpaper from the library"></a><br><sub><b>Settings › Appearance</b> — layouts, theme, background and accent colours, motion, wallpapers and slideshow folders.</sub></td>
     <td width="50%"><a href="docs/media/shields.jpg"><img src="docs/media/shields.jpg" alt="Settings > Shields showing blocking, HTTPS upgrading, fingerprinting protection and cookie controls"></a><br><sub><b>Settings › Shields</b> — filter lists, HTTPS upgrading, fingerprint protection, cookie control and a per-site panel.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><a href="docs/media/workspace.jpg"><img src="docs/media/workspace.jpg" alt="A workspace window with the WORKSPACE pill, forest-green accent and frosted glass"></a><br><sub><b>Workspace window</b> — its own profile, accent and look, with the <code>WORKSPACE</code> pill in the address bar.</sub></td>
+    <td width="50%"><a href="docs/media/workspace.jpg"><img src="docs/media/workspace.jpg" alt="A workspace window with the WORKSPACE pill and forest-green accent"></a><br><sub><b>Workspace window</b> — its own profile, accent and look, with the <code>WORKSPACE</code> pill in the address bar.</sub></td>
     <td width="50%"><a href="docs/media/workspaces-popup.jpg"><img src="docs/media/workspaces-popup.jpg" alt="The Workspaces popup listing workspaces with Open buttons and an Add box"></a><br><sub><b>Workspaces popup</b> — create a named workspace with <code>+</code> and open or switch to its window.</sub></td>
   </tr>
   <tr>
@@ -48,15 +48,15 @@ A desktop browser for Windows. A C++/Win32 host draws the windows, tabs, menus, 
   </tr>
   <tr>
     <td width="50%"><a href="docs/media/incognito.jpg"><img src="docs/media/incognito.jpg" alt="An incognito window with the INCOGNITO pill in the address bar"></a><br><sub><b>Incognito window</b> — a temporary profile that saves no history, with its own colours and the <code>INCOGNITO</code> pill.</sub></td>
-    <td width="50%"><a href="docs/media/vertical.jpg"><img src="docs/media/vertical.jpg" alt="Vertical layout with the hover-revealed tab sidebar over the wallpaper"></a><br><sub><b>Vertical layout</b> — tabs in a hover-revealed glass sidebar that shows the page currently behind it.</sub></td>
+    <td width="50%"><a href="docs/media/vertical.jpg"><img src="docs/media/vertical.jpg" alt="Vertical layout with the hover-revealed tab sidebar over the wallpaper"></a><br><sub><b>Vertical layout</b> — tabs in a hover-revealed sidebar over the wallpaper.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><a href="docs/media/light.jpg"><img src="docs/media/light.jpg" alt="Light theme with frosted glass over the same picture wallpaper"></a><br><sub><b>Light theme</b> — light, dark or match Windows, with separate colours and glass for normal and incognito windows.</sub></td>
+    <td width="50%"><a href="docs/media/light.jpg"><img src="docs/media/light.jpg" alt="Light theme over the same picture wallpaper"></a><br><sub><b>Light theme</b> — light, dark or match Windows, with separate colours for normal and incognito windows.</sub></td>
     <td width="50%"><a href="docs/media/about.jpg"><img src="docs/media/about.jpg" alt="Settings > About showing the app version and Check for updates"></a><br><sub><b>Settings › About</b> — check, download and install a newer release, then restart Blake automatically.</sub></td>
   </tr>
 </table>
 
-<sub>Screenshots come from the Blake build in this repository: 3840×2160, frosted glass, custom picture wallpaper. Click one to open the full-size JPEG.</sub>
+<sub>Screenshots come from the Blake build in this repository: 3840×2160, custom picture wallpaper. Click one to open the full-size JPEG.</sub>
 
 ---
 
@@ -189,9 +189,8 @@ Normal use needs no environment variables. For testing:
 
 ### Tabs and windows
 - Horizontal tabs, a vertical tab sidebar, split view, tab groups, pinned tabs, tab hibernation, muting, duplicating, detaching, and reopen closed tab.
-- **Vertical sidebar glass** — when the hover-revealed sidebar is open, the glass backdrop shows the page currently behind it; switching tabs from the sidebar captures the newly active page right away, including hibernated tabs.
 - **Containers** keep cookies and site data separate so several accounts on one site can be signed in side by side.
-- **Incognito windows** use a temporary profile that saves no history, with their own colours and glass.
+- **Incognito windows** use a temporary profile that saves no history, with their own background colour and accent.
 - Multiple windows share the same profile; session restore on startup.
 - Links and documents handed over by Windows: `Blake.exe "https://…"` starts on that page, `Blake.exe "C:\path\page.html"` opens the file, and a link clicked in another app opens as a new tab in the running window.
 
@@ -199,14 +198,14 @@ Normal use needs no environment variables. For testing:
 - The small borderless workspace icon beside the profile icon opens the **Workspaces** popup. Create named workspaces with `+`, then pick one to open its own window. Opening a workspace from a normal window minimises that window (it stays open); opening another workspace from a workspace window leaves the current one open. Workspace windows leave the normal session alone and close without a prompt.
 - A workspace window shows a `WORKSPACE` pill in the address bar and has the Workspaces popup too, with its own workspace marked `Current` and `Switch to …` on the others.
 - **Each workspace is fully isolated** from the normal profile and from every other workspace. Its settings, appearance, history, bookmarks, pinned tabs, site permissions, downloads list, extensions, wallpapers, saved tabs and WebView2 data (cookies, logins, localStorage, cache) live in `workspaces\<id>` inside the data folder. Only `workspaces.txt`, Blake Cloud Service state and the synced `ws.<id>.*` look/settings lines stay in the shared data folder. Local workspace files are not encrypted at rest; the cloud copy of workspace tabs and look/settings is encrypted like the rest of Blake Cloud Service.
-- **Each workspace has its own profile and look.** The first time it opens it gets the workspace default look (dark, Forest green accent, clear glass, smooth motion, dynamic layout, centred address bar, minimal URL, address progress); any appearance or settings change inside the workspace — including the theme on Settings › Profiles — stays in that workspace only. Settings › Profiles inside a workspace window also lets you rename it; the new name shows in the window title and the popup.
+- **Each workspace has its own profile and look.** The first time it opens it gets the workspace default look (dark, Forest green accent, smooth motion, dynamic layout, centred address bar, minimal URL, address progress); any appearance or settings change inside the workspace — including the theme on Settings › Profiles — stays in that workspace only. Settings › Profiles inside a workspace window also lets you rename it; the new name shows in the window title and the popup.
 - **Settings › Workspaces** (shown in normal and workspace windows) lists every workspace with its saved-tab count, creates new ones from the name box, opens or switches to one with Open, and deletes one with Delete (click again to confirm). Deleting removes the workspace, its saved tabs, its per-workspace settings and its `workspaces\<id>` data folder, and closes that workspace's window if open. Incognito windows have no workspace features at all.
 - Workspace tabs are saved as pages are opened and removed as tabs are closed or navigated away. Pages are matched by a canonical URL (case of scheme and host, `http`/`https`, `www.`, default ports, trailing slash and `#fragment` do not matter), so one page is stored once and older duplicate lines fold into a single tab.
 - With Blake Cloud Service, workspace tabs and per-workspace settings reconcile across devices: URL variants and exact duplicates collapse to one record (the cleaner URL wins), a tab closed in the workspace is removed on the other devices on the next sync, and an open workspace window wins when it closes. See [docs/CLOUD_SYNC.md](docs/CLOUD_SYNC.md).
 
 ### Appearance
 - **Compact, Dynamic, Classic and Vertical** layouts, rounded page frame, frameless mode with independently auto-hiding top bar and sidebar.
-- Light, dark and match-Windows modes, separate custom colours for normal and incognito windows, **glass modes (Solid, Frosted, Clear)**, accent colours, fonts, wallpapers and slideshow folders.
+- Light, dark and match-Windows modes, separate custom background and accent colours for normal and incognito windows, fonts, wallpapers and slideshow folders.
 - Settings live at `lite://settings`; the New Tab page has shortcut tiles and a Customize button.
 
 ### Performance
@@ -307,7 +306,7 @@ Blake keeps your profile in `%LOCALAPPDATA%\LiteBrowser` (override with `LB_DATA
 │                                                                                      │
 │  ┌── chrome layer (WebView2, full window) ──┐   ┌── page WebViews (tabs) ─────────┐ │
 │  │  toolbar · omnibox · pills · popups      │   │  websites · lite://settings      │ │
-│  │  frosted backdrop behind the page frame  │   │  extensions · userscripts        │ │
+│  │  picture backdrop behind the page frame  │   │  extensions · userscripts        │ │
 │  └──────────────────────────────────────────┘   └──────────────────────────────────┘ │
 │                                                                                      │
 │  cloud_sync.cpp ── Google sign-in · Firebase · encrypted record sync                 │

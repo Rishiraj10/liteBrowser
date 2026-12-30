@@ -1,4 +1,4 @@
-﻿// Blake - glassy minimal Chromium (WebView2) browser shell for Windows.
+﻿// Blake - minimal Chromium (WebView2) browser shell for Windows.
 // Native Win32 window + embedded HTML/CSS chrome UI + WebView2 content tabs.
 #include <windows.h>
 #include <objbase.h>
@@ -33,6 +33,7 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <deque>
 
 #include "WebView2.h"
 #include "wv_iids.h"
@@ -49,6 +50,17 @@
 #include "shields_bridge.h"
 #include "cloud_sync.h"
 #include "browser_reg.h"
+#include "little_reg.h"
+#include <mmsystem.h>
+#include "audio_engine.h"
+#include "split_layout.h"
+#include "theme_palette.h"
+#include "recolor_script.h"
+#include "peek_script.h"
+#include "peek_ui.h"
+#include "cmdbar_ui.h"
+#include "little_ui.h"
+#include "keyping_script.h"
 
 namespace {
 
@@ -66,13 +78,18 @@ const wchar_t kPermBlockClass[] = L"LiteBrowser.PermissionClickBlock.v1";
 const wchar_t kFrameClass[] = L"LiteBrowser.FrameOverlay.v1";
 const wchar_t kSideMaskClass[] = L"LiteBrowser.SideMask.v1";
 const wchar_t kTabGhostClass[] = L"LiteBrowser.TabGhost.v1";
+const wchar_t kSplitPreviewClass[] = L"LiteBrowser.SplitPreview.v1";
 const wchar_t kToastClass[] = L"LiteBrowser.Toast.v1";
 const wchar_t kCloseConfirmClass[] = L"LiteBrowser.CloseConfirm.v1";
 const wchar_t kRestoreClass[] = L"LiteBrowser.RestorePrompt.v1";
+const wchar_t kPeekClass[] = L"LiteBrowser.Peek.v1";   // Peek link preview: card, bar and dim overlay (PeekWndProc)
+const wchar_t kCmdBarClass[] = L"LiteBrowser.CommandBar.v1";   // Ctrl+K command bar popup (CmdBarWndProc)
+const wchar_t kLittleClass[] = L"LiteBrowser.LittleWindow.V1";  // Little Blake floating link window (LittleWndProc)
 const wchar_t kMutexName[] = L"Local\\LiteBrowser.SingleInstance.v2";
 const UINT WM_APP_STATE = WM_APP + 1;
 const UINT WM_APP_EXT_DONE = WM_APP + 2;
 const ULONG_PTR kCopyDataMagic = 0x4C423246;
+const ULONG_PTR kLittleLinkMagic = 0x4C42324C; // a link was relayed to the running Blake process for Little Blake
 const ULONG_PTR kTabDropOfferMagic = 0x4C423244; // a tab was dropped on another Blake window: offer it to that window
 const ULONG_PTR kTabDropAckMagic = 0x4C423241;   // target window -> source window: accepted (1) or not (0)
 const int kTimerTrim = 1;
@@ -93,7 +110,6 @@ const int kTimerSidebarReveal = 16;            // reveal the sidebar popup after
 const int kTimerTabDrag = 17;                  // safety net: finish a tab drag whose page stopped reporting (button released)
 const int kTimerCloud = 18;                    // Blake Cloud Service: debounce after a local change before syncing
 const int kTimerIdle = 19;                     // Memory Saver: lower memory priority while Blake is minimized, unfocused or idle
-const int kTimerSidebarBackdrop = 20;          // re-capture the sidebar's over-the-page snapshot after the active page changes under it
 const int kTimerToastAnim = 21;                // toast popup slide/fade in and out
 const int kTimerDlWatch = 22;                  // download watchdog: settles downloads whose WebView2 state never changes
 const int kTimerWinctlReveal = 23;             // reveal the window-controls widget popup after its first painted frame (or fallback)
@@ -101,6 +117,21 @@ const int kTimerSidebarRail = 24;              // fallback: collapse the sidebar
 const int kTimerSidebarAnim = 25;              // drives the docked sidebar popup width animation (rail <-> expanded)
 const int kTimerEdgeFast = 26;                 // fast edge polling while an auto-expand hover collapse waits for the rail paint ack
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
+const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
+const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
+const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
+const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
+const int kTimerPeekHist = 33;                 // Peek preview: re-read Back/Forward once the fresh page's history has been reset
+const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
+const int kTimerLittleReady = 30;              // Little Blake: fallback bar reveal if the bar page never reports its size
+const int kLittleBarCtlId = -17;               // Little Blake bar WebView controller/page id (not a tab)
+const size_t kLittleQueueCap = 16;
+const int kLittleBarCssBase = 56;
+const int kLittleBarCssMax = 416;
+const size_t kLittleUrlMax = 8192;
 const UINT kSideMaskSettleMs = 36;             // settle time after the resized page reports its paint before the mask is lifted
 const UINT kSideMaskFallbackMs = 160;          // fallback lift when the page never reports a paint (internal pages)
 const int kSidebarAnimMs = 170;                // full rail <-> expanded slide duration (shorter for partial distances)
@@ -117,6 +148,7 @@ bool SystemAnimationsEnabled() {
 const UINT WM_APP_SHIELD_JOB = WM_APP + 9;
 const UINT WM_APP_SITE_CERT = WM_APP + 10;
 const UINT WM_APP_CLOUD = cloud::kMsgCloudJob; // lParam: finished cloud::Job*, or 0 for a sign-in progress update
+const UINT WM_APP_THEME_PAL = WM_APP + 14;     // wallpaper-theme worker finished: wParam = job generation, lParam = PaletteJob*
 const UINT WM_APP_UPDATE = WM_APP + 12;        // Settings > About updater: lParam = App::UpdateJob*
 const int kUpdEvtProgress = 1;                 // WM_APP_UPDATE wParam: download progress, lParam = job* (not owned)
 const int kUpdEvtCheckDone = 2;                // WM_APP_UPDATE wParam: update check finished, lParam = job* (owned by the handler)
@@ -297,7 +329,7 @@ R"ltb(<!doctype html>
 :root{--bg:#120D0A;--bg2:#201A17;--card:#251E1B;--line:#54433C;--line2:#3A332F;--hover:#2F2925;--text:#EDE0DA;--muted:#DAC2B8;--dim:#A28C83;--accent:#FFB694;--accent2:#F7DDD3;--ink:#571F00;--ok:#63E6A0;--danger:#FFB4AB}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%}
-body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:radial-gradient(120% 70% at 0% 0%,rgba(var(--accent2-rgb),.07),transparent 60%),var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;overflow:hidden;user-select:none;-webkit-user-select:none}
+body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;overflow:hidden;user-select:none;-webkit-user-select:none}
 button,select{font-family:inherit;color:inherit}
 svg{flex:0 0 auto}
 .hdr{padding:8px 12px 6px;flex:0 0 auto}
@@ -804,26 +836,8 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{c1:'#120D0A',c2:'#3A2418',ac:'#FFB694',glass:'solid',anim:'smooth'},inc:{c1:'#0D0B18',c2:'#2B2148',ac:'#B7A6FF',glass:'solid',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
-var LB_WALL_BUILTINS=[
-  {id:'aurora',name:'Aurora Bloom',tint:'#3F4BD6',bg:['#161537','#252068','#0E0C26'],blobs:[['#5F56E5',920,430,660,540],['#9991F6',1250,250,540,430],['#342E97',300,740,660,460],['#837BF8',480,90,380,260]]},
-  {id:'violet',name:'Violet Dusk',tint:'#6A3FC8',bg:['#0C0720','#2A1554','#0B0716'],blobs:[['#7B4DFF',1050,300,650,520],['#C04DE0',360,700,560,420],['#4D7CFF',1420,760,420,320],['#FF6FB5',820,90,360,240]]},
-  {id:'ember',name:'Ember Dusk',tint:'#C25A38',bg:['#160B08','#4A1E14','#120806'],blobs:[['#FF7A45',1100,300,640,500],['#FFB03A',420,720,560,400],['#E0457B',1400,760,420,320],['#FF9E6B',760,70,380,250]]},
-  {id:'jade',name:'Jade Tides',tint:'#1E8E7C',bg:['#04110F','#0D3B36','#04100E'],blobs:[['#1FC8A8',1100,280,640,500],['#2F8BFF',380,720,580,420],['#7BE04D',1380,760,420,320],['#3FE0D0',780,70,380,250]]},
-  {id:'rose',name:'Rose Quartz',tint:'#B0437E',bg:['#160714','#47143A','#120610'],blobs:[['#FF5FA2',1120,280,640,500],['#8B5BFF',400,720,580,420],['#FF9E6B',1400,760,420,320],['#FF8FCB',780,70,380,250]]}
-];
-function lbWallSvg(b){
-  var s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1600 900' preserveAspectRatio='xMidYMid slice'><defs>";
-  s+="<linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='"+b.bg[0]+"'/><stop offset='.52' stop-color='"+b.bg[1]+"'/><stop offset='1' stop-color='"+b.bg[2]+"'/></linearGradient>";
-  for(var i=0;i<b.blobs.length;i++){var bl=b.blobs[i];s+="<radialGradient id='g"+i+"' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='"+bl[0]+"' stop-opacity='.95'/><stop offset='.45' stop-color='"+bl[0]+"' stop-opacity='.42'/><stop offset='1' stop-color='"+bl[0]+"' stop-opacity='0'/></radialGradient>";}
-  s+="</defs><rect width='1600' height='900' fill='url(#bg)'/>";
-  for(var j=0;j<b.blobs.length;j++){var bj=b.blobs[j];s+="<ellipse cx='"+bj[1]+"' cy='"+bj[2]+"' rx='"+bj[3]+"' ry='"+bj[4]+"' fill='url(#g"+j+")'/>";}
-  var ringX=b.blobs[0][1],ringY=b.blobs[0][2];
-  s+="<g fill='none' stroke='#FFFFFF' stroke-opacity='.06' stroke-width='1.4'><circle cx='"+ringX+"' cy='"+ringY+"' r='300'/><circle cx='"+ringX+"' cy='"+ringY+"' r='430'/><circle cx='"+ringX+"' cy='"+ringY+"' r='560'/><circle cx='"+(b.blobs[1][1])+"' cy='"+(b.blobs[1][2])+"' r='340'/></g>";
-  s+="<g fill='#FFFFFF' fill-opacity='.5'><circle cx='300' cy='150' r='1.6'/><circle cx='520' cy='90' r='1.2'/><circle cx='1420' cy='180' r='1.8'/><circle cx='980' cy='420' r='1.2'/><circle cx='220' cy='520' r='1.4'/><circle cx='1300' cy='560' r='1.5'/><circle cx='700' cy='260' r='1'/><circle cx='1540' cy='420' r='1.2'/></g></svg>";
-  return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s);
-}
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
 }
@@ -855,28 +869,29 @@ function lbWallResolve(s){
   s=s||{};
   var mode=lbWallModeOf(s),fit=lbWallFitOf(s);
   var list=lbWallTokens(s.wallpaper_list);
-  if(!list.length) list=['builtin:aurora','builtin:violet','builtin:ember','builtin:jade','builtin:rose'];
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
-  var builtin=null;
-  if(cur.indexOf('builtin:')===0){var id=cur.slice(8);for(var i=0;i<LB_WALL_BUILTINS.length;i++)if(LB_WALL_BUILTINS[i].id===id){builtin=LB_WALL_BUILTINS[i];break;}}
-  var tintHex=builtin?builtin.tint:'';
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
+  var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
-  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,builtin:builtin,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
+  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
   if(!token) return '';
-  if(token.indexOf('builtin:')===0){
-    var id=token.slice(8);
-    for(var i=0;i<LB_WALL_BUILTINS.length;i++) if(LB_WALL_BUILTINS[i].id===id) return lbWallSvg(LB_WALL_BUILTINS[i]);
-    return lbWallSvg(LB_WALL_BUILTINS[0]);
-  }
   var name=token.indexOf('img:')===0?token.slice(4):token;
   var pre=(location.pathname||'').toLowerCase().indexOf('/shields/')>=0?'../wallpapers/':'wallpapers/';
   return pre+encodeURIComponent(name);
@@ -906,46 +921,67 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
-function lbResolveAppearance(settings,incognito,sysLight){
-  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.c1);
-  var c2=lbParseColor(s[p+'_c2'])||lbParseColor(d.c2);
-  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  var glass=s[p+'_glass']==='clear'?'clear':(s[p+'_glass']==='frosted'?'frosted':'solid');
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
-  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
-  var glassStyle=(glass!=='solid');
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
+function lbResolveAppearance(settings,incognito,sysLight){
+  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
+  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var dark=true;
+  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
-  var o={dark:dark,glass:glass,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,glassStyle:glassStyle,compact:compact,wall:wall};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
   var legacy=false;
   if(wall.on){
     var wt=lbRgbToHsl(wall.tint),ws=lbClamp(wt[1],0.18,0.9);
     if(dark){
       c1=lbHslToRgb(wt[0],ws*0.62,0.085);
-      c2=lbHslToRgb(wt[0]+18,ws*0.78,0.24);
     }else{
       c1=lbHslToRgb(wt[0],Math.min(ws,0.5)*0.55,0.90);
-      c2=lbHslToRgb(wt[0]+16,Math.min(ws,0.55)*0.60,0.80);
     }
   }
   if(dark){
-    var h1=lbRgbToHsl(c1),h2=lbRgbToHsl(c2);
+    var h1=lbRgbToHsl(c1),c2=lbHslToRgb(h1[0],Math.min(h1[1],0.62),lbClamp(h1[2]+0.14,0.05,0.42));
     o.bg1=c1;o.bg2=c2;
     o.cardBase=lbMix(c1,c2,0.50);
     o.hover=lbMix(c1,c2,0.66);
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(c2)==='#3A2418'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -954,14 +990,13 @@ function lbResolveAppearance(settings,incognito,sysLight){
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     }
     o.line=legacy?{r:84,g:67,b:60}:lbMix(o.cardBase,o.text,0.22);
-    if(glassStyle) o.line=lbMix(lbHslToRgb(lbRgbToHsl(o.cardBase)[0],0.30,0.80),WHITE,0.22);
     o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};
-    o.shadow=glassStyle?'rgba(0,0,0,.34)':'rgba(0,0,0,.48)';
+    o.shadow='rgba(0,0,0,.48)';
   }else{
-    var l1=lbRgbToHsl(c1),l2=lbRgbToHsl(c2);
-    var sat1=Math.min(l1[1],0.55),sat2=Math.min(l2[1],0.62);
+    var l1=lbRgbToHsl(c1);
+    var sat1=Math.min(l1[1],0.55);
     o.bg1=lbHslToRgb(l1[0],sat1*0.50,0.955);
-    o.bg2=lbHslToRgb(l2[0],sat2*0.58,0.885);
+    o.bg2=lbHslToRgb(l1[0]+6,sat1*0.58,0.885);
     var card=lbMix(WHITE,o.bg2,0.34);
     o.cardBase=card;
     o.hover=lbMix(card,o.bg2,0.55);
@@ -971,10 +1006,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.muted=lbHslToRgb(l1[0],sat1*0.34,0.33);
     o.dim=lbHslToRgb(l1[0],sat1*0.30,0.46);
     o.dim2=lbHslToRgb(l1[0],sat1*0.26,0.57);
-    o.line=lbMix(o.cardBase,o.text,glassStyle?0.30:0.20);
+    o.line=lbMix(o.cardBase,o.text,0.20);
     o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     o.ok=lbHslToRgb(152,0.62,0.30);o.danger=lbHslToRgb(2,0.68,0.44);
-    o.shadow=glassStyle?'rgba(40,30,70,.14)':'rgba(60,30,10,.16)';
+    o.shadow='rgba(60,30,10,.16)';
   }
   var surfaceDark=dark?(lbRelLum(o.cardBase)<=0.40):false;
   if(legacy){
@@ -991,21 +1026,8 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.accentSoft=lbMix(o.accent,o.cardBase,0.80);
   }
   o.onAccentContrast=lbContrast(o.ink,o.accent);
-  var A = glass==='clear'?{cardA:.82,hoverA:.88,activeA:.94,lineA:.42,barA:.90,bg2A:.72,panelA:.92,blur:0,sat:1,panelBlur:0,ctlBlur:0}
-        : glass==='frosted'?{cardA:.48,hoverA:.38,activeA:.56,lineA:.30,barA:.44,bg2A:.38,panelA:.62,blur:20,sat:1.6,panelBlur:20,ctlBlur:12}
-        : {cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  var A={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
   o.a=A;
-  var top=o.bg1,mid=lbMix(o.bg1,o.bg2,0.42),bot=o.bg2;
-  var glow=(dark?'rgba('+lbRgbStr(o.accent)+',0.10)':'rgba('+lbRgbStr(o.accent)+',0.10)');
-  o.grad='linear-gradient(135deg,'+lbHex(top)+' 0%,'+lbHex(mid)+' 52%,'+lbHex(bot)+' 100%)';
-  o.gradBody='radial-gradient(120% 90% at 82% 12%,'+glow+',rgba(0,0,0,0) 58%),'+o.grad;
-  if(wall.on){
-    var at=lbRgbToHsl(wall.tint),as=lbClamp(at[1],0.18,0.9);
-    var ta=dark?lbHslToRgb(at[0],as*0.70,0.10):lbHslToRgb(at[0],Math.min(as,0.5)*0.45,0.93);
-    var tb=dark?lbHslToRgb(at[0]+20,as*0.80,0.21):lbHslToRgb(at[0]+18,Math.min(as,0.55)*0.55,0.82);
-    o.grad='linear-gradient(135deg,'+lbHex(ta)+' 0%,'+lbHex(lbMix(ta,tb,0.45))+' 52%,'+lbHex(tb)+' 100%)';
-    o.gradBody='radial-gradient(120% 90% at 80% 8%,rgba('+lbRgbStr(o.accent)+',0.14),rgba(0,0,0,0) 60%),'+o.grad;
-  }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
   o.durFast=anim==='fast'?'.05s':'.09s';
@@ -1017,7 +1039,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
 }
 function lbAppearanceVars(o){
   var v={};
-  v['--bg']=o.gradBody;
+  v['--bg']=lbHex(o.bg1);
   v['--bg-solid']=lbHex(o.bg1);
   v['--bg-rgb']=lbRgbStr(o.bg1);
   v['--bg2']=lbRgba(o.panel,o.a.bg2A);
@@ -1033,7 +1055,7 @@ function lbAppearanceVars(o){
   v['--active-a']=String(o.a.activeA);
   v['--panel']=lbRgba(o.panel,o.a.panelA);
   v['--panel-rgb']=lbRgbStr(o.panel);
-  v['--bar-bg']=lbRgba(o.glassStyle?o.panel:o.bg1,o.a.barA);
+  v['--bar-bg']=lbRgba(o.bg1,o.a.barA);
   v['--card-b']=lbRgba(o.line,o.a.lineA);
   v['--sep']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
   v['--soft']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
@@ -1060,12 +1082,7 @@ function lbAppearanceVars(o){
   v['--ok-rgb']=lbRgbStr(o.ok);
   v['--danger']=lbHex(o.danger);
   v['--danger-rgb']=lbRgbStr(o.danger);
-  v['--blur']=o.a.blur+'px';
-  v['--glass-sat']=String(o.a.sat);
-  v['--panel-blur']=o.a.panelBlur+'px';
-  v['--ctl-blur']=o.a.ctlBlur+'px';
-  v['--side-bg']=o.glassStyle?lbRgba(o.panel,o.a.panelA):lbHex(o.bg1);
-  v['--lb-glass-on']=o.glassStyle?'1':'0';
+  v['--side-bg']=lbHex(o.bg1);
   v['--lb-wall-on']=o.wallOn?'1':'0';
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
@@ -1097,48 +1114,13 @@ function lbPageKind(){
 }
 function lbSkinCss(o,kind){
   var css='';
-  if(o.glassStyle){
-    if(kind==='chrome'){
-      css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
-      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
-      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
-      css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
-    }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
-      css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:0!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
-      css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
-      css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
-      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
-      css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
-      css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
-    }else if(kind==='shield'){
-      css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-    }else{
-      css+='html,body{background:var(--bg2)!important}';
-      css+='.card{background:var(--card)!important;border-radius:10px!important}';
-    }
-  }
   if(o.wallOn){
     if(kind==='chrome'||kind==='content'||kind==='newtab'){
       css+='html,body{background:transparent!important}';
     }
   }
-  if(o.glassStyle||o.wallOn){
+  if(o.wallOn){
     if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
-  }
-  if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
-    css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
   }
   if(o.compact){
     if(kind==='content'){
@@ -1266,10 +1248,6 @@ function lbShieldVars(o){
     '--accent2-rgb':lbRgbStr(o.accent2),
     '--ok-rgb':lbRgbStr(o.ok),
     '--danger-rgb':lbRgbStr(o.danger),
-    '--lb-page-bg':o.gradBody,
-    '--panel-blur':o.a.panelBlur+'px',
-    '--ctl-blur':o.a.ctlBlur+'px',
-    '--glass-sat':String(o.a.sat),
     '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
@@ -1331,7 +1309,7 @@ R"ltb(<!doctype html>
 :root{--bg:#120D0A;--bg2:#201A17;--card:#251E1B;--line:#54433C;--line2:#3A332F;--hover:#2F2925;--text:#EDE0DA;--muted:#DAC2B8;--dim:#A28C83;--accent:#FFB694;--accent2:#F7DDD3;--ink:#571F00;--ok:#63E6A0;--danger:#FFB4AB}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
-body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:radial-gradient(120% 70% at 0% 0%,rgba(var(--accent2-rgb),.07),transparent 60%),var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;min-height:100vh}
+body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;min-height:100vh}
 button,input,textarea{font-family:inherit;color:inherit}
 .hdr{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:8px 10px 8px 8px;border-bottom:1px solid var(--line2);background:rgba(var(--bg-rgb),.96);backdrop-filter:blur(8px)}
 .back{flex:0 0 auto;width:26px;height:26px;border-radius:7px;border:none;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;padding:0}
@@ -1549,26 +1527,8 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{c1:'#120D0A',c2:'#3A2418',ac:'#FFB694',glass:'solid',anim:'smooth'},inc:{c1:'#0D0B18',c2:'#2B2148',ac:'#B7A6FF',glass:'solid',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
-var LB_WALL_BUILTINS=[
-  {id:'aurora',name:'Aurora Bloom',tint:'#3F4BD6',bg:['#161537','#252068','#0E0C26'],blobs:[['#5F56E5',920,430,660,540],['#9991F6',1250,250,540,430],['#342E97',300,740,660,460],['#837BF8',480,90,380,260]]},
-  {id:'violet',name:'Violet Dusk',tint:'#6A3FC8',bg:['#0C0720','#2A1554','#0B0716'],blobs:[['#7B4DFF',1050,300,650,520],['#C04DE0',360,700,560,420],['#4D7CFF',1420,760,420,320],['#FF6FB5',820,90,360,240]]},
-  {id:'ember',name:'Ember Dusk',tint:'#C25A38',bg:['#160B08','#4A1E14','#120806'],blobs:[['#FF7A45',1100,300,640,500],['#FFB03A',420,720,560,400],['#E0457B',1400,760,420,320],['#FF9E6B',760,70,380,250]]},
-  {id:'jade',name:'Jade Tides',tint:'#1E8E7C',bg:['#04110F','#0D3B36','#04100E'],blobs:[['#1FC8A8',1100,280,640,500],['#2F8BFF',380,720,580,420],['#7BE04D',1380,760,420,320],['#3FE0D0',780,70,380,250]]},
-  {id:'rose',name:'Rose Quartz',tint:'#B0437E',bg:['#160714','#47143A','#120610'],blobs:[['#FF5FA2',1120,280,640,500],['#8B5BFF',400,720,580,420],['#FF9E6B',1400,760,420,320],['#FF8FCB',780,70,380,250]]}
-];
-function lbWallSvg(b){
-  var s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1600 900' preserveAspectRatio='xMidYMid slice'><defs>";
-  s+="<linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='"+b.bg[0]+"'/><stop offset='.52' stop-color='"+b.bg[1]+"'/><stop offset='1' stop-color='"+b.bg[2]+"'/></linearGradient>";
-  for(var i=0;i<b.blobs.length;i++){var bl=b.blobs[i];s+="<radialGradient id='g"+i+"' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='"+bl[0]+"' stop-opacity='.95'/><stop offset='.45' stop-color='"+bl[0]+"' stop-opacity='.42'/><stop offset='1' stop-color='"+bl[0]+"' stop-opacity='0'/></radialGradient>";}
-  s+="</defs><rect width='1600' height='900' fill='url(#bg)'/>";
-  for(var j=0;j<b.blobs.length;j++){var bj=b.blobs[j];s+="<ellipse cx='"+bj[1]+"' cy='"+bj[2]+"' rx='"+bj[3]+"' ry='"+bj[4]+"' fill='url(#g"+j+")'/>";}
-  var ringX=b.blobs[0][1],ringY=b.blobs[0][2];
-  s+="<g fill='none' stroke='#FFFFFF' stroke-opacity='.06' stroke-width='1.4'><circle cx='"+ringX+"' cy='"+ringY+"' r='300'/><circle cx='"+ringX+"' cy='"+ringY+"' r='430'/><circle cx='"+ringX+"' cy='"+ringY+"' r='560'/><circle cx='"+(b.blobs[1][1])+"' cy='"+(b.blobs[1][2])+"' r='340'/></g>";
-  s+="<g fill='#FFFFFF' fill-opacity='.5'><circle cx='300' cy='150' r='1.6'/><circle cx='520' cy='90' r='1.2'/><circle cx='1420' cy='180' r='1.8'/><circle cx='980' cy='420' r='1.2'/><circle cx='220' cy='520' r='1.4'/><circle cx='1300' cy='560' r='1.5'/><circle cx='700' cy='260' r='1'/><circle cx='1540' cy='420' r='1.2'/></g></svg>";
-  return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s);
-}
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
 }
@@ -1600,28 +1560,29 @@ function lbWallResolve(s){
   s=s||{};
   var mode=lbWallModeOf(s),fit=lbWallFitOf(s);
   var list=lbWallTokens(s.wallpaper_list);
-  if(!list.length) list=['builtin:aurora','builtin:violet','builtin:ember','builtin:jade','builtin:rose'];
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
-  var builtin=null;
-  if(cur.indexOf('builtin:')===0){var id=cur.slice(8);for(var i=0;i<LB_WALL_BUILTINS.length;i++)if(LB_WALL_BUILTINS[i].id===id){builtin=LB_WALL_BUILTINS[i];break;}}
-  var tintHex=builtin?builtin.tint:'';
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
+  var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
-  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,builtin:builtin,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
+  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
   if(!token) return '';
-  if(token.indexOf('builtin:')===0){
-    var id=token.slice(8);
-    for(var i=0;i<LB_WALL_BUILTINS.length;i++) if(LB_WALL_BUILTINS[i].id===id) return lbWallSvg(LB_WALL_BUILTINS[i]);
-    return lbWallSvg(LB_WALL_BUILTINS[0]);
-  }
   var name=token.indexOf('img:')===0?token.slice(4):token;
   var pre=(location.pathname||'').toLowerCase().indexOf('/shields/')>=0?'../wallpapers/':'wallpapers/';
   return pre+encodeURIComponent(name);
@@ -1651,46 +1612,67 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
-function lbResolveAppearance(settings,incognito,sysLight){
-  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.c1);
-  var c2=lbParseColor(s[p+'_c2'])||lbParseColor(d.c2);
-  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  var glass=s[p+'_glass']==='clear'?'clear':(s[p+'_glass']==='frosted'?'frosted':'solid');
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
-  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
-  var glassStyle=(glass!=='solid');
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
+function lbResolveAppearance(settings,incognito,sysLight){
+  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
+  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var dark=true;
+  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
-  var o={dark:dark,glass:glass,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,glassStyle:glassStyle,compact:compact,wall:wall};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
   var legacy=false;
   if(wall.on){
     var wt=lbRgbToHsl(wall.tint),ws=lbClamp(wt[1],0.18,0.9);
     if(dark){
       c1=lbHslToRgb(wt[0],ws*0.62,0.085);
-      c2=lbHslToRgb(wt[0]+18,ws*0.78,0.24);
     }else{
       c1=lbHslToRgb(wt[0],Math.min(ws,0.5)*0.55,0.90);
-      c2=lbHslToRgb(wt[0]+16,Math.min(ws,0.55)*0.60,0.80);
     }
   }
   if(dark){
-    var h1=lbRgbToHsl(c1),h2=lbRgbToHsl(c2);
+    var h1=lbRgbToHsl(c1),c2=lbHslToRgb(h1[0],Math.min(h1[1],0.62),lbClamp(h1[2]+0.14,0.05,0.42));
     o.bg1=c1;o.bg2=c2;
     o.cardBase=lbMix(c1,c2,0.50);
     o.hover=lbMix(c1,c2,0.66);
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(c2)==='#3A2418'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -1699,14 +1681,13 @@ function lbResolveAppearance(settings,incognito,sysLight){
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     }
     o.line=legacy?{r:84,g:67,b:60}:lbMix(o.cardBase,o.text,0.22);
-    if(glassStyle) o.line=lbMix(lbHslToRgb(lbRgbToHsl(o.cardBase)[0],0.30,0.80),WHITE,0.22);
     o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};
-    o.shadow=glassStyle?'rgba(0,0,0,.34)':'rgba(0,0,0,.48)';
+    o.shadow='rgba(0,0,0,.48)';
   }else{
-    var l1=lbRgbToHsl(c1),l2=lbRgbToHsl(c2);
-    var sat1=Math.min(l1[1],0.55),sat2=Math.min(l2[1],0.62);
+    var l1=lbRgbToHsl(c1);
+    var sat1=Math.min(l1[1],0.55);
     o.bg1=lbHslToRgb(l1[0],sat1*0.50,0.955);
-    o.bg2=lbHslToRgb(l2[0],sat2*0.58,0.885);
+    o.bg2=lbHslToRgb(l1[0]+6,sat1*0.58,0.885);
     var card=lbMix(WHITE,o.bg2,0.34);
     o.cardBase=card;
     o.hover=lbMix(card,o.bg2,0.55);
@@ -1716,10 +1697,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.muted=lbHslToRgb(l1[0],sat1*0.34,0.33);
     o.dim=lbHslToRgb(l1[0],sat1*0.30,0.46);
     o.dim2=lbHslToRgb(l1[0],sat1*0.26,0.57);
-    o.line=lbMix(o.cardBase,o.text,glassStyle?0.30:0.20);
+    o.line=lbMix(o.cardBase,o.text,0.20);
     o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     o.ok=lbHslToRgb(152,0.62,0.30);o.danger=lbHslToRgb(2,0.68,0.44);
-    o.shadow=glassStyle?'rgba(40,30,70,.14)':'rgba(60,30,10,.16)';
+    o.shadow='rgba(60,30,10,.16)';
   }
   var surfaceDark=dark?(lbRelLum(o.cardBase)<=0.40):false;
   if(legacy){
@@ -1736,21 +1717,8 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.accentSoft=lbMix(o.accent,o.cardBase,0.80);
   }
   o.onAccentContrast=lbContrast(o.ink,o.accent);
-  var A = glass==='clear'?{cardA:.82,hoverA:.88,activeA:.94,lineA:.42,barA:.90,bg2A:.72,panelA:.92,blur:0,sat:1,panelBlur:0,ctlBlur:0}
-        : glass==='frosted'?{cardA:.48,hoverA:.38,activeA:.56,lineA:.30,barA:.44,bg2A:.38,panelA:.62,blur:20,sat:1.6,panelBlur:20,ctlBlur:12}
-        : {cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  var A={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
   o.a=A;
-  var top=o.bg1,mid=lbMix(o.bg1,o.bg2,0.42),bot=o.bg2;
-  var glow=(dark?'rgba('+lbRgbStr(o.accent)+',0.10)':'rgba('+lbRgbStr(o.accent)+',0.10)');
-  o.grad='linear-gradient(135deg,'+lbHex(top)+' 0%,'+lbHex(mid)+' 52%,'+lbHex(bot)+' 100%)';
-  o.gradBody='radial-gradient(120% 90% at 82% 12%,'+glow+',rgba(0,0,0,0) 58%),'+o.grad;
-  if(wall.on){
-    var at=lbRgbToHsl(wall.tint),as=lbClamp(at[1],0.18,0.9);
-    var ta=dark?lbHslToRgb(at[0],as*0.70,0.10):lbHslToRgb(at[0],Math.min(as,0.5)*0.45,0.93);
-    var tb=dark?lbHslToRgb(at[0]+20,as*0.80,0.21):lbHslToRgb(at[0]+18,Math.min(as,0.55)*0.55,0.82);
-    o.grad='linear-gradient(135deg,'+lbHex(ta)+' 0%,'+lbHex(lbMix(ta,tb,0.45))+' 52%,'+lbHex(tb)+' 100%)';
-    o.gradBody='radial-gradient(120% 90% at 80% 8%,rgba('+lbRgbStr(o.accent)+',0.14),rgba(0,0,0,0) 60%),'+o.grad;
-  }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
   o.durFast=anim==='fast'?'.05s':'.09s';
@@ -1762,7 +1730,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
 }
 function lbAppearanceVars(o){
   var v={};
-  v['--bg']=o.gradBody;
+  v['--bg']=lbHex(o.bg1);
   v['--bg-solid']=lbHex(o.bg1);
   v['--bg-rgb']=lbRgbStr(o.bg1);
   v['--bg2']=lbRgba(o.panel,o.a.bg2A);
@@ -1778,7 +1746,7 @@ function lbAppearanceVars(o){
   v['--active-a']=String(o.a.activeA);
   v['--panel']=lbRgba(o.panel,o.a.panelA);
   v['--panel-rgb']=lbRgbStr(o.panel);
-  v['--bar-bg']=lbRgba(o.glassStyle?o.panel:o.bg1,o.a.barA);
+  v['--bar-bg']=lbRgba(o.bg1,o.a.barA);
   v['--card-b']=lbRgba(o.line,o.a.lineA);
   v['--sep']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
   v['--soft']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
@@ -1805,12 +1773,7 @@ function lbAppearanceVars(o){
   v['--ok-rgb']=lbRgbStr(o.ok);
   v['--danger']=lbHex(o.danger);
   v['--danger-rgb']=lbRgbStr(o.danger);
-  v['--blur']=o.a.blur+'px';
-  v['--glass-sat']=String(o.a.sat);
-  v['--panel-blur']=o.a.panelBlur+'px';
-  v['--ctl-blur']=o.a.ctlBlur+'px';
-  v['--side-bg']=o.glassStyle?lbRgba(o.panel,o.a.panelA):lbHex(o.bg1);
-  v['--lb-glass-on']=o.glassStyle?'1':'0';
+  v['--side-bg']=lbHex(o.bg1);
   v['--lb-wall-on']=o.wallOn?'1':'0';
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
@@ -1842,48 +1805,13 @@ function lbPageKind(){
 }
 function lbSkinCss(o,kind){
   var css='';
-  if(o.glassStyle){
-    if(kind==='chrome'){
-      css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
-      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
-      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
-      css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
-    }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
-      css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:0!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
-      css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
-      css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
-      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
-      css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
-      css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
-    }else if(kind==='shield'){
-      css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-    }else{
-      css+='html,body{background:var(--bg2)!important}';
-      css+='.card{background:var(--card)!important;border-radius:10px!important}';
-    }
-  }
   if(o.wallOn){
     if(kind==='chrome'||kind==='content'||kind==='newtab'){
       css+='html,body{background:transparent!important}';
     }
   }
-  if(o.glassStyle||o.wallOn){
+  if(o.wallOn){
     if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
-  }
-  if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
-    css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
   }
   if(o.compact){
     if(kind==='content'){
@@ -2011,10 +1939,6 @@ function lbShieldVars(o){
     '--accent2-rgb':lbRgbStr(o.accent2),
     '--ok-rgb':lbRgbStr(o.ok),
     '--danger-rgb':lbRgbStr(o.danger),
-    '--lb-page-bg':o.gradBody,
-    '--panel-blur':o.a.panelBlur+'px',
-    '--ctl-blur':o.a.ctlBlur+'px',
-    '--glass-sat':String(o.a.sat),
     '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
@@ -2075,7 +1999,7 @@ R"ltb(<!doctype html>
 :root{--bg:#120D0A;--bg2:#201A17;--card:#251E1B;--line:#54433C;--line2:#3A332F;--hover:#2F2925;--text:#EDE0DA;--muted:#DAC2B8;--dim:#A28C83;--accent:#FFB694;--accent2:#F7DDD3;--ink:#571F00;--ok:#63E6A0;--danger:#FFB4AB}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
-body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:radial-gradient(120% 70% at 0% 0%,rgba(var(--accent2-rgb),.07),transparent 60%),var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;min-height:100vh}
+body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;min-height:100vh}
 button,select,input{font-family:inherit;color:inherit}
 .hdr{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:8px 10px 8px 8px;border-bottom:1px solid var(--line2);background:rgba(var(--bg-rgb),.96);backdrop-filter:blur(8px)}
 .back{flex:0 0 auto;width:26px;height:26px;border-radius:7px;border:none;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;padding:0}
@@ -2282,26 +2206,8 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{c1:'#120D0A',c2:'#3A2418',ac:'#FFB694',glass:'solid',anim:'smooth'},inc:{c1:'#0D0B18',c2:'#2B2148',ac:'#B7A6FF',glass:'solid',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
-var LB_WALL_BUILTINS=[
-  {id:'aurora',name:'Aurora Bloom',tint:'#3F4BD6',bg:['#161537','#252068','#0E0C26'],blobs:[['#5F56E5',920,430,660,540],['#9991F6',1250,250,540,430],['#342E97',300,740,660,460],['#837BF8',480,90,380,260]]},
-  {id:'violet',name:'Violet Dusk',tint:'#6A3FC8',bg:['#0C0720','#2A1554','#0B0716'],blobs:[['#7B4DFF',1050,300,650,520],['#C04DE0',360,700,560,420],['#4D7CFF',1420,760,420,320],['#FF6FB5',820,90,360,240]]},
-  {id:'ember',name:'Ember Dusk',tint:'#C25A38',bg:['#160B08','#4A1E14','#120806'],blobs:[['#FF7A45',1100,300,640,500],['#FFB03A',420,720,560,400],['#E0457B',1400,760,420,320],['#FF9E6B',760,70,380,250]]},
-  {id:'jade',name:'Jade Tides',tint:'#1E8E7C',bg:['#04110F','#0D3B36','#04100E'],blobs:[['#1FC8A8',1100,280,640,500],['#2F8BFF',380,720,580,420],['#7BE04D',1380,760,420,320],['#3FE0D0',780,70,380,250]]},
-  {id:'rose',name:'Rose Quartz',tint:'#B0437E',bg:['#160714','#47143A','#120610'],blobs:[['#FF5FA2',1120,280,640,500],['#8B5BFF',400,720,580,420],['#FF9E6B',1400,760,420,320],['#FF8FCB',780,70,380,250]]}
-];
-function lbWallSvg(b){
-  var s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1600 900' preserveAspectRatio='xMidYMid slice'><defs>";
-  s+="<linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='"+b.bg[0]+"'/><stop offset='.52' stop-color='"+b.bg[1]+"'/><stop offset='1' stop-color='"+b.bg[2]+"'/></linearGradient>";
-  for(var i=0;i<b.blobs.length;i++){var bl=b.blobs[i];s+="<radialGradient id='g"+i+"' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='"+bl[0]+"' stop-opacity='.95'/><stop offset='.45' stop-color='"+bl[0]+"' stop-opacity='.42'/><stop offset='1' stop-color='"+bl[0]+"' stop-opacity='0'/></radialGradient>";}
-  s+="</defs><rect width='1600' height='900' fill='url(#bg)'/>";
-  for(var j=0;j<b.blobs.length;j++){var bj=b.blobs[j];s+="<ellipse cx='"+bj[1]+"' cy='"+bj[2]+"' rx='"+bj[3]+"' ry='"+bj[4]+"' fill='url(#g"+j+")'/>";}
-  var ringX=b.blobs[0][1],ringY=b.blobs[0][2];
-  s+="<g fill='none' stroke='#FFFFFF' stroke-opacity='.06' stroke-width='1.4'><circle cx='"+ringX+"' cy='"+ringY+"' r='300'/><circle cx='"+ringX+"' cy='"+ringY+"' r='430'/><circle cx='"+ringX+"' cy='"+ringY+"' r='560'/><circle cx='"+(b.blobs[1][1])+"' cy='"+(b.blobs[1][2])+"' r='340'/></g>";
-  s+="<g fill='#FFFFFF' fill-opacity='.5'><circle cx='300' cy='150' r='1.6'/><circle cx='520' cy='90' r='1.2'/><circle cx='1420' cy='180' r='1.8'/><circle cx='980' cy='420' r='1.2'/><circle cx='220' cy='520' r='1.4'/><circle cx='1300' cy='560' r='1.5'/><circle cx='700' cy='260' r='1'/><circle cx='1540' cy='420' r='1.2'/></g></svg>";
-  return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s);
-}
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
 }
@@ -2333,28 +2239,29 @@ function lbWallResolve(s){
   s=s||{};
   var mode=lbWallModeOf(s),fit=lbWallFitOf(s);
   var list=lbWallTokens(s.wallpaper_list);
-  if(!list.length) list=['builtin:aurora','builtin:violet','builtin:ember','builtin:jade','builtin:rose'];
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
-  var builtin=null;
-  if(cur.indexOf('builtin:')===0){var id=cur.slice(8);for(var i=0;i<LB_WALL_BUILTINS.length;i++)if(LB_WALL_BUILTINS[i].id===id){builtin=LB_WALL_BUILTINS[i];break;}}
-  var tintHex=builtin?builtin.tint:'';
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
+  var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
-  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,builtin:builtin,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
+  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
   if(!token) return '';
-  if(token.indexOf('builtin:')===0){
-    var id=token.slice(8);
-    for(var i=0;i<LB_WALL_BUILTINS.length;i++) if(LB_WALL_BUILTINS[i].id===id) return lbWallSvg(LB_WALL_BUILTINS[i]);
-    return lbWallSvg(LB_WALL_BUILTINS[0]);
-  }
   var name=token.indexOf('img:')===0?token.slice(4):token;
   var pre=(location.pathname||'').toLowerCase().indexOf('/shields/')>=0?'../wallpapers/':'wallpapers/';
   return pre+encodeURIComponent(name);
@@ -2384,46 +2291,67 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
-function lbResolveAppearance(settings,incognito,sysLight){
-  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.c1);
-  var c2=lbParseColor(s[p+'_c2'])||lbParseColor(d.c2);
-  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  var glass=s[p+'_glass']==='clear'?'clear':(s[p+'_glass']==='frosted'?'frosted':'solid');
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
-  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
-  var glassStyle=(glass!=='solid');
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
+function lbResolveAppearance(settings,incognito,sysLight){
+  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
+  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var dark=true;
+  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
-  var o={dark:dark,glass:glass,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,glassStyle:glassStyle,compact:compact,wall:wall};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
   var legacy=false;
   if(wall.on){
     var wt=lbRgbToHsl(wall.tint),ws=lbClamp(wt[1],0.18,0.9);
     if(dark){
       c1=lbHslToRgb(wt[0],ws*0.62,0.085);
-      c2=lbHslToRgb(wt[0]+18,ws*0.78,0.24);
     }else{
       c1=lbHslToRgb(wt[0],Math.min(ws,0.5)*0.55,0.90);
-      c2=lbHslToRgb(wt[0]+16,Math.min(ws,0.55)*0.60,0.80);
     }
   }
   if(dark){
-    var h1=lbRgbToHsl(c1),h2=lbRgbToHsl(c2);
+    var h1=lbRgbToHsl(c1),c2=lbHslToRgb(h1[0],Math.min(h1[1],0.62),lbClamp(h1[2]+0.14,0.05,0.42));
     o.bg1=c1;o.bg2=c2;
     o.cardBase=lbMix(c1,c2,0.50);
     o.hover=lbMix(c1,c2,0.66);
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(c2)==='#3A2418'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -2432,14 +2360,13 @@ function lbResolveAppearance(settings,incognito,sysLight){
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     }
     o.line=legacy?{r:84,g:67,b:60}:lbMix(o.cardBase,o.text,0.22);
-    if(glassStyle) o.line=lbMix(lbHslToRgb(lbRgbToHsl(o.cardBase)[0],0.30,0.80),WHITE,0.22);
     o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};
-    o.shadow=glassStyle?'rgba(0,0,0,.34)':'rgba(0,0,0,.48)';
+    o.shadow='rgba(0,0,0,.48)';
   }else{
-    var l1=lbRgbToHsl(c1),l2=lbRgbToHsl(c2);
-    var sat1=Math.min(l1[1],0.55),sat2=Math.min(l2[1],0.62);
+    var l1=lbRgbToHsl(c1);
+    var sat1=Math.min(l1[1],0.55);
     o.bg1=lbHslToRgb(l1[0],sat1*0.50,0.955);
-    o.bg2=lbHslToRgb(l2[0],sat2*0.58,0.885);
+    o.bg2=lbHslToRgb(l1[0]+6,sat1*0.58,0.885);
     var card=lbMix(WHITE,o.bg2,0.34);
     o.cardBase=card;
     o.hover=lbMix(card,o.bg2,0.55);
@@ -2449,10 +2376,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.muted=lbHslToRgb(l1[0],sat1*0.34,0.33);
     o.dim=lbHslToRgb(l1[0],sat1*0.30,0.46);
     o.dim2=lbHslToRgb(l1[0],sat1*0.26,0.57);
-    o.line=lbMix(o.cardBase,o.text,glassStyle?0.30:0.20);
+    o.line=lbMix(o.cardBase,o.text,0.20);
     o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     o.ok=lbHslToRgb(152,0.62,0.30);o.danger=lbHslToRgb(2,0.68,0.44);
-    o.shadow=glassStyle?'rgba(40,30,70,.14)':'rgba(60,30,10,.16)';
+    o.shadow='rgba(60,30,10,.16)';
   }
   var surfaceDark=dark?(lbRelLum(o.cardBase)<=0.40):false;
   if(legacy){
@@ -2469,21 +2396,8 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.accentSoft=lbMix(o.accent,o.cardBase,0.80);
   }
   o.onAccentContrast=lbContrast(o.ink,o.accent);
-  var A = glass==='clear'?{cardA:.82,hoverA:.88,activeA:.94,lineA:.42,barA:.90,bg2A:.72,panelA:.92,blur:0,sat:1,panelBlur:0,ctlBlur:0}
-        : glass==='frosted'?{cardA:.48,hoverA:.38,activeA:.56,lineA:.30,barA:.44,bg2A:.38,panelA:.62,blur:20,sat:1.6,panelBlur:20,ctlBlur:12}
-        : {cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  var A={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
   o.a=A;
-  var top=o.bg1,mid=lbMix(o.bg1,o.bg2,0.42),bot=o.bg2;
-  var glow=(dark?'rgba('+lbRgbStr(o.accent)+',0.10)':'rgba('+lbRgbStr(o.accent)+',0.10)');
-  o.grad='linear-gradient(135deg,'+lbHex(top)+' 0%,'+lbHex(mid)+' 52%,'+lbHex(bot)+' 100%)';
-  o.gradBody='radial-gradient(120% 90% at 82% 12%,'+glow+',rgba(0,0,0,0) 58%),'+o.grad;
-  if(wall.on){
-    var at=lbRgbToHsl(wall.tint),as=lbClamp(at[1],0.18,0.9);
-    var ta=dark?lbHslToRgb(at[0],as*0.70,0.10):lbHslToRgb(at[0],Math.min(as,0.5)*0.45,0.93);
-    var tb=dark?lbHslToRgb(at[0]+20,as*0.80,0.21):lbHslToRgb(at[0]+18,Math.min(as,0.55)*0.55,0.82);
-    o.grad='linear-gradient(135deg,'+lbHex(ta)+' 0%,'+lbHex(lbMix(ta,tb,0.45))+' 52%,'+lbHex(tb)+' 100%)';
-    o.gradBody='radial-gradient(120% 90% at 80% 8%,rgba('+lbRgbStr(o.accent)+',0.14),rgba(0,0,0,0) 60%),'+o.grad;
-  }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
   o.durFast=anim==='fast'?'.05s':'.09s';
@@ -2495,7 +2409,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
 }
 function lbAppearanceVars(o){
   var v={};
-  v['--bg']=o.gradBody;
+  v['--bg']=lbHex(o.bg1);
   v['--bg-solid']=lbHex(o.bg1);
   v['--bg-rgb']=lbRgbStr(o.bg1);
   v['--bg2']=lbRgba(o.panel,o.a.bg2A);
@@ -2511,7 +2425,7 @@ function lbAppearanceVars(o){
   v['--active-a']=String(o.a.activeA);
   v['--panel']=lbRgba(o.panel,o.a.panelA);
   v['--panel-rgb']=lbRgbStr(o.panel);
-  v['--bar-bg']=lbRgba(o.glassStyle?o.panel:o.bg1,o.a.barA);
+  v['--bar-bg']=lbRgba(o.bg1,o.a.barA);
   v['--card-b']=lbRgba(o.line,o.a.lineA);
   v['--sep']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
   v['--soft']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
@@ -2538,12 +2452,7 @@ function lbAppearanceVars(o){
   v['--ok-rgb']=lbRgbStr(o.ok);
   v['--danger']=lbHex(o.danger);
   v['--danger-rgb']=lbRgbStr(o.danger);
-  v['--blur']=o.a.blur+'px';
-  v['--glass-sat']=String(o.a.sat);
-  v['--panel-blur']=o.a.panelBlur+'px';
-  v['--ctl-blur']=o.a.ctlBlur+'px';
-  v['--side-bg']=o.glassStyle?lbRgba(o.panel,o.a.panelA):lbHex(o.bg1);
-  v['--lb-glass-on']=o.glassStyle?'1':'0';
+  v['--side-bg']=lbHex(o.bg1);
   v['--lb-wall-on']=o.wallOn?'1':'0';
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
@@ -2575,48 +2484,13 @@ function lbPageKind(){
 }
 function lbSkinCss(o,kind){
   var css='';
-  if(o.glassStyle){
-    if(kind==='chrome'){
-      css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
-      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
-      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
-      css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
-    }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
-      css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:0!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
-      css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
-      css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
-      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
-      css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
-      css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
-    }else if(kind==='shield'){
-      css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-    }else{
-      css+='html,body{background:var(--bg2)!important}';
-      css+='.card{background:var(--card)!important;border-radius:10px!important}';
-    }
-  }
   if(o.wallOn){
     if(kind==='chrome'||kind==='content'||kind==='newtab'){
       css+='html,body{background:transparent!important}';
     }
   }
-  if(o.glassStyle||o.wallOn){
+  if(o.wallOn){
     if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
-  }
-  if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
-    css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
   }
   if(o.compact){
     if(kind==='content'){
@@ -2744,10 +2618,6 @@ function lbShieldVars(o){
     '--accent2-rgb':lbRgbStr(o.accent2),
     '--ok-rgb':lbRgbStr(o.ok),
     '--danger-rgb':lbRgbStr(o.danger),
-    '--lb-page-bg':o.gradBody,
-    '--panel-blur':o.a.panelBlur+'px',
-    '--ctl-blur':o.a.ctlBlur+'px',
-    '--glass-sat':String(o.a.sat),
     '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
@@ -2808,7 +2678,7 @@ R"ltb(<!doctype html>
 :root{--bg:#120D0A;--bg2:#201A17;--card:#251E1B;--line:#54433C;--line2:#3A332F;--hover:#2F2925;--text:#EDE0DA;--muted:#DAC2B8;--dim:#A28C83;--accent:#FFB694;--accent2:#F7DDD3;--ink:#571F00;--ok:#63E6A0;--danger:#FFB4AB}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
-body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:radial-gradient(120% 70% at 0% 0%,rgba(var(--accent2-rgb),.07),transparent 60%),var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;min-height:100vh}
+body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:12.5px;display:flex;flex-direction:column;min-height:100vh}
 button,input{font-family:inherit;color:inherit}
 .hdr{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:8px 10px 8px 8px;border-bottom:1px solid var(--line2);background:rgba(var(--bg-rgb),.96);backdrop-filter:blur(8px)}
 .back{flex:0 0 auto;width:26px;height:26px;border-radius:7px;border:none;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;padding:0}
@@ -2986,26 +2856,8 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{c1:'#120D0A',c2:'#3A2418',ac:'#FFB694',glass:'solid',anim:'smooth'},inc:{c1:'#0D0B18',c2:'#2B2148',ac:'#B7A6FF',glass:'solid',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
-var LB_WALL_BUILTINS=[
-  {id:'aurora',name:'Aurora Bloom',tint:'#3F4BD6',bg:['#161537','#252068','#0E0C26'],blobs:[['#5F56E5',920,430,660,540],['#9991F6',1250,250,540,430],['#342E97',300,740,660,460],['#837BF8',480,90,380,260]]},
-  {id:'violet',name:'Violet Dusk',tint:'#6A3FC8',bg:['#0C0720','#2A1554','#0B0716'],blobs:[['#7B4DFF',1050,300,650,520],['#C04DE0',360,700,560,420],['#4D7CFF',1420,760,420,320],['#FF6FB5',820,90,360,240]]},
-  {id:'ember',name:'Ember Dusk',tint:'#C25A38',bg:['#160B08','#4A1E14','#120806'],blobs:[['#FF7A45',1100,300,640,500],['#FFB03A',420,720,560,400],['#E0457B',1400,760,420,320],['#FF9E6B',760,70,380,250]]},
-  {id:'jade',name:'Jade Tides',tint:'#1E8E7C',bg:['#04110F','#0D3B36','#04100E'],blobs:[['#1FC8A8',1100,280,640,500],['#2F8BFF',380,720,580,420],['#7BE04D',1380,760,420,320],['#3FE0D0',780,70,380,250]]},
-  {id:'rose',name:'Rose Quartz',tint:'#B0437E',bg:['#160714','#47143A','#120610'],blobs:[['#FF5FA2',1120,280,640,500],['#8B5BFF',400,720,580,420],['#FF9E6B',1400,760,420,320],['#FF8FCB',780,70,380,250]]}
-];
-function lbWallSvg(b){
-  var s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1600 900' preserveAspectRatio='xMidYMid slice'><defs>";
-  s+="<linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='"+b.bg[0]+"'/><stop offset='.52' stop-color='"+b.bg[1]+"'/><stop offset='1' stop-color='"+b.bg[2]+"'/></linearGradient>";
-  for(var i=0;i<b.blobs.length;i++){var bl=b.blobs[i];s+="<radialGradient id='g"+i+"' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='"+bl[0]+"' stop-opacity='.95'/><stop offset='.45' stop-color='"+bl[0]+"' stop-opacity='.42'/><stop offset='1' stop-color='"+bl[0]+"' stop-opacity='0'/></radialGradient>";}
-  s+="</defs><rect width='1600' height='900' fill='url(#bg)'/>";
-  for(var j=0;j<b.blobs.length;j++){var bj=b.blobs[j];s+="<ellipse cx='"+bj[1]+"' cy='"+bj[2]+"' rx='"+bj[3]+"' ry='"+bj[4]+"' fill='url(#g"+j+")'/>";}
-  var ringX=b.blobs[0][1],ringY=b.blobs[0][2];
-  s+="<g fill='none' stroke='#FFFFFF' stroke-opacity='.06' stroke-width='1.4'><circle cx='"+ringX+"' cy='"+ringY+"' r='300'/><circle cx='"+ringX+"' cy='"+ringY+"' r='430'/><circle cx='"+ringX+"' cy='"+ringY+"' r='560'/><circle cx='"+(b.blobs[1][1])+"' cy='"+(b.blobs[1][2])+"' r='340'/></g>";
-  s+="<g fill='#FFFFFF' fill-opacity='.5'><circle cx='300' cy='150' r='1.6'/><circle cx='520' cy='90' r='1.2'/><circle cx='1420' cy='180' r='1.8'/><circle cx='980' cy='420' r='1.2'/><circle cx='220' cy='520' r='1.4'/><circle cx='1300' cy='560' r='1.5'/><circle cx='700' cy='260' r='1'/><circle cx='1540' cy='420' r='1.2'/></g></svg>";
-  return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s);
-}
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
 }
@@ -3037,28 +2889,29 @@ function lbWallResolve(s){
   s=s||{};
   var mode=lbWallModeOf(s),fit=lbWallFitOf(s);
   var list=lbWallTokens(s.wallpaper_list);
-  if(!list.length) list=['builtin:aurora','builtin:violet','builtin:ember','builtin:jade','builtin:rose'];
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
-  var builtin=null;
-  if(cur.indexOf('builtin:')===0){var id=cur.slice(8);for(var i=0;i<LB_WALL_BUILTINS.length;i++)if(LB_WALL_BUILTINS[i].id===id){builtin=LB_WALL_BUILTINS[i];break;}}
-  var tintHex=builtin?builtin.tint:'';
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
+  var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
-  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,builtin:builtin,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
+  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
   if(!token) return '';
-  if(token.indexOf('builtin:')===0){
-    var id=token.slice(8);
-    for(var i=0;i<LB_WALL_BUILTINS.length;i++) if(LB_WALL_BUILTINS[i].id===id) return lbWallSvg(LB_WALL_BUILTINS[i]);
-    return lbWallSvg(LB_WALL_BUILTINS[0]);
-  }
   var name=token.indexOf('img:')===0?token.slice(4):token;
   var pre=(location.pathname||'').toLowerCase().indexOf('/shields/')>=0?'../wallpapers/':'wallpapers/';
   return pre+encodeURIComponent(name);
@@ -3088,46 +2941,67 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
-function lbResolveAppearance(settings,incognito,sysLight){
-  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.c1);
-  var c2=lbParseColor(s[p+'_c2'])||lbParseColor(d.c2);
-  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  var glass=s[p+'_glass']==='clear'?'clear':(s[p+'_glass']==='frosted'?'frosted':'solid');
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
-  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
-  var glassStyle=(glass!=='solid');
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
+function lbResolveAppearance(settings,incognito,sysLight){
+  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
+  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var dark=true;
+  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
-  var o={dark:dark,glass:glass,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,glassStyle:glassStyle,compact:compact,wall:wall};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
   var legacy=false;
   if(wall.on){
     var wt=lbRgbToHsl(wall.tint),ws=lbClamp(wt[1],0.18,0.9);
     if(dark){
       c1=lbHslToRgb(wt[0],ws*0.62,0.085);
-      c2=lbHslToRgb(wt[0]+18,ws*0.78,0.24);
     }else{
       c1=lbHslToRgb(wt[0],Math.min(ws,0.5)*0.55,0.90);
-      c2=lbHslToRgb(wt[0]+16,Math.min(ws,0.55)*0.60,0.80);
     }
   }
   if(dark){
-    var h1=lbRgbToHsl(c1),h2=lbRgbToHsl(c2);
+    var h1=lbRgbToHsl(c1),c2=lbHslToRgb(h1[0],Math.min(h1[1],0.62),lbClamp(h1[2]+0.14,0.05,0.42));
     o.bg1=c1;o.bg2=c2;
     o.cardBase=lbMix(c1,c2,0.50);
     o.hover=lbMix(c1,c2,0.66);
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(c2)==='#3A2418'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -3136,14 +3010,13 @@ function lbResolveAppearance(settings,incognito,sysLight){
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     }
     o.line=legacy?{r:84,g:67,b:60}:lbMix(o.cardBase,o.text,0.22);
-    if(glassStyle) o.line=lbMix(lbHslToRgb(lbRgbToHsl(o.cardBase)[0],0.30,0.80),WHITE,0.22);
     o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};
-    o.shadow=glassStyle?'rgba(0,0,0,.34)':'rgba(0,0,0,.48)';
+    o.shadow='rgba(0,0,0,.48)';
   }else{
-    var l1=lbRgbToHsl(c1),l2=lbRgbToHsl(c2);
-    var sat1=Math.min(l1[1],0.55),sat2=Math.min(l2[1],0.62);
+    var l1=lbRgbToHsl(c1);
+    var sat1=Math.min(l1[1],0.55);
     o.bg1=lbHslToRgb(l1[0],sat1*0.50,0.955);
-    o.bg2=lbHslToRgb(l2[0],sat2*0.58,0.885);
+    o.bg2=lbHslToRgb(l1[0]+6,sat1*0.58,0.885);
     var card=lbMix(WHITE,o.bg2,0.34);
     o.cardBase=card;
     o.hover=lbMix(card,o.bg2,0.55);
@@ -3153,10 +3026,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.muted=lbHslToRgb(l1[0],sat1*0.34,0.33);
     o.dim=lbHslToRgb(l1[0],sat1*0.30,0.46);
     o.dim2=lbHslToRgb(l1[0],sat1*0.26,0.57);
-    o.line=lbMix(o.cardBase,o.text,glassStyle?0.30:0.20);
+    o.line=lbMix(o.cardBase,o.text,0.20);
     o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     o.ok=lbHslToRgb(152,0.62,0.30);o.danger=lbHslToRgb(2,0.68,0.44);
-    o.shadow=glassStyle?'rgba(40,30,70,.14)':'rgba(60,30,10,.16)';
+    o.shadow='rgba(60,30,10,.16)';
   }
   var surfaceDark=dark?(lbRelLum(o.cardBase)<=0.40):false;
   if(legacy){
@@ -3173,21 +3046,8 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.accentSoft=lbMix(o.accent,o.cardBase,0.80);
   }
   o.onAccentContrast=lbContrast(o.ink,o.accent);
-  var A = glass==='clear'?{cardA:.82,hoverA:.88,activeA:.94,lineA:.42,barA:.90,bg2A:.72,panelA:.92,blur:0,sat:1,panelBlur:0,ctlBlur:0}
-        : glass==='frosted'?{cardA:.48,hoverA:.38,activeA:.56,lineA:.30,barA:.44,bg2A:.38,panelA:.62,blur:20,sat:1.6,panelBlur:20,ctlBlur:12}
-        : {cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  var A={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
   o.a=A;
-  var top=o.bg1,mid=lbMix(o.bg1,o.bg2,0.42),bot=o.bg2;
-  var glow=(dark?'rgba('+lbRgbStr(o.accent)+',0.10)':'rgba('+lbRgbStr(o.accent)+',0.10)');
-  o.grad='linear-gradient(135deg,'+lbHex(top)+' 0%,'+lbHex(mid)+' 52%,'+lbHex(bot)+' 100%)';
-  o.gradBody='radial-gradient(120% 90% at 82% 12%,'+glow+',rgba(0,0,0,0) 58%),'+o.grad;
-  if(wall.on){
-    var at=lbRgbToHsl(wall.tint),as=lbClamp(at[1],0.18,0.9);
-    var ta=dark?lbHslToRgb(at[0],as*0.70,0.10):lbHslToRgb(at[0],Math.min(as,0.5)*0.45,0.93);
-    var tb=dark?lbHslToRgb(at[0]+20,as*0.80,0.21):lbHslToRgb(at[0]+18,Math.min(as,0.55)*0.55,0.82);
-    o.grad='linear-gradient(135deg,'+lbHex(ta)+' 0%,'+lbHex(lbMix(ta,tb,0.45))+' 52%,'+lbHex(tb)+' 100%)';
-    o.gradBody='radial-gradient(120% 90% at 80% 8%,rgba('+lbRgbStr(o.accent)+',0.14),rgba(0,0,0,0) 60%),'+o.grad;
-  }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
   o.durFast=anim==='fast'?'.05s':'.09s';
@@ -3199,7 +3059,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
 }
 function lbAppearanceVars(o){
   var v={};
-  v['--bg']=o.gradBody;
+  v['--bg']=lbHex(o.bg1);
   v['--bg-solid']=lbHex(o.bg1);
   v['--bg-rgb']=lbRgbStr(o.bg1);
   v['--bg2']=lbRgba(o.panel,o.a.bg2A);
@@ -3215,7 +3075,7 @@ function lbAppearanceVars(o){
   v['--active-a']=String(o.a.activeA);
   v['--panel']=lbRgba(o.panel,o.a.panelA);
   v['--panel-rgb']=lbRgbStr(o.panel);
-  v['--bar-bg']=lbRgba(o.glassStyle?o.panel:o.bg1,o.a.barA);
+  v['--bar-bg']=lbRgba(o.bg1,o.a.barA);
   v['--card-b']=lbRgba(o.line,o.a.lineA);
   v['--sep']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
   v['--soft']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
@@ -3242,12 +3102,7 @@ function lbAppearanceVars(o){
   v['--ok-rgb']=lbRgbStr(o.ok);
   v['--danger']=lbHex(o.danger);
   v['--danger-rgb']=lbRgbStr(o.danger);
-  v['--blur']=o.a.blur+'px';
-  v['--glass-sat']=String(o.a.sat);
-  v['--panel-blur']=o.a.panelBlur+'px';
-  v['--ctl-blur']=o.a.ctlBlur+'px';
-  v['--side-bg']=o.glassStyle?lbRgba(o.panel,o.a.panelA):lbHex(o.bg1);
-  v['--lb-glass-on']=o.glassStyle?'1':'0';
+  v['--side-bg']=lbHex(o.bg1);
   v['--lb-wall-on']=o.wallOn?'1':'0';
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
@@ -3279,48 +3134,13 @@ function lbPageKind(){
 }
 function lbSkinCss(o,kind){
   var css='';
-  if(o.glassStyle){
-    if(kind==='chrome'){
-      css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
-      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
-      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
-      css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
-    }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
-      css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:0!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
-      css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
-      css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
-      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
-      css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
-      css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
-    }else if(kind==='shield'){
-      css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-    }else{
-      css+='html,body{background:var(--bg2)!important}';
-      css+='.card{background:var(--card)!important;border-radius:10px!important}';
-    }
-  }
   if(o.wallOn){
     if(kind==='chrome'||kind==='content'||kind==='newtab'){
       css+='html,body{background:transparent!important}';
     }
   }
-  if(o.glassStyle||o.wallOn){
+  if(o.wallOn){
     if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
-  }
-  if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
-    css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
   }
   if(o.compact){
     if(kind==='content'){
@@ -3448,10 +3268,6 @@ function lbShieldVars(o){
     '--accent2-rgb':lbRgbStr(o.accent2),
     '--ok-rgb':lbRgbStr(o.ok),
     '--danger-rgb':lbRgbStr(o.danger),
-    '--lb-page-bg':o.gradBody,
-    '--panel-blur':o.a.panelBlur+'px',
-    '--ctl-blur':o.a.ctlBlur+'px',
-    '--glass-sat':String(o.a.sat),
     '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
@@ -3512,7 +3328,7 @@ R"ltb(<!doctype html>
 :root{--bg:#120D0A;--bg2:#201A17;--card:#251E1B;--line:#54433C;--line2:#3A332F;--hover:#2F2925;--text:#EDE0DA;--muted:#DAC2B8;--dim:#A28C83;--accent:#FFB694;--accent2:#F7DDD3;--ink:#571F00;--ok:#63E6A0;--danger:#FFB4AB}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
-body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:radial-gradient(120% 70% at 0% 0%,rgba(var(--accent2-rgb),.07),transparent 60%),var(--bg);color:var(--text);font-size:12px;display:flex;flex-direction:column;min-height:100vh}
+body{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:12px;display:flex;flex-direction:column;min-height:100vh}
 button{font-family:inherit;color:inherit}
 .hdr{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:8px 10px 8px 8px;border-bottom:1px solid var(--line2);background:rgba(var(--bg-rgb),.96);backdrop-filter:blur(8px)}
 .back{flex:0 0 auto;width:26px;height:26px;border-radius:7px;border:none;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;padding:0}
@@ -3659,26 +3475,8 @@ function lbEnsureContrast(fg,bg,min,darkBg){
 }
 function lbInkFor(accent){return lbRelLum(accent)>0.42?lbHslToRgb(lbRgbToHsl(accent)[0],0.8,0.14):{r:255,g:255,b:255};}
 function lbTruthy(v){return v===true||v===1||v==='1'||v==='true'||v==='on';}
-var LB_APPEARANCE_DEFAULTS={ui:{c1:'#120D0A',c2:'#3A2418',ac:'#FFB694',glass:'solid',anim:'smooth'},inc:{c1:'#0D0B18',c2:'#2B2148',ac:'#B7A6FF',glass:'solid',anim:'smooth'}};
+var LB_APPEARANCE_DEFAULTS={ui:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'},inc:{bg:'#202020',ac:'#7DB7FF',anim:'smooth'}};
 
-var LB_WALL_BUILTINS=[
-  {id:'aurora',name:'Aurora Bloom',tint:'#3F4BD6',bg:['#161537','#252068','#0E0C26'],blobs:[['#5F56E5',920,430,660,540],['#9991F6',1250,250,540,430],['#342E97',300,740,660,460],['#837BF8',480,90,380,260]]},
-  {id:'violet',name:'Violet Dusk',tint:'#6A3FC8',bg:['#0C0720','#2A1554','#0B0716'],blobs:[['#7B4DFF',1050,300,650,520],['#C04DE0',360,700,560,420],['#4D7CFF',1420,760,420,320],['#FF6FB5',820,90,360,240]]},
-  {id:'ember',name:'Ember Dusk',tint:'#C25A38',bg:['#160B08','#4A1E14','#120806'],blobs:[['#FF7A45',1100,300,640,500],['#FFB03A',420,720,560,400],['#E0457B',1400,760,420,320],['#FF9E6B',760,70,380,250]]},
-  {id:'jade',name:'Jade Tides',tint:'#1E8E7C',bg:['#04110F','#0D3B36','#04100E'],blobs:[['#1FC8A8',1100,280,640,500],['#2F8BFF',380,720,580,420],['#7BE04D',1380,760,420,320],['#3FE0D0',780,70,380,250]]},
-  {id:'rose',name:'Rose Quartz',tint:'#B0437E',bg:['#160714','#47143A','#120610'],blobs:[['#FF5FA2',1120,280,640,500],['#8B5BFF',400,720,580,420],['#FF9E6B',1400,760,420,320],['#FF8FCB',780,70,380,250]]}
-];
-function lbWallSvg(b){
-  var s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1600 900' preserveAspectRatio='xMidYMid slice'><defs>";
-  s+="<linearGradient id='bg' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='"+b.bg[0]+"'/><stop offset='.52' stop-color='"+b.bg[1]+"'/><stop offset='1' stop-color='"+b.bg[2]+"'/></linearGradient>";
-  for(var i=0;i<b.blobs.length;i++){var bl=b.blobs[i];s+="<radialGradient id='g"+i+"' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='"+bl[0]+"' stop-opacity='.95'/><stop offset='.45' stop-color='"+bl[0]+"' stop-opacity='.42'/><stop offset='1' stop-color='"+bl[0]+"' stop-opacity='0'/></radialGradient>";}
-  s+="</defs><rect width='1600' height='900' fill='url(#bg)'/>";
-  for(var j=0;j<b.blobs.length;j++){var bj=b.blobs[j];s+="<ellipse cx='"+bj[1]+"' cy='"+bj[2]+"' rx='"+bj[3]+"' ry='"+bj[4]+"' fill='url(#g"+j+")'/>";}
-  var ringX=b.blobs[0][1],ringY=b.blobs[0][2];
-  s+="<g fill='none' stroke='#FFFFFF' stroke-opacity='.06' stroke-width='1.4'><circle cx='"+ringX+"' cy='"+ringY+"' r='300'/><circle cx='"+ringX+"' cy='"+ringY+"' r='430'/><circle cx='"+ringX+"' cy='"+ringY+"' r='560'/><circle cx='"+(b.blobs[1][1])+"' cy='"+(b.blobs[1][2])+"' r='340'/></g>";
-  s+="<g fill='#FFFFFF' fill-opacity='.5'><circle cx='300' cy='150' r='1.6'/><circle cx='520' cy='90' r='1.2'/><circle cx='1420' cy='180' r='1.8'/><circle cx='980' cy='420' r='1.2'/><circle cx='220' cy='520' r='1.4'/><circle cx='1300' cy='560' r='1.5'/><circle cx='700' cy='260' r='1'/><circle cx='1540' cy='420' r='1.2'/></g></svg>";
-  return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s);
-}
 function lbWallTokens(v){
   return String(v==null?'':v).split('|').map(function(x){return x.replace(/^\s+|\s+$/g,'');}).filter(function(x){return !!x;});
 }
@@ -3710,28 +3508,29 @@ function lbWallResolve(s){
   s=s||{};
   var mode=lbWallModeOf(s),fit=lbWallFitOf(s);
   var list=lbWallTokens(s.wallpaper_list);
-  if(!list.length) list=['builtin:aurora','builtin:violet','builtin:ember','builtin:jade','builtin:rose'];
   var slide=lbWallTokens(s.wallpaper_slideshow);
   var active=(mode==='slideshow')?slide:list;
-  var cur=String(s.wallpaper_cur||'');
+  var curRaw=String(s.wallpaper_cur||'');
+  var cur=curRaw;
   var idx=active.indexOf(cur);
-  if(idx<0){cur=active[0]||'';idx=0;}
-  var builtin=null;
-  if(cur.indexOf('builtin:')===0){var id=cur.slice(8);for(var i=0;i<LB_WALL_BUILTINS.length;i++)if(LB_WALL_BUILTINS[i].id===id){builtin=LB_WALL_BUILTINS[i];break;}}
-  var tintHex=builtin?builtin.tint:'';
+  // Picture mode: a cur token that is not in the library is stale (no picture chosen, or the
+  // picture was removed, whatever kind of token it is); it must not keep the wallpaper or the
+  // wallpaper palette alive, otherwise removing the picture leaves the old theme behind instead
+  // of returning to the default dark-grey colours.
+  var stalePic=(mode==='picture'&&idx<0);
+  if(idx<0){
+    if(stalePic){cur='';idx=-1;}
+    else if(active.length>0){cur=active[0];idx=0;}
+  }
+  var tintHex='';
   if(!tintHex){var key=cur.indexOf('img:')===0?cur.slice(4):cur;tintHex=lbWallTintEntry(s.wallpaper_tints,key);}
   if(!tintHex) tintHex='#3A46B8';
   var interval=parseInt(s.wallpaper_interval,10); if(!(interval>=5)) interval=1800;
-  var on=(mode==='picture')||(mode==='slideshow'&&slide.length>0);
-  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,builtin:builtin,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
+  var on=(mode==='picture')?(!stalePic&&cur!==''):(mode==='slideshow'&&slide.length>0);
+  return {on:on,mode:mode,fit:fit,list:list,slide:slide,cur:cur,idx:idx,count:active.length,total:list.length,tintHex:tintHex,tint:lbParseColor(tintHex)||{r:58,g:70,b:184},interval:interval,shuffle:lbTruthy(s.wallpaper_shuffle),album:String(s.wallpaper_album||'')};
 }
 function lbWallUrl(token){
   if(!token) return '';
-  if(token.indexOf('builtin:')===0){
-    var id=token.slice(8);
-    for(var i=0;i<LB_WALL_BUILTINS.length;i++) if(LB_WALL_BUILTINS[i].id===id) return lbWallSvg(LB_WALL_BUILTINS[i]);
-    return lbWallSvg(LB_WALL_BUILTINS[0]);
-  }
   var name=token.indexOf('img:')===0?token.slice(4):token;
   var pre=(location.pathname||'').toLowerCase().indexOf('/shields/')>=0?'../wallpapers/':'wallpapers/';
   return pre+encodeURIComponent(name);
@@ -3761,46 +3560,67 @@ function lbWallTintOfUrl(url,cb){
     img.src=url;
   }catch(err){cb(null);}
 }
-function lbResolveAppearance(settings,incognito,sysLight){
-  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
-  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.c1);
-  var c2=lbParseColor(s[p+'_c2'])||lbParseColor(d.c2);
-  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  var glass=s[p+'_glass']==='clear'?'clear':(s[p+'_glass']==='frosted'?'frosted':'solid');
+function lbPaletteAppearance(s,incognito,sysLight,p){
+  var pc=function(v){return v?lbParseColor(v):null;};
+  var bg1=pc(s.tp_bg1),bg2=pc(s.tp_bg2),surf=pc(s.tp_surface),txt=pc(s.tp_text),ac=pc(s.tp_accent);
+  if(!bg1||!bg2||!surf||!txt||!ac)return null;
+  var surf2=pc(s.tp_surface2)||surf,muted=pc(s.tp_muted)||txt,hl=pc(s.tp_hl)||ac,bd=pc(s.tp_border)||surf2;
+  var dark=lbRelLum(surf)<0.45;
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
-  var tm=s.theme_mode==='light'?'light':(s.theme_mode==='system'?'system':'dark');
-  var dark=(tm==='dark')||(tm==='system'&&!sysLight);
-  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
   var wall=lbWallResolve(s);
   wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
-  var glassStyle=(glass!=='solid');
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:String(s.density||'').toLowerCase()==='compact',wall:wall,palette:true};
+  o.bg1=bg1;o.bg2=bg2;o.panel=bg2;o.cardBase=surf;o.hover=surf2;o.active=lbMix(surf2,hl,0.22);
+  o.text=txt;o.muted=muted;o.dim=lbMix(muted,bg1,0.28);o.dim2=lbMix(muted,bg1,0.46);
+  o.line=bd;
+  o.accent=ac;o.accentHi=hl;o.accent2=lbEnsureContrast(hl,surf,3.2,dark);o.ink=lbInkFor(ac);o.accentSoft=lbMix(ac,surf,0.80);
+  o.ok=dark?{r:99,g:230,b:160}:lbHslToRgb(152,0.62,0.30);o.danger=dark?{r:255,g:180,b:171}:lbHslToRgb(2,0.68,0.44);
+  o.shadow=dark?'rgba(0,0,0,.48)':'rgba(20,16,30,.18)';
+  o.onAccentContrast=lbContrast(o.ink,o.accent);
+  o.a={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  o.dur=anim==='fast'?'.08s':'.26s';o.durMed=anim==='fast'?'.06s':'.16s';o.durFast=anim==='fast'?'.05s':'.09s';
+  o.ease=anim==='fast'?'cubic-bezier(.25,.8,.25,1)':'cubic-bezier(.16,.84,.30,1)';o.easeOut='cubic-bezier(.2,0,0,1)';o.easeIn='cubic-bezier(.3,0,1,1)';
+  o.sysLight=!!sysLight;
+  return o;
+}
+function lbResolveAppearance(settings,incognito,sysLight){
+  var s=settings||{},p=incognito?'inc':'ui',d=LB_APPEARANCE_DEFAULTS[p];
+  var wall=lbWallResolve(s);
+  // The wallpaper-derived palette only applies while a wallpaper is actually showing: with no
+  // picture chosen, or in None mode, the browser falls back to the default dark-grey theme.
+  if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
+  var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
+  var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  var anim=s[p+'_anim']==='fast'?'fast':'smooth';
+  var dark=true;
+  var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
+  wall.metrics={win_w:+(s.win_w)||0,win_h:+(s.win_h)||0,chrome_h:+(s.chrome_h)||0,content_x:+(s.content_x)||0};
   var compact=String(s.density||'').toLowerCase()==='compact';
-  var o={dark:dark,glass:glass,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,glassStyle:glassStyle,compact:compact,wall:wall};
+  var o={dark:dark,anim:anim,profile:p,mode:dark?'dark':'light',wallOn:wall.on,compact:compact,wall:wall};
   var legacy=false;
   if(wall.on){
     var wt=lbRgbToHsl(wall.tint),ws=lbClamp(wt[1],0.18,0.9);
     if(dark){
       c1=lbHslToRgb(wt[0],ws*0.62,0.085);
-      c2=lbHslToRgb(wt[0]+18,ws*0.78,0.24);
     }else{
       c1=lbHslToRgb(wt[0],Math.min(ws,0.5)*0.55,0.90);
-      c2=lbHslToRgb(wt[0]+16,Math.min(ws,0.55)*0.60,0.80);
     }
   }
   if(dark){
-    var h1=lbRgbToHsl(c1),h2=lbRgbToHsl(c2);
+    var h1=lbRgbToHsl(c1),c2=lbHslToRgb(h1[0],Math.min(h1[1],0.62),lbClamp(h1[2]+0.14,0.05,0.42));
     o.bg1=c1;o.bg2=c2;
     o.cardBase=lbMix(c1,c2,0.50);
     o.hover=lbMix(c1,c2,0.66);
     o.active=lbMix(c1,c2,0.82);
     o.panel=lbMix(c1,c2,0.58);
     var lightSurf=lbRelLum(o.cardBase)>0.40;
-    if(lbHex(c1)==='#120D0A'&&lbHex(c2)==='#3A2418'&&lbHex(acRaw)==='#FFB694'){
-      legacy=true;
-      o.cardBase={r:37,g:30,b:27};o.hover={r:47,g:41,b:37};o.active={r:58,g:51,b:47};o.panel={r:32,g:26,b:23};
-      o.text={r:237,g:224,b:218};o.muted={r:218,g:194,b:184};o.dim={r:162,g:140,b:131};o.dim2={r:138,g:118,b:108};
-      o.accent={r:255,g:182,b:148};o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};o.shadow='rgba(0,0,0,.48)';
-    }else if(!lightSurf){
+    if(!lightSurf){
       var t0=lbMix(c2,WHITE,0.90);o.text=lbMix(t0,acRaw,0.06);
       o.muted=lbMix(o.text,o.cardBase,0.22);o.dim=lbMix(o.text,o.cardBase,0.45);o.dim2=lbMix(o.text,o.cardBase,0.58);
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,true);
@@ -3809,14 +3629,13 @@ function lbResolveAppearance(settings,incognito,sysLight){
       o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     }
     o.line=legacy?{r:84,g:67,b:60}:lbMix(o.cardBase,o.text,0.22);
-    if(glassStyle) o.line=lbMix(lbHslToRgb(lbRgbToHsl(o.cardBase)[0],0.30,0.80),WHITE,0.22);
     o.ok={r:99,g:230,b:160};o.danger={r:255,g:180,b:171};
-    o.shadow=glassStyle?'rgba(0,0,0,.34)':'rgba(0,0,0,.48)';
+    o.shadow='rgba(0,0,0,.48)';
   }else{
-    var l1=lbRgbToHsl(c1),l2=lbRgbToHsl(c2);
-    var sat1=Math.min(l1[1],0.55),sat2=Math.min(l2[1],0.62);
+    var l1=lbRgbToHsl(c1);
+    var sat1=Math.min(l1[1],0.55);
     o.bg1=lbHslToRgb(l1[0],sat1*0.50,0.955);
-    o.bg2=lbHslToRgb(l2[0],sat2*0.58,0.885);
+    o.bg2=lbHslToRgb(l1[0]+6,sat1*0.58,0.885);
     var card=lbMix(WHITE,o.bg2,0.34);
     o.cardBase=card;
     o.hover=lbMix(card,o.bg2,0.55);
@@ -3826,10 +3645,10 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.muted=lbHslToRgb(l1[0],sat1*0.34,0.33);
     o.dim=lbHslToRgb(l1[0],sat1*0.30,0.46);
     o.dim2=lbHslToRgb(l1[0],sat1*0.26,0.57);
-    o.line=lbMix(o.cardBase,o.text,glassStyle?0.30:0.20);
+    o.line=lbMix(o.cardBase,o.text,0.20);
     o.accent=lbEnsureContrast(acRaw,o.cardBase,4.6,false);
     o.ok=lbHslToRgb(152,0.62,0.30);o.danger=lbHslToRgb(2,0.68,0.44);
-    o.shadow=glassStyle?'rgba(40,30,70,.14)':'rgba(60,30,10,.16)';
+    o.shadow='rgba(60,30,10,.16)';
   }
   var surfaceDark=dark?(lbRelLum(o.cardBase)<=0.40):false;
   if(legacy){
@@ -3846,21 +3665,8 @@ function lbResolveAppearance(settings,incognito,sysLight){
     o.accentSoft=lbMix(o.accent,o.cardBase,0.80);
   }
   o.onAccentContrast=lbContrast(o.ink,o.accent);
-  var A = glass==='clear'?{cardA:.82,hoverA:.88,activeA:.94,lineA:.42,barA:.90,bg2A:.72,panelA:.92,blur:0,sat:1,panelBlur:0,ctlBlur:0}
-        : glass==='frosted'?{cardA:.48,hoverA:.38,activeA:.56,lineA:.30,barA:.44,bg2A:.38,panelA:.62,blur:20,sat:1.6,panelBlur:20,ctlBlur:12}
-        : {cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
+  var A={cardA:1,hoverA:1,activeA:1,lineA:.42,barA:1,bg2A:1,panelA:1,blur:0,sat:1,panelBlur:0,ctlBlur:0};
   o.a=A;
-  var top=o.bg1,mid=lbMix(o.bg1,o.bg2,0.42),bot=o.bg2;
-  var glow=(dark?'rgba('+lbRgbStr(o.accent)+',0.10)':'rgba('+lbRgbStr(o.accent)+',0.10)');
-  o.grad='linear-gradient(135deg,'+lbHex(top)+' 0%,'+lbHex(mid)+' 52%,'+lbHex(bot)+' 100%)';
-  o.gradBody='radial-gradient(120% 90% at 82% 12%,'+glow+',rgba(0,0,0,0) 58%),'+o.grad;
-  if(wall.on){
-    var at=lbRgbToHsl(wall.tint),as=lbClamp(at[1],0.18,0.9);
-    var ta=dark?lbHslToRgb(at[0],as*0.70,0.10):lbHslToRgb(at[0],Math.min(as,0.5)*0.45,0.93);
-    var tb=dark?lbHslToRgb(at[0]+20,as*0.80,0.21):lbHslToRgb(at[0]+18,Math.min(as,0.55)*0.55,0.82);
-    o.grad='linear-gradient(135deg,'+lbHex(ta)+' 0%,'+lbHex(lbMix(ta,tb,0.45))+' 52%,'+lbHex(tb)+' 100%)';
-    o.gradBody='radial-gradient(120% 90% at 80% 8%,rgba('+lbRgbStr(o.accent)+',0.14),rgba(0,0,0,0) 60%),'+o.grad;
-  }
   o.dur=anim==='fast'?'.08s':'.26s';
   o.durMed=anim==='fast'?'.06s':'.16s';
   o.durFast=anim==='fast'?'.05s':'.09s';
@@ -3872,7 +3678,7 @@ function lbResolveAppearance(settings,incognito,sysLight){
 }
 function lbAppearanceVars(o){
   var v={};
-  v['--bg']=o.gradBody;
+  v['--bg']=lbHex(o.bg1);
   v['--bg-solid']=lbHex(o.bg1);
   v['--bg-rgb']=lbRgbStr(o.bg1);
   v['--bg2']=lbRgba(o.panel,o.a.bg2A);
@@ -3888,7 +3694,7 @@ function lbAppearanceVars(o){
   v['--active-a']=String(o.a.activeA);
   v['--panel']=lbRgba(o.panel,o.a.panelA);
   v['--panel-rgb']=lbRgbStr(o.panel);
-  v['--bar-bg']=lbRgba(o.glassStyle?o.panel:o.bg1,o.a.barA);
+  v['--bar-bg']=lbRgba(o.bg1,o.a.barA);
   v['--card-b']=lbRgba(o.line,o.a.lineA);
   v['--sep']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
   v['--soft']=lbRgba(o.line,Math.round(o.a.lineA*0.62*1000)/1000);
@@ -3915,12 +3721,7 @@ function lbAppearanceVars(o){
   v['--ok-rgb']=lbRgbStr(o.ok);
   v['--danger']=lbHex(o.danger);
   v['--danger-rgb']=lbRgbStr(o.danger);
-  v['--blur']=o.a.blur+'px';
-  v['--glass-sat']=String(o.a.sat);
-  v['--panel-blur']=o.a.panelBlur+'px';
-  v['--ctl-blur']=o.a.ctlBlur+'px';
-  v['--side-bg']=o.glassStyle?lbRgba(o.panel,o.a.panelA):lbHex(o.bg1);
-  v['--lb-glass-on']=o.glassStyle?'1':'0';
+  v['--side-bg']=lbHex(o.bg1);
   v['--lb-wall-on']=o.wallOn?'1':'0';
   v['--lb-wall-tint']=o.wall?o.wall.tintHex:'#3A46B8';
   v['--dur']=o.dur;
@@ -3952,48 +3753,13 @@ function lbPageKind(){
 }
 function lbSkinCss(o,kind){
   var css='';
-  if(o.glassStyle){
-    if(kind==='chrome'){
-      css+='#chrome{background:var(--bar-bg)!important;border-bottom:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:999px;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='#addrWrap:hover,#addrWrap:focus-within{background:color-mix(in srgb,var(--text) 7%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--card-b))!important}';
-      css+='.tab{border-radius:10px}.tab:hover{background:color-mix(in srgb,var(--text) 6%,transparent)!important}.tab.active{background:color-mix(in srgb,var(--accent) 16%,var(--card))!important;border-color:color-mix(in srgb,var(--accent) 38%,var(--card-b))!important;box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}.tab::after{opacity:.35}';
-      css+='.ic:hover,#btnAddrStar:hover,#pinnedExts .ext-pin:hover,.bm-item:hover,.wbtn:hover,#btnMenu.active,#btnExt.active,#btnDl.active{background:color-mix(in srgb,var(--text) 8%,transparent)!important}';
-      css+='.ic.on{background:color-mix(in srgb,var(--accent) 18%,transparent)!important;color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}';
-      css+='#bmBar{background:var(--bar-bg)!important;border-top:1px solid var(--card-b)!important}';
-      css+='#tabsTop .tab.active,#tabsInline .tab.active{box-shadow:0 1px 2px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.07)}';
-    }else if(kind==='content'){
-      css+='.card,.ecard,.kcard,.shield-settings-card,.status-bar{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:14px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));box-shadow:0 14px 34px -18px rgba(0,0,0,.40),inset 0 1px 0 rgba(255,255,255,.09)}';
-      css+='.side{background:var(--side-bg)!important;border-right:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.topbar{background:transparent!important;border-bottom:0!important}';
-      css+='.searchbox{background:var(--card)!important;border:1px solid var(--card-b)!important;border-radius:12px!important;backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-      css+='.nav-it{border-radius:10px}.nav-it.active{background:color-mix(in srgb,var(--accent) 15%,transparent)!important;color:var(--accent)!important;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)!important}';
-      css+='.btn,select.sel,.inp,.dchip,.dbtn-cancel{border-color:var(--card-b)!important}.btn:hover{background:var(--hover)!important}';
-      css+='select.sel,.inp,.th-color{background:var(--hover)!important;border-color:var(--card-b)!important}';
-      css+='.sw{background:color-mix(in srgb,var(--text) 12%,transparent)!important;box-shadow:inset 0 0 0 1px var(--card-b)}.sw.on{background:var(--accent)!important;box-shadow:0 2px 10px -3px color-mix(in srgb,var(--accent) 70%,transparent)}';
-      css+='.seg{background:color-mix(in srgb,var(--text) 5%,transparent)!important;border:1px solid var(--card-b)!important}';
-      css+='.rrow:hover,.srow.click:hover,.dchk:hover,.fl-row.fl-click:hover,.cd-row:hover{background:color-mix(in srgb,var(--text) 5%,transparent)!important}';
-      css+='#custDrawer{background:var(--side-bg)!important;border-left:1px solid var(--card-b)!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.modal{background:rgba(3,6,14,.56)!important;backdrop-filter:blur(4px)}.mcard,.dcard{background:var(--side-bg)!important;border:1px solid var(--card-b)!important;border-radius:16px!important;backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--panel-blur)) saturate(var(--glass-sat))}';
-      css+='.th-preview{border:1px solid var(--card-b)!important;border-radius:12px!important}';
-      css+='.nav-sep,.srow+.srow{border-color:var(--sep)!important}';
-    }else if(kind==='shield'){
-      css+='.card,.panel,.sheet,.box,.wrap{backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat));-webkit-backdrop-filter:blur(var(--ctl-blur)) saturate(var(--glass-sat))}';
-    }else{
-      css+='html,body{background:var(--bg2)!important}';
-      css+='.card{background:var(--card)!important;border-radius:10px!important}';
-    }
-  }
   if(o.wallOn){
     if(kind==='chrome'||kind==='content'||kind==='newtab'){
       css+='html,body{background:transparent!important}';
     }
   }
-  if(o.glassStyle||o.wallOn){
+  if(o.wallOn){
     if(kind==='content') css+='.card,.ecard,.kcard{border-radius:14px}.btn{border-radius:10px}.searchbox{border-radius:12px}';
-  }
-  if(o.glass==='clear'&&o.dark&&(kind==='chrome'||kind==='content')){
-    css+='body{text-shadow:0 1px 2px rgba(0,0,0,.42)}';
   }
   if(o.compact){
     if(kind==='content'){
@@ -4121,10 +3887,6 @@ function lbShieldVars(o){
     '--accent2-rgb':lbRgbStr(o.accent2),
     '--ok-rgb':lbRgbStr(o.ok),
     '--danger-rgb':lbRgbStr(o.danger),
-    '--lb-page-bg':o.gradBody,
-    '--panel-blur':o.a.panelBlur+'px',
-    '--ctl-blur':o.a.ctlBlur+'px',
-    '--glass-sat':String(o.a.sat),
     '--dur':o.dur,'--dur-med':o.durMed,'--dur-fast':o.durFast,'--ease':o.ease,'--ease-out':o.easeOut,'--ease-in':o.easeIn
   };
 }
@@ -4583,6 +4345,8 @@ struct AppSettings {
     std::wstring site_defaults;             // Site settings global defaults: "perm=ask|perm=block|..." (absent = built-in)
     bool show_toasts = false;
     bool swipe_nav = true;                   // touchpad swipe back/forward navigation in pages (Settings6)
+    std::wstring peek_mod = L"alt";          // Peek link preview modifier: alt | ctrl | shift
+    bool peek_enabled = true;                // Peek link preview on/off (System) and shortcut
     bool containers = false;                 // "Enable containers": tabs can live in separate WebView2 profiles (isolated cookies/storage)
     std::wstring density = L"default";      // default | compact
     std::wstring shortcuts;                 // user key overrides: action=combo|action=combo (empty = defaults)
@@ -4606,32 +4370,48 @@ struct AppSettings {
     std::wstring pinned_exts;              // pipe-separated pinned Chrome ext IDs
     // Appearance (Settings > Appearance). Normal windows use ui_*, incognito windows use inc_*.
     std::wstring theme_mode = L"dark";     // dark | light | system
-    // Default look for new users: the "Midnight" gradient with clear glass, identical for both profiles.
-    std::wstring ui_c1 = L"#0B1020", ui_c2 = L"#1E2B52", ui_accent = L"#7DB7FF", ui_glass = L"clear", ui_anim = L"smooth";
-    std::wstring inc_c1 = L"#0B1020", inc_c2 = L"#1E2B52", inc_accent = L"#7DB7FF", inc_glass = L"clear", inc_anim = L"smooth";
+    // Default look for new users: the solid Midnight background, identical for both profiles.
+    std::wstring ui_c1 = L"#202020", ui_accent = L"#7DB7FF", ui_anim = L"smooth";
+    std::wstring inc_c1 = L"#202020", inc_accent = L"#7DB7FF", inc_anim = L"smooth";
     // Universal background (shared by normal and incognito windows, not per profile).
-    std::wstring wallpaper_mode = L"none";   // none (gradient only) | picture | slideshow
+    std::wstring wallpaper_mode = L"none";   // none (solid background) | picture | slideshow
     std::wstring wallpaper_fit = L"fill";    // fill | fit | stretch | tile | center
-    std::wstring wallpaper_list = L"builtin:aurora|builtin:violet|builtin:ember|builtin:jade|builtin:rose";  // library
-    std::wstring wallpaper_slideshow = L"";  // slideshow folder tokens only (empty = no folder chosen, plain gradient)
+    std::wstring wallpaper_list = L"";  // library
+    std::wstring wallpaper_slideshow = L"";  // slideshow folder tokens only (empty = no folder chosen, plain background)
     std::wstring wallpaper_album = L"";      // chosen slideshow folder name shown in Settings (empty = none)
-    std::wstring wallpaper_cur = L"builtin:aurora";
+    std::wstring wallpaper_cur = L"";
     std::wstring wallpaper_interval = L"1800";
     std::wstring wallpaper_shuffle = L"0";
     std::wstring wallpaper_tints = L"";   // name=#HEX|name=#HEX (tint sampled from each imported image)
     std::wstring wallpaper_last = L"0";   // unix seconds of the last slideshow advance (shared across windows)
+    // Wallpaper theme + page recoloring + see-through (Settings > Appearance > Theme).
+    bool wallpaper_theme = false;          // build the browser colours from the wallpaper's dominant colours
+    bool recolor_pages = false;            // recolor web pages to match the theme
+    std::wstring recolor_exceptions;       // pipe-separated hostnames that keep their own colours
+    bool see_through = false;              // see-through window transparency
+    int see_through_alpha = 215;           // window opacity 120..245 while see-through is on
+    // Keyboard sounds + background music (Settings > Appearance > Sound). Off by default.
+    bool key_sounds = true;                // typewriter key clicks on by default
+    int key_sounds_volume = 60;
+    std::wstring key_sounds_custom;        // optional custom sound file (empty = built-in typewriter SFX)
+    bool bg_music = false;
+    int bg_music_volume = 70;
+    std::wstring bg_music_tracks;          // pipe-separated track paths
+    int bg_music_index = 0;
+    bool bg_music_loop = true;
+    // Little Blake floating link window (little_blake is settings.txt-only for now + remembered window rect).
+    bool little_blake = true;
+    int little_x = 0, little_y = 0, little_w = 0, little_h = 0;
 };
 
-// Default look of a workspace window: the Forest preset in the Dark theme with Clear glass and
-// Smooth motion, in the Dynamic layout with a centered address bar, minimal URL and loading
+// Default look of a workspace window: the Forest colors in the Dark theme with Smooth motion, in the
+// Dynamic layout with a centered address bar, minimal URL and loading
 // progress. A workspace keeps its own profile look, separate from normal and incognito windows.
 static void WsApplyDefaultLook(AppSettings* s) {
     if (!s) return;
     s->theme_mode = L"dark";
     s->ui_c1 = L"#0C140B";
-    s->ui_c2 = L"#23391B";
     s->ui_accent = L"#A3E635";
-    s->ui_glass = L"clear";
     s->ui_anim = L"smooth";
     s->layout = L"dynamic";
     s->centered_addr = true;
@@ -4648,11 +4428,11 @@ struct UiRgb { int r = 0, g = 0, b = 0; };
 struct UiHsl { double h = 0, s = 0, l = 0; };
 struct UiPalette {
     bool dark = true;
-    std::wstring glass = L"solid", anim = L"smooth", profile = L"ui", mode = L"dark";
+    std::wstring anim = L"smooth", profile = L"ui", mode = L"dark";
     UiRgb bg1, bg2, cardBase, hover, active, panel, text, muted, dim, dim2, line;
     UiRgb accent, accent2, accentHi, ink, accentSoft, ok, danger;
     double cardA = 1, hoverA = 1, activeA = 1, lineA = 0.42, barA = 1, bg2A = 1, panelA = 1, blur = 0, sat = 1;
-    std::wstring shadow, dur, durMed, ease, grad, gradBody;
+    std::wstring shadow, dur, durMed, ease;
 };
 
 static double UiRound(double v) { return std::floor(v + 0.5); }
@@ -4793,24 +4573,42 @@ static std::wstring UiRgbaCss(UiRgb c, double a) {
     }
     return L"rgba(" + UiRgbStr(c) + L"," + f + L")";
 }
-static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstring& c1s, const std::wstring& c2s,
-                                  const std::wstring& acs, const std::wstring& glassIn, const std::wstring& animIn,
+// Older builds saved their built-in default colour pairs into settings.txt: the warm Cosmos default
+// (#120D0A / #FFB694), the old lab default midnight navy (#0B1020 / #7DB7FF) and the old incognito
+// violet (#0D0B18 / #B7A6FF). Fold those exact pairs into the current dark-grey default so the
+// browser falls back to dark grey with no wallpaper instead of keeping the old colours.
+static bool UiMigrateLegacyDefaultPair(std::wstring* bg, std::wstring* ac) {
+    if (!bg || !ac) return false;
+    const bool warm = (*bg == L"#120D0A" && *ac == L"#FFB694");
+    const bool navy = (*bg == L"#0B1020" && *ac == L"#7DB7FF");
+    const bool violet = (*bg == L"#0D0B18" && *ac == L"#B7A6FF");
+    if (!warm && !navy && !violet) return false;
+    *bg = L"#202020";
+    *ac = L"#7DB7FF";
+    return true;
+}
+
+static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstring& c1s,
+                                  const std::wstring& acs, const std::wstring& animIn,
                                   bool incognito, bool sysLight) {
-    UiRgb c1{}, c2{}, acRaw{};
-    if (!UiParseColor(c1s, &c1)) UiParseColor(incognito ? L"#0D0B18" : L"#120D0A", &c1);
-    if (!UiParseColor(c2s, &c2)) UiParseColor(incognito ? L"#2B2148" : L"#3A2418", &c2);
-    if (!UiParseColor(acs, &acRaw)) UiParseColor(incognito ? L"#B7A6FF" : L"#FFB694", &acRaw);
+    UiRgb c1{}, acRaw{};
+    if (!UiParseColor(c1s, &c1)) UiParseColor(L"#202020", &c1);
+    if (!UiParseColor(acs, &acRaw)) UiParseColor(L"#7DB7FF", &acRaw);
+    {
+        std::wstring bgHex = UiHex(c1), acHex = UiHex(acRaw);
+        if (UiMigrateLegacyDefaultPair(&bgHex, &acHex)) UiParseColor(bgHex, &c1), UiParseColor(acHex, &acRaw);
+    }
     const UiRgb WHITE{255, 255, 255}, BLACK{0, 0, 0};
     UiPalette o;
     o.profile = incognito ? L"inc" : L"ui";
-    o.glass = (glassIn == L"clear") ? L"clear" : ((glassIn == L"frosted") ? L"frosted" : L"solid");
     o.anim = (animIn == L"fast") ? L"fast" : L"smooth";
-    std::wstring tm = (themeMode == L"light") ? L"light" : ((themeMode == L"system") ? L"system" : L"dark");
-    bool dark = (tm == L"dark") || (tm == L"system" && !sysLight);
+    (void)themeMode; (void)sysLight;
+    bool dark = true;
     o.dark = dark;
     o.mode = dark ? L"dark" : L"light";
-    bool legacy = false;
     if (dark) {
+        UiHsl d1 = UiRgbToHsl(c1);
+        UiRgb c2 = UiHslToRgb(d1.h, std::min(d1.s, 0.62), UiClampD(d1.l + 0.14, 0.05, 0.42));
         o.bg1 = c1;
         o.bg2 = c2;
         o.cardBase = UiMix(c1, c2, 0.50);
@@ -4818,14 +4616,7 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
         o.active = UiMix(c1, c2, 0.82);
         o.panel = UiMix(c1, c2, 0.58);
         bool lightSurf = UiRelLum(o.cardBase) > 0.40;
-        // Shipped Cosmos default keeps the original warm token values (verified look) instead of derived blends.
-        if (UiHex(c1) == L"#120D0A" && UiHex(c2) == L"#3A2418" && UiHex(acRaw) == L"#FFB694") {
-            legacy = true;
-            o.cardBase = UiRgb{37, 30, 27}; o.hover = UiRgb{47, 41, 37}; o.active = UiRgb{58, 51, 47}; o.panel = UiRgb{32, 26, 23};
-            o.text = UiRgb{237, 224, 218}; o.muted = UiRgb{218, 194, 184}; o.dim = UiRgb{162, 140, 131}; o.dim2 = UiRgb{138, 118, 108};
-            o.accent = UiRgb{255, 182, 148}; o.ok = UiRgb{99, 230, 160}; o.danger = UiRgb{255, 180, 171};
-            o.shadow = L"rgba(0,0,0,.48)";
-        } else if (!lightSurf) {
+        if (!lightSurf) {
             UiRgb t0 = UiMix(c2, WHITE, 0.90);
             o.text = UiMix(t0, acRaw, 0.06);
             o.muted = UiMix(o.text, o.cardBase, 0.22);
@@ -4839,17 +4630,15 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
             o.dim2 = UiMix(o.text, o.cardBase, 0.60);
             o.accent = UiEnsureContrast(acRaw, o.cardBase, 4.6, false);
         }
-        o.line = legacy ? UiRgb{84, 67, 60} : UiMix(o.cardBase, o.text, 0.22);
-        if (!legacy) {
-            o.ok = UiRgb{99, 230, 160};
-            o.danger = UiRgb{255, 180, 171};
-            o.shadow = L"rgba(0,0,0,.48)";
-        }
+        o.line = UiMix(o.cardBase, o.text, 0.22);
+        o.ok = UiRgb{99, 230, 160};
+        o.danger = UiRgb{255, 180, 171};
+        o.shadow = L"rgba(0,0,0,.48)";
     } else {
-        UiHsl l1 = UiRgbToHsl(c1), l2 = UiRgbToHsl(c2);
-        double sat1 = std::min(l1.s, 0.55), sat2 = std::min(l2.s, 0.62);
+        UiHsl l1 = UiRgbToHsl(c1);
+        double sat1 = std::min(l1.s, 0.55);
         o.bg1 = UiHslToRgb(l1.h, sat1 * 0.50, 0.955);
-        o.bg2 = UiHslToRgb(l2.h, sat2 * 0.58, 0.885);
+        o.bg2 = UiHslToRgb(l1.h + 6.0, sat1 * 0.58, 0.885);
         UiRgb card = UiMix(WHITE, o.bg2, 0.34);
         o.cardBase = card;
         o.hover = UiMix(card, o.bg2, 0.55);
@@ -4866,27 +4655,16 @@ static UiPalette UiResolvePalette(const std::wstring& themeMode, const std::wstr
         o.shadow = L"rgba(60,30,10,.16)";
     }
     bool surfaceDark = dark ? (UiRelLum(o.cardBase) <= 0.40) : false;
-    if (legacy) {
-        o.accent2 = UiRgb{208, 123, 81}; o.accentHi = o.accent; o.ink = UiRgb{87, 31, 0}; o.accentSoft = UiRgb{247, 221, 211};
+    if (surfaceDark) {
+        UiRgb deep = UiMix(o.accent, UiInkFor(o.accent), 0.34);
+        o.accent2 = UiEnsureContrast(deep, o.cardBase, 3.2, true);
     } else {
-        if (surfaceDark) {
-            UiRgb deep = UiMix(o.accent, UiInkFor(o.accent), 0.34);
-            o.accent2 = UiEnsureContrast(deep, o.cardBase, 3.2, true);
-        } else {
-            o.accent2 = UiEnsureContrast(UiMix(o.accent, BLACK, 0.28), o.cardBase, 5.0, false);
-        }
-        o.accentHi = o.accent;
-        o.ink = UiInkFor(o.accent);
-        o.accentSoft = UiMix(o.accent, o.cardBase, 0.80);
+        o.accent2 = UiEnsureContrast(UiMix(o.accent, BLACK, 0.28), o.cardBase, 5.0, false);
     }
-    double cardA = 1, hoverA = 1, activeA = 1, lineA = 0.42, barA = 1, bg2A = 1, panelA = 1, blur = 0, sat = 1;
-    if (o.glass == L"clear") { cardA = 0.46; hoverA = 0.30; activeA = 0.52; lineA = 0.32; barA = 0.36; bg2A = 0.52; panelA = 0.62; blur = 5; sat = 1.15; }
-    else if (o.glass == L"frosted") { cardA = 0.68; hoverA = 0.56; activeA = 0.80; lineA = 0.36; barA = 0.62; bg2A = 0.74; panelA = 0.80; blur = 22; sat = 1.45; }
-    o.cardA = cardA; o.hoverA = hoverA; o.activeA = activeA; o.lineA = lineA; o.barA = barA; o.bg2A = bg2A; o.panelA = panelA; o.blur = blur; o.sat = sat;
-    UiRgb top = o.bg1, mid = UiMix(o.bg1, o.bg2, 0.42), bot = o.bg2;
-    std::wstring glow = L"rgba(" + UiRgbStr(o.accent) + L",0.10)";
-    o.grad = L"linear-gradient(135deg," + UiHex(top) + L" 0%," + UiHex(mid) + L" 52%," + UiHex(bot) + L" 100%)";
-    o.gradBody = L"radial-gradient(120% 90% at 82% 12%," + glow + L",rgba(0,0,0,0) 58%)," + o.grad;
+    o.accentHi = o.accent;
+    o.ink = UiInkFor(o.accent);
+    o.accentSoft = UiMix(o.accent, o.cardBase, 0.80);
+    o.cardA = 1; o.hoverA = 1; o.activeA = 1; o.lineA = 0.42; o.barA = 1; o.bg2A = 1; o.panelA = 1; o.blur = 0; o.sat = 1;
     o.dur = (o.anim == L"fast") ? L".08s" : L".26s";
     o.durMed = (o.anim == L"fast") ? L".06s" : L".16s";
     o.ease = (o.anim == L"fast") ? L"cubic-bezier(.25,.8,.25,1)" : L"cubic-bezier(.16,.84,.30,1)";
@@ -5461,6 +5239,7 @@ struct Tab {
     bool is_newtab = true;
     bool is_settings = false;
     bool is_extensions = false;
+    bool is_little = false;                // page owned by the Little Blake floating window
     bool loading = false;
     bool can_back = false;
     bool can_forward = false;
@@ -5483,7 +5262,7 @@ struct Tab {
     std::vector<std::pair<std::wstring, std::wstring>> ext_scripts; // file -> WebView2 script id
     ICoreWebView2Controller* controller = nullptr;
     ICoreWebView2* webview = nullptr;
-    EventRegistrationToken t_nav{}, t_done{}, t_title{}, t_hist{}, t_src{}, t_newwin{}, t_res{}, t_msg{}, t_key{}, t_dl{}, t_close{}, t_audio{}, t_muted{}, t_fs{}, t_zoom{}, t_perm{};
+    EventRegistrationToken t_nav{}, t_done{}, t_title{}, t_hist{}, t_src{}, t_newwin{}, t_res{}, t_msg{}, t_key{}, t_dl{}, t_close{}, t_audio{}, t_muted{}, t_fs{}, t_panefocus{}, t_zoom{}, t_perm{};
     std::wstring tab_site;      // registrable domain of the top-level page (Shields site key)
     std::string tab_cosmetic;   // JSON of per-URL cosmetic resources for the current navigation
     std::wstring fp_script_id;  // document-created script applying this site's fingerprinting flags
@@ -5491,7 +5270,15 @@ struct Tab {
     int fp_gen = 0;             // bumped per registration so late script-added callbacks can be discarded
     long long tab_blocked = 0;  // items blocked on this page (resets on navigation/reload)
     unsigned long long wall_m_gen = 0; // last window-box wallpaper-metrics generation pushed to this page
+    std::wstring recolor_applied;      // last page-recolor script sent to this tab (skip identical resends)
+    std::wstring t_peekmod;            // Peek: document-created script id that sets window.__lbPeekMod
+    std::wstring peek_mod_script_js;   // body currently registered (or being registered) for the Peek modifier; empty = none
+    std::wstring peek_mod_applied;     // last Peek modifier pushed to the live document (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
+};
+
+struct LittleSavedItem {
+    std::wstring url, title, date;
 };
 
 struct DownloadItem {
@@ -5849,6 +5636,148 @@ struct SettingsFileLock {
     SettingsFileLock& operator=(const SettingsFileLock&) = delete;
 };
 
+// Cross-process lock around read-modify-write of little_saved.txt (Little Blake saved links).
+const wchar_t kLittleSavedMutexName[] = L"Local\\Blake.LittleSavedFile.v1";
+struct LittleSavedLock {
+    HANDLE h = nullptr;
+    bool owned = false;
+    LittleSavedLock() {
+        h = CreateMutexW(nullptr, FALSE, kLittleSavedMutexName);
+        if (h) {
+            DWORD w = WaitForSingleObject(h, 10000);
+            owned = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
+    }
+    ~LittleSavedLock() {
+        if (h) {
+            if (owned) ReleaseMutex(h);
+            CloseHandle(h);
+        }
+    }
+    bool ok() const { return owned; }
+    LittleSavedLock(const LittleSavedLock&) = delete;
+    LittleSavedLock& operator=(const LittleSavedLock&) = delete;
+};
+
+static std::wstring LittleToday() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[24] = {};
+    swprintf(buf, 24, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+// Tolerant JSONL reader: returns the string value of a top-level field on one object line.
+static bool LittleJsonField(const std::wstring& line, const wchar_t* key, std::wstring& out) {
+    const size_t klen = wcslen(key);
+    size_t pos = 0;
+    while (pos < line.size()) {
+        size_t q = line.find(L'"', pos);
+        if (q == std::wstring::npos) return false;
+        size_t e = q + 1;
+        std::wstring name;
+        bool closed = false;
+        while (e < line.size()) {
+            wchar_t ch = line[e++];
+            if (ch == L'\\' && e < line.size()) { name.push_back(line[e++]); continue; }
+            if (ch == L'"') { closed = true; break; }
+            name.push_back(ch);
+        }
+        if (!closed) return false;
+        if (name != key) { pos = e; continue; }
+        size_t c = e;
+        while (c < line.size() && (line[c] == L' ' || line[c] == L'\t')) ++c;
+        if (c >= line.size() || line[c] != L':') { pos = e; continue; }
+        ++c;
+        while (c < line.size() && (line[c] == L' ' || line[c] == L'\t')) ++c;
+        if (c >= line.size() || line[c] != L'"') return false;
+        ++c;
+        std::wstring val;
+        while (c < line.size()) {
+            wchar_t ch = line[c++];
+            if (ch == L'"') { out = val; return true; }
+            if (ch != L'\\') { val.push_back(ch); continue; }
+            if (c >= line.size()) break;
+            wchar_t esc = line[c++];
+            switch (esc) {
+                case L'"': val.push_back(L'"'); break;
+                case L'\\': val.push_back(L'\\'); break;
+                case L'/': val.push_back(L'/'); break;
+                case L'b': val.push_back(L'\b'); break;
+                case L'f': val.push_back(L'\f'); break;
+                case L'n': val.push_back(L'\n'); break;
+                case L'r': val.push_back(L'\r'); break;
+                case L't': val.push_back(L'\t'); break;
+                case L'u': {
+                    if (c + 4 <= line.size()) {
+                        wchar_t hex[5] = {line[c], line[c + 1], line[c + 2], line[c + 3], 0};
+                        wchar_t* endp = nullptr;
+                        unsigned long cp = wcstoul(hex, &endp, 16);
+                        if (endp && *endp == 0) { val.push_back((wchar_t)cp); c += 4; break; }
+                    }
+                    break;
+                }
+                default: val.push_back(esc); break;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+static std::string LittleJsonLine(const LittleSavedItem& it) {
+    std::string u = lb::WideToUtf8(JsonEscape(it.url));
+    std::string t = lb::WideToUtf8(JsonEscape(it.title));
+    std::string d = lb::WideToUtf8(JsonEscape(it.date));
+    return "{\"url\":\"" + u + "\",\"title\":\"" + t + "\",\"date\":\"" + d + "\"}";
+}
+
+static std::vector<LittleSavedItem> ReadLittleSavedFile(const std::wstring& path) {
+    std::vector<LittleSavedItem> items;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return items;
+    if (fad.nFileSizeHigh != 0 || fad.nFileSizeLow > 2u * 1024u * 1024u) return items; // ignore > 2 MB
+    std::string raw;
+    if (!lb::ReadFileUtf8(path, &raw)) return items;
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) raw.erase(0, 3);
+    std::wstring text = lb::Utf8ToWide(raw);
+    std::set<std::wstring> seen;
+    size_t pos = 0;
+    while (pos < text.size() && items.size() < 500) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
+        if (line.empty()) continue;
+        LittleSavedItem it;
+        if (!LittleJsonField(line, L"url", it.url)) continue;
+        it.url = Trim(it.url);
+        if (it.url.size() > kLittleUrlMax || !IsHttpUrlText(it.url)) continue;
+        LittleJsonField(line, L"title", it.title);
+        LittleJsonField(line, L"date", it.date);
+        it.title = Trim(it.title);
+        it.date = Trim(it.date);
+        if (it.title.size() > 1024) it.title.resize(1024);
+        if (it.date.size() > 32) it.date.resize(32);
+        std::wstring key = WsUrlKey(it.url);
+        if (key.empty() || seen.count(key)) continue;
+        seen.insert(key);
+        items.push_back(std::move(it));
+    }
+    return items;
+}
+
+static bool WriteLittleSavedFile(const std::wstring& path, const std::vector<LittleSavedItem>& items) {
+    std::string out;
+    size_t n = 0;
+    for (const auto& it : items) {
+        if (n >= 500) break;
+        out += LittleJsonLine(it);
+        out += "\n";
+        ++n;
+    }
+    return lb::WriteFileUtf8Atomic(path, out);
+}
+
 // Reads workspaces.txt in file order. Duplicate workspaces (same id) collapse to the first entry;
 // tabs of one workspace that share a canonical URL key collapse to one record (the preferred URL
 // variant and any non-empty title are kept). Tabs of unknown workspaces or non-http(s) URLs are
@@ -6033,9 +5962,12 @@ public:
     bool menu_visible_ = false;
     bool submenu_visible_ = false;
     bool minimized_ = false;
+    bool restore_focus_pending_ = false;   // hand keyboard focus back to the page after returning from minimize
+    int restore_focus_tries_ = 0;          // retries done by kTimerRestoreFocus
     bool menu_pending_show_ = false;
     bool submenu_pending_show_ = false;
     bool tabctx_mode_ = false;
+    std::wstring tabctx_key_ = L"tabctx";   // "tabctx" (tab menu) or "pane" (pane footer menu)
     bool extpop_mode_ = false;
     bool dlpop_mode_ = false;
     bool sitepop_mode_ = false;
@@ -6108,6 +6040,83 @@ public:
     int extview_logical_w_ = 360;
     int extview_logical_h_ = 380;
     ULONGLONG last_extview_hide_tick_ = 0;
+
+    // Peek link preview: modifier+click on a link in a page (lbi::kPeekJs posts "peekopen <url> <x> <y>")
+    // opens a card WebView (id -15) over the owner pane, a dim overlay only over that pane's page rect
+    // and a small bar WebView (id -16) right above the card. One Peek at a time; the card lives in the
+    // owner tab's WebView2 profile/container.
+    enum PeekState { PeekClosed = 0, PeekLoading, PeekOpen, PeekFailed };
+    PeekState peek_state_ = PeekClosed;
+    int peek_owner_tab_ = 0;
+    std::wstring peek_url_, peek_title_, peek_last_error_, peek_container_;
+    HWND peek_hwnd_ = nullptr, peek_bar_hwnd_ = nullptr, peek_dim_hwnd_ = nullptr, peek_pix_hwnd_ = nullptr;
+    bool peek_backdrop_ok_ = false;               // blurred page capture active on the dim overlay
+    std::vector<unsigned char> peek_backdrop_bgra_; // top-down 32-bit BGRX blurred+tinted page capture
+    ICoreWebView2Controller* peek_controller_ = nullptr;
+    ICoreWebView2Controller* peek_bar_controller_ = nullptr;
+    ICoreWebView2* peek_webview_ = nullptr;
+    ICoreWebView2* peek_bar_webview_ = nullptr;
+    EventRegistrationToken peek_tok_msg_{}, peek_tok_key_{}, peek_tok_done_{}, peek_tok_title_{}, peek_tok_newwin_{}, peek_tok_close_{}, peek_tok_hist_{};
+    EventRegistrationToken peek_tok_bar_msg_{}, peek_tok_bar_key_{}, peek_tok_bar_done_{};
+    std::wstring peek_mod_token_;                 // document-created script id for the preview's __lbPeekMod prelude
+    std::wstring peek_mod_script_js_;             // body of the preview script above (or being registered); empty = none
+    bool peek_created_ = false, peek_ready_ = false, peek_bar_created_ = false, peek_bar_ready_ = false, peek_direct_nav_ = false;
+    bool peek_bar_doc_ready_ = false;              // bar page posted peekbarready (safe to push theme/state)
+    bool peek_anim_active_ = false;                // pixel dissolve-in (show) / dissolve-out (close) running
+    bool peek_anim_closing_ = false;               // dissolve-out phase: close for real when it finishes
+    bool peek_close_restore_focus_ = false;        // focus hand-back requested by the animated close
+    bool peek_fresh_nav_ = false;                  // first page of a fresh preview load is still to complete
+    bool peek_hist_reset_pending_ = false;         // dropping the old about:blank history entry; Back/Forward stay off until done
+    int peek_anim_step_ = 0;
+    int peek_anim_frames_ = 12;
+    int peek_dim_alpha_ = 110;                     // current dim overlay alpha
+    int peek_dim_applied_ = 110;                   // last alpha applied to the dim overlay
+    RECT peek_pix_rc_{};                           // pixel dissolve overlay covers bar + card
+    RECT peek_owner_rc_{};                        // owner pane page rect in physical px (captured in Layout)
+    bool peek_owner_rc_valid_ = false;
+    int peek_w_css_ = 860, peek_h_css_ = 600;
+    ULONGLONG peek_last_open_tick_ = 0;
+    std::wstring last_peek_bar_json_, last_peek_theme_json_, peek_pending_nav_;
+    std::wstring peek_bar_path_, peek_bar_url_;
+    RECT peek_last_card_rc_{}, peek_last_bar_rc_{}, peek_last_dim_rc_{};   // last geometry applied by PositionPeek
+    bool peek_has_geom_ = false;
+
+    // Command bar (Ctrl+K): own popup WebView (id -14) rendering ui::kCmdBarHtml. Floats centred over
+    // the top of this window; the page ranks tabs/spaces/actions and posts back "cmdbarrun <id>".
+    std::wstring cmdbar_path_, cmdbar_url_;
+    HWND cmdbar_hwnd_ = nullptr;
+    ICoreWebView2Controller* cmdbar_controller_ = nullptr;
+    ICoreWebView2* cmdbar_webview_ = nullptr;
+    EventRegistrationToken cmdbar_tok_msg_{}, cmdbar_tok_key_{}, cmdbar_tok_done_{};
+    bool cmdbar_created_ = false, cmdbar_ready_ = false, cmdbar_open_ = false, cmdbar_want_open_ = false;
+    bool cmdbar_recent_loaded_ = false;
+    std::wstring last_cmdbar_state_json_, last_cmdbar_theme_json_;
+    std::vector<std::wstring> cmdbar_recent_;   // full ids (tab:/space:/act:), most recent first, cap 60
+    std::vector<int> cmdbar_tab_recent_;        // tab ids used this session, most recent first, cap 30 (never persisted)
+
+    // --- Little Blake floating link window (class kLittleClass, bar id kLittleBarCtlId, page tab in little_tab_) ---
+    bool little_only_ = false;                      // process started as --little host (main window hidden until "Open in space")
+    bool main_shell_started_ = false;               // main shell (UI controller, tabs, registration) has been started
+    bool ui_registered_ = false;                    // this process registered its UI window class / bg watcher
+    bool cloud_inited_ = false;                     // InitCloud already ran
+    bool little_enabled_ = true;                    // settings_.little_blake (relay target accepts links)
+    HWND little_hwnd_ = nullptr;
+    HWND little_bar_hwnd_ = nullptr;
+    ICoreWebView2Controller* little_bar_controller_ = nullptr;
+    ICoreWebView2* little_bar_webview_ = nullptr;
+    EventRegistrationToken little_tok_msg_{}, little_tok_nav_{};
+    bool little_bar_created_ = false, little_bar_ready_ = false, little_bar_reloaded_ = false;
+    std::vector<HWND> little_children_before_bar_;
+    std::wstring little_bar_path_, little_bar_url_, last_little_bar_json_, last_little_theme_json_, last_little_saved_json_;
+    bool little_active_ = false;                    // window currently shown / accepting links
+    bool little_created_ = false;
+    std::wstring little_current_url_;
+    std::deque<std::wstring> little_queue_;         // pending links, oldest first, cap kLittleQueueCap
+    int little_tab_ = 0;                            // tab id of the page shown in the Little window (0 = none)
+    std::unique_ptr<Tab> little_page_;              // Little window's own page tab (moved into tabs_ by Open in space)
+    bool little_saved_open_ = false;
+    std::wstring little_saved_path_;
+    int little_bar_css_h_ = kLittleBarCssBase;      // bar height requested by the page (CSS px)
 
     // vertical tab sidebar (owned WS_POPUP floating over live page, lazy-created only in Vertical layout)
     HWND sidebar_hwnd_ = nullptr;
@@ -6256,19 +6265,6 @@ public:
     std::wstring restore_path_;
     std::wstring restore_url_;
     int sidebar_w_ = 0;
-    // Glass-over-the-page backdrop for the sidebar: when the expanded panel floats over the content
-    // page (hover-revealed sidebar, or the auto-expand rail opening over the page) the host snapshots
-    // the page area behind it and the sidebar page paints that picture under its glass card instead
-    // of the wallpaper slice. Docked beside the page the snapshot is empty and the wallpaper stays.
-    std::wstring sidebar_backdrop_url_;      // data: URL of the last page snapshot (empty = none)
-    std::wstring last_sidebar_backdrop_msg_; // last lb-backdrop message posted to the sidebar page
-    bool sidebar_backdrop_is_page_ = false;  // snapshot is a full capture of the active page WebView (anchored to its bounds)
-    bool sidebar_backdrop_fixed_ = false;    // width-animation snapshot: keep the pre-captured page strip anchored at its screen rect
-    RECT sidebar_backdrop_fixed_scr_{};      // screen rect of that pre-captured strip
-    unsigned sidebar_backdrop_gen_ = 0;      // generation of the async page capture, so late results are dropped
-    int sidebar_backdrop_tab_ = 0;           // tab id the snapshot depicts (it is dropped as soon as another tab is active)
-    bool sidebar_over_page_ = false;         // the shown panel currently overlaps the content page (a page snapshot belongs under it)
-    int sidebar_backdrop_attempts_ = 0;      // retries used for the current refresh (a just-resumed tab may need a moment before it can be captured)
     RECT last_sidebar_win_rc_{};
     RECT last_sidebar_ctl_rc_{};
     bool has_last_sidebar_ctl_rc_ = false;
@@ -6300,6 +6296,9 @@ public:
     // frameless mode hover state
     bool edge_top_revealed_ = false;
     bool edge_side_revealed_ = false;
+    // Global hotkeys while inactive/minimized (WM_HOTKEY): which default actions are registered.
+    bool hotkeys_registered_ = false;
+    unsigned __int64 hotkey_used_mask_ = 0;
     bool dl_peek_active_ = false;
     bool addr_focused_ = false;
     // Tick (GetTickCount64) of the last FocusAddressUi() request, 0 when none is waiting. In frameless
@@ -6356,6 +6355,7 @@ public:
     bool ui_raise_pending_ = false;
     bool ui_region_on_ = false;
     RECT ui_region_rc_{};
+    std::vector<RECT> ui_region_rcs_;   // every hole cut out of the chrome layer (one per pane)
     int ui_region_rad_ = 0;
     std::wstring last_hole_sig_;
     void FindUiChildHwnd();
@@ -6372,10 +6372,83 @@ public:
     std::vector<std::unique_ptr<Tab>> tabs_;
     std::vector<TabGroup> groups_;
     int active_id_ = 0;
-    int split_other_id_ = 0;
-    float split_ratio_ = 0.5f;
-    bool split_dragging_ = false;
-    RECT split_div_rc_{};
+    // Split View: up to 4 panes in one layout tree, each showing one tab. The focused pane's tab
+    // is active_id_. panes_/split_dividers_/split_hole_rcs_ cache the client-pixel geometry that
+    // Layout() computes from the tree (panes_ is in tree order; hole = the page rectangle).
+    lbsplit::Layout split_layout_;
+    int split_focus_ = 0;                 // pane that last had focus (tab id)
+    struct PaneGeom { int tab = 0; lbsplit::Rect hole{}; lbsplit::Rect cell{}; };
+    std::vector<PaneGeom> panes_;
+    std::vector<lbsplit::Divider> split_dividers_;
+    std::vector<RECT> split_hole_rcs_;
+    int split_div_node_ = -1;             // divider being dragged (node index in the layout tree)
+    bool split_div_horiz_ = true;         // that divider splits horizontally (vertical bar -> SIZEWE)
+    bool split_div_drag_ = false;
+    bool split_drop_consumed_ = false;    // the tab that just finished dragging became a pane
+    int split_drag_tab_ = 0;              // tab id carried by a running tab drag (0 = unknown)
+    int split_drop_target_ = 0;           // pane under the drag, and the edge it would split at
+    int split_drop_edge_ = -1;
+    bool split_reflowed_ = false;         // 4 columns/rows displayed as a 2x2 grid (display only)
+    // Pane-handle drag (moves a pane or drops it out of the split).
+    int split_pane_drag_tab_ = 0;
+    int split_pane_drag_target_ = 0;
+    int split_pane_drag_edge_ = -1;
+    HWND split_preview_hwnd_ = nullptr;   // layered drop preview (tab drag and pane drag)
+    RECT split_preview_rc_{};
+    bool split_preview_on_ = false;
+    bool split_drag_from_pane_ = false;   // the running drag came from a pane handle, not the tab strip
+    std::wstring split_saved_sig_;        // last split tree written to split_restore.txt
+    void SplitEnsure();
+    bool SplitOn() const;
+    bool SplitHasTab(int id) const;
+    int SplitOtherId() const;
+    bool SplitAddPane(int newTab, int targetTab, int edge);
+    void SplitRemovePane(int id);
+    void SplitFocusPane(int id, bool focus_content);
+    void SplitApplyPreset(int preset);
+    std::wstring PanesJson() const;
+    std::wstring DividersJson() const;
+    void SplitDividerDragTo(int screenX, int screenY);
+    void SplitSaveState();
+    void SplitTryRestore();
+    std::wstring SplitRestorePath() const;
+    void SplitUpdateDropPreview(int sx, int sy);
+    void SplitHideDropPreview();
+    void SplitDropTabOnPane(int tabId, int targetTab, int edge, bool from_pane_drag);
+    int SplitHitPane(POINT pt_client) const;
+    int SplitEdgeAt(int paneIndex, POINT pt_client) const;
+    std::vector<RECT> SplitHoleRectsForRegion() const;
+    // Keyboard sounds + background music (audio.log records device/track failures).
+    lbaudio::KeySoundPlayer key_sounds_;
+    lbaudio::MusicPlayer music_;
+    bool key_sounds_failed_logged_ = false;
+    bool music_paused_by_watcher_ = false;  // true only when the media watcher paused the music
+    // Wallpaper-derived theme store: one palette per current wallpaper, built on a worker thread
+    // (one job at a time; rapid wallpaper/slideshow changes coalesce to the newest picture).
+    lbtheme::Palette theme_pal_;
+    std::wstring theme_token_;              // wallpaper token theme_pal_ was built for
+    bool theme_pal_ready_ = false;
+    bool theme_job_running_ = false;
+    std::wstring theme_job_token_;
+    unsigned theme_job_gen_ = 0;
+    std::wstring theme_pub_key_;            // palette + flags last pushed to pages (avoid repeat broadcasts)
+    void RequestThemePalette();
+    void OnThemePaletteJob(unsigned gen, void* job);
+    void ApplyThemePaletteChange();
+    std::wstring ThemeSettingsJson() const;
+    void ApplySeeThrough();
+    bool ThemeActive() const;
+    void SyncPageRecolor();
+    void SyncPageRecolorTab(Tab* t);
+    bool IsRecolorException(const std::wstring& url) const;
+    void LogAudio(const std::string& line) const;
+    void RefreshKeySounds();
+    void RefreshMusic(bool restart);
+    void OnKeyPing();
+    void UpdateMusicDuck();
+    void OnMusicWatchTimer();
+    bool AnyTabPlayingAudio() const;
+    std::vector<std::wstring> MusicTracks() const;
     int next_group_id_ = 1;
     std::vector<std::wstring> muted_sites_;
     int next_id_ = 1;
@@ -6611,7 +6684,7 @@ public:
     void MarkDownloadDone(DownloadItem& d);
     void OnMemDelayTimer();
     void OnIdleMemTimer();
-    void ShowToastPopup(const std::wstring& text);
+    void ShowToastPopup(const std::wstring& text, bool force = false);
     void HideToastPopup();
     void BeginToastHide();
     void OnToastAnimTimer();
@@ -6636,11 +6709,6 @@ public:
     void ClearSiteData(const std::wstring& site);
     void PositionSidebarPopup();
     void HideSidebarPopupNow();
-    void ClearSidebarBackdrop();
-    void ScheduleSidebarBackdropRefresh(int delay_ms);
-    void ArmSidebarBackdropRetry();
-    void CaptureSidebarBackdropFromPage();
-    void OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url);
     void RevealSidebar();
     void OnSidebarController(HRESULT hr, ICoreWebView2Controller* c);
     bool WinCtlShouldShow() const;
@@ -6667,6 +6735,7 @@ public:
     void HideMenu();
     void ShowSubmenuPopup(const std::wstring& key, int row_y_css);
     void ShowTabContextMenu(int tab_id, int screen_x, int screen_y);
+    void ShowPaneMenu(int tab_id, int screen_x, int screen_y);
     void ShowExtensionsPopup();
     void ToggleExtensionsPopup();
     void OpenExtPopupWindow(const std::wstring& id, const std::wstring& rel_path);
@@ -6674,6 +6743,75 @@ public:
     void PositionExtPopup();
     void MeasureExtPopupSize();
     void OnExtPopupController(HRESULT hr, ICoreWebView2Controller* c);
+    // Peek link preview (card -15, bar -16, dim overlay; see kPeekClass / PeekWndProc).
+    void OpenPeek(int ownerTab, const std::wstring& url, int x, int y);
+    void ClosePeek(bool restoreFocus, bool unloadContent = true);
+    void ClosePeekAnimated(bool restoreFocus);
+    void PaintPeekDissolve(int step, int frames, bool closing);
+    void PeekExpand();
+    void PeekRetry();
+    void PeekNavigate(const std::wstring& url);
+    HRESULT CreatePeekCardController();
+    void ShowPeekWindows();
+    void OnPeekController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnPeekMessage(const std::wstring& msg);
+    void OnPeekBarMessage(const std::wstring& msg);
+    void OnPeekNavDone(ICoreWebView2NavigationCompletedEventArgs* args, ICoreWebView2* sender);
+    void OnPeekTitle(ICoreWebView2* sender);
+    void PushPeekBarState();
+    void PushPeekTheme();
+    void PositionPeek();
+    bool PeekOwnerRect(int tabId, RECT& out) const;
+    void SyncPeekMod();
+    void RefreshPeekModScript(Tab* t);
+    bool RefreshPeekPreviewModScript();
+    void OnPeekModScriptAdded(int tab_id, const std::wstring& js, LPCWSTR id);
+    void OnPeekCardScriptsReady();
+    // Command bar (Ctrl+K): popup WebView -14 rendering ui::kCmdBarHtml (see kCmdBarClass / CmdBarWndProc).
+    void OpenCmdBar();
+    void HideCmdBar(bool restoreFocus);
+    void PositionCmdBar();
+    void OnCmdBarController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnCmdBarMessage(const std::wstring& msg);
+    void OnCmdBarNavDone();
+    void PushCmdBarTheme();
+    void PushCmdBarState(bool force = false);
+    std::wstring BuildCmdBarStateJson();
+    void RunCmdBarAction(const std::wstring& id);
+    void RecordCmdBarUse(const std::wstring& id);
+    void LoadCmdBarRecents();
+    void SaveCmdBarRecents();
+    // Little Blake floating link window: bar controller (-17) + one page controller (little_tab_).
+    void OnLittleLink(const std::wstring& raw);
+    void EnsureLittleWindow_();
+    void EnsureLittleBarController_();
+    void StartLittleHostFromEnv_();
+    void CreateLittlePageController_(const std::wstring& url);
+    void LoadLittleCurrent_();
+    void PromoteNextLittle_();
+    void CloseLittle_();
+    void DestroyLittleWindow_(bool exit_if_only);
+    void CloseLittleForShutdown_();
+    void OnLittleOpenSpace_();
+    void OnLittleBarController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnLittleBarMessage(const std::wstring& msg);
+    void OnLittleBarNavDone();
+    void OnLittleReadyTimer_();
+    void PushLittleTheme();
+    void UpdateLittleBar_(bool force = false);
+    void PushLittleSaved_(bool force = false);
+    void LayoutLittle();
+    void RaiseLittleBar_();
+    void PlaceLittleWindow_();
+    void PersistLittleRect_();
+    void RevealMainWindow_();
+    void StartMainShellFromEnv_();
+    void SaveLittleCurrent_();
+    void OpenLittleSaved_(int idx);
+    void RemoveLittleSaved_(int idx);
+    void SetLittleBarHeight_(int css_h);
+    std::wstring LittleSavedJson_() const;
     bool IsChromeExtPinned(const std::wstring& id) const;
     void SetChromeExtPinned(const std::wstring& id, bool pin);
     void ToggleChromeExtPin(const std::wstring& id);
@@ -6911,6 +7049,7 @@ public:
     // tabs
     Tab* FindTab(int id) {
         for (auto& t : tabs_) if (t->id == id) return t.get();
+        if (little_tab_ && id == little_tab_ && little_page_) return little_page_.get();
         return nullptr;
     }
     Tab* ActiveTab() { return FindTab(active_id_); }
@@ -6928,6 +7067,8 @@ public:
     void StepZoom(int direction);         // delegates to zoom_mgr_.StepZoom
     void Layout();
     void FocusActiveContent();
+    void RestoreFocusAfterMinimize();
+    void HandoffFocusAfterRestore();
     void FocusAddressUi();
     void OpenFloatingSearch();
     void CloseFloatingSearch(bool focus_content);
@@ -6961,15 +7102,19 @@ public:
     void OnWebResource(int id, ICoreWebView2WebResourceRequestedEventArgs* args);
     void OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args);
     void OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args);
+    bool RunShortcutAction(const std::wstring& act);
+    bool HandleGlobalHotkey(int id);
+    void RefreshGlobalHotkeys(bool enable);
     void OnTabAudioChanged(int id);
     void OnTabMutedChanged(int id);
     void OnTabFullScreenChanged(int id);
+    void OnPaneGotFocus(int id);
     void OnUiMessage(const std::wstring& msg);
     void OnTabMessage(int id, const std::wstring& msg);
     void UpdateNavState(Tab* t, ICoreWebView2* wv);
     void BlockRequest(ICoreWebView2WebResourceRequestedEventArgs* args);
     void CreateUiController();
-    void CreateTabController(int id);
+    void CreateTabController(int id, HWND parent = nullptr);
 };
 
 // ---------------------------------------------------------------------------
@@ -6982,8 +7127,13 @@ int ZoomManager::GetZoom() const { return current_zoom_pct_; }
 void ZoomManager::SetZoom(int pct) {
     current_zoom_pct_ = std::max(kZoomMin, std::min(kZoomMax, pct));
 
-    // Apply to all tabs immediately.
+    // Apply to all tabs immediately. Internal pages (New Tab, Settings, Extensions) are browser
+    // UI and must always stay at 100%: page zoom never applies to them.
     for (auto& t : app->tabs_) {
+        if (t->is_newtab || t->is_settings || t->is_extensions) {
+            if (t->controller) t->controller->put_ZoomFactor(1.0);
+            continue;
+        }
         ApplyToController(t->controller, current_zoom_pct_);
     }
     app->ScheduleState();
@@ -7020,6 +7170,15 @@ void ZoomManager::ApplyToController(ICoreWebView2Controller* c, int pct) {
 
 void ZoomManager::SyncFromNative(ICoreWebView2Controller* c) {
     if (!c) return;
+    for (auto& t : app->tabs_) {
+        if (t->controller == c) {
+            if (t->is_newtab || t->is_settings || t->is_extensions) {
+                c->put_ZoomFactor(1.0);
+                return;
+            }
+            break;
+        }
+    }
     double factor = 1.0;
     if (FAILED(c->get_ZoomFactor(&factor))) return;
     int pct = static_cast<int>(std::round(factor * 100.0));
@@ -7152,6 +7311,10 @@ struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompleted
         else if (id == -10) app->OnPermController(hr, c);
         else if (id == -11) app->OnCloseController(hr, c);
         else if (id == -12) app->OnRestoreController(hr, c);
+        else if (id == -15) app->OnPeekController(hr, c);
+        else if (id == -16) app->OnPeekBarController(hr, c);
+        else if (id == -14) app->OnCmdBarController(hr, c);
+        else if (id == -17) app->OnLittleBarController(hr, c);
         else app->OnTabController(id, hr, c);
         return S_OK;
     }
@@ -7244,6 +7407,8 @@ struct WindowCloseCb : ComBase<ICoreWebView2WindowCloseRequestedEventHandler> {
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, IUnknown*) override {
         if (!app || app->shutting_down_) return S_OK;
         if (id == -4) app->HideExtPopup();
+        else if (id == -15) app->ClosePeek(true);
+        else if (app->little_tab_ && id == app->little_tab_) app->CloseLittle_(); // window.close() in Little closes Little
         else app->CloseTab(id);
         return S_OK;
     }
@@ -7277,39 +7442,6 @@ struct EvalCb : ComBase<ICoreWebView2ExecuteScriptCompletedHandler> {
     EvalCb(App* a, int i, const wchar_t* k) : app(a), id(i), kind(k) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, LPCWSTR result) override {
         if (app && !app->shutting_down_) app->OnScriptResult(id, kind, hr, result);
-        return S_OK;
-    }
-};
-static std::wstring UiBase64(const unsigned char* data, size_t len);
-// Result of ICoreWebView2::CapturePreview (active page WebView -> JPEG stream -> data: URL). Used to
-// refresh the sidebar's glass-over-page snapshot while the panel covers the page it depicts.
-struct BackdropCaptureCb : ComBase<ICoreWebView2CapturePreviewCompletedHandler> {
-    App* app;
-    unsigned gen;
-    IStream* stream;
-    BackdropCaptureCb(App* a, unsigned g, IStream* s) : app(a), gen(g), stream(s) {
-        if (stream) stream->AddRef();
-    }
-    ~BackdropCaptureCb() {
-        if (stream) stream->Release();
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr) override {
-        std::wstring url;
-        if (SUCCEEDED(hr) && stream) {
-            STATSTG st{};
-            if (SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 &&
-                st.cbSize.QuadPart <= (16u << 20)) {
-                std::string bytes((size_t)st.cbSize.QuadPart, '\0');
-                LARGE_INTEGER zero{};
-                ULONG got = 0;
-                if (SUCCEEDED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)) &&
-                    SUCCEEDED(stream->Read(&bytes[0], (ULONG)bytes.size(), &got)) && got > 0) {
-                    url = L"data:image/jpeg;base64," +
-                          UiBase64(reinterpret_cast<const unsigned char*>(bytes.data()), (size_t)got);
-                }
-            }
-        }
-        if (app && !app->shutting_down_) app->OnSidebarBackdropCaptured(gen, url);
         return S_OK;
     }
 };
@@ -7366,6 +7498,17 @@ struct FpScriptCb : ComBase<ICoreWebView2AddScriptToExecuteOnDocumentCreatedComp
     FpScriptCb(App* a, int t, int g) : app(a), tab_id(t), gen(g) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, LPCWSTR id) override {
         if (SUCCEEDED(hr) && id && app && !app->shutting_down_) app->OnFpScriptAdded(tab_id, gen, id);
+        return S_OK;
+    }
+};
+// Script id returned for the Peek modifier prelude (window.__lbPeekMod). tab_id > 0: a tab; -15: the Peek preview.
+struct PeekModScriptCb : ComBase<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler> {
+    App* app;
+    int tab_id;
+    std::wstring js;
+    PeekModScriptCb(App* a, int t, const std::wstring& j) : app(a), tab_id(t), js(j) {}
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, LPCWSTR id) override {
+        if (SUCCEEDED(hr) && id && app && !app->shutting_down_) app->OnPeekModScriptAdded(tab_id, js, id);
         return S_OK;
     }
 };
@@ -7462,6 +7605,17 @@ struct FullScreenCb : ComBase<ICoreWebView2ContainsFullScreenElementChangedEvent
     FullScreenCb(App* a, int tid) : app(a), id(tid) {}
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, IUnknown*) override {
         if (app && !app->shutting_down_) app->OnTabFullScreenChanged(id);
+        return S_OK;
+    }
+};
+
+// Focus moved into a page: with Split View the pane that was clicked becomes the focused pane.
+struct PaneFocusCb : ComBase<ICoreWebView2FocusChangedEventHandler> {
+    App* app;
+    int id;
+    PaneFocusCb(App* a, int tid) : app(a), id(tid) {}
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2Controller*, IUnknown*) override {
+        if (app && !app->shutting_down_) app->OnPaneGotFocus(id);
         return S_OK;
     }
 };
@@ -8515,6 +8669,8 @@ void App::OnPermissionRequested(int id, ICoreWebView2PermissionRequestedEventArg
     }
     // Sound never shows Blake's prompt; if its default was edited to "ask", leave it to the engine.
     if (pid == L"autoplay") return;
+    // Little Blake never prompts for page permissions (no permission UI there): deny.
+    { Tab* lpt = FindTab(id); if (lpt && lpt->is_little) { args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY); return; } }
     // "Allow this time": remembered while this tab stays on this site (survives refresh, ends when
     // the tab moves to another host or closes).
     if (id > 0) {
@@ -8636,7 +8792,7 @@ static const wchar_t kPermBlurOffJs[] = LR"LBJS((function(){
 // closed shadow root appended to the page (one script injection), removed as soon as the dialog is
 // answered or hidden. It sits in the top layer (popover) so it stays above fullscreen content.
 // A full-viewport blurred, dimmed backdrop swallows page clicks; the card uses CSS backdrop-filter
-// blur so the page shows through it soft and glassy, with crisp text and controls.
+// blur so the page shows through it soft and dimmed, with crisp text and controls.
 // Answers are posted back with `window.chrome.webview.postMessage('lbperm|<token>|<decision>|c|m')`
 // and, as a backup where that message is not delivered, with window.open('https://lbperm.invalid/...')
 // (see answer()); the host only accepts the token it generated for the dialog currently shown on that
@@ -9267,6 +9423,13 @@ void App::RequestCloseWindow() {
 void App::CloseWindowNow() {
     if (shutting_down_) return;
     HWND h = hwnd_;
+    if (little_only_ && !main_shell_started_) {
+        // Little-only host: the hidden owner never started the main shell and holds no tabs, so
+        // closing it (WM_CLOSE, logoff, env failure) must not overwrite session.txt with an empty session.
+        Shutdown();
+        if (h) DestroyWindow(h);
+        return;
+    }
     // Everything is saved locally as it changes; save the remaining window state (session or
     // workspace tabs) right now so the cloud hand-off below syncs exactly what is open.
     if (workspace_id_.empty()) SaveSession();
@@ -9544,8 +9707,11 @@ void App::OnTabDropReply(const std::wstring& arg) {
     bool accepted = false;
     if (ok && hwnd_ && from != hwnd_ && IsWindow(from) && !shutting_down_) {
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_); // activate before the new tab lands so layout/sidebar see the active window
         NewTab(url, before > 0 ? before : 0);
-        SetForegroundWindow(hwnd_);
+        // Re-evaluate the sidebar popup after the drop: it must be positioned and shown for the
+        // freshly activated window instead of staying hidden/blank until the next edge tick.
+        if (sidebar_hwnd_) { sidebar_z_dirty_ = true; PositionSidebarPopup(); }
         accepted = true;
     }
     if (!IsWindow(from)) return;
@@ -10456,6 +10622,8 @@ void App::ApplyCloudStatus(const cloud::Status& st) {
 }
 
 void App::InitCloud() {
+    if (cloud_inited_) return;
+    cloud_inited_ = true;
     // Blake Cloud Service account and sync state are shared by every window and always live in
     // the root data folder (a workspace window's data_dir_ is its own isolated folder).
     cloud_cfg_ = cloud::LoadConfig(root_data_dir_);
@@ -11524,6 +11692,14 @@ bool App::OnCreate() {
     close_url_ = FileUrlFromPath(close_path_);
     restore_path_ = ui_dir_ + L"\\restore.html";
     restore_url_ = FileUrlFromPath(restore_path_);
+    peek_bar_path_ = ui_dir_ + L"\\peekbar.html";
+    // Version query busts any cached copy of the bar page so header button/theme updates load.
+    peek_bar_url_ = FileUrlFromPath(peek_bar_path_) + L"?v=5";
+    cmdbar_path_ = ui_dir_ + L"\\cmdbar.html";
+    cmdbar_url_ = FileUrlFromPath(cmdbar_path_);
+    little_bar_path_ = ui_dir_ + L"\\little.html";
+    little_bar_url_ = FileUrlFromPath(little_bar_path_);
+    little_saved_path_ = data_dir_ + L"\\little_saved.txt";
     run_dir_ = data_dir_ + L"\\run";
     CreateDirectoryW(run_dir_.c_str(), nullptr);
     panel_path_ = data_dir_ + L"\\ui\\shields\\panel.html";
@@ -11546,7 +11722,7 @@ bool App::OnCreate() {
     if (!incognito_) WsRemoveOrphanDataDirs(root_data_dir_, workspaces_, workspace_id_);
     // Workspace windows keep their tabs in the workspace's saved set, not in sessions or crash
     // snapshots, so the normal-window recovery bookkeeping is skipped for them.
-    if (workspace_id_.empty() && !incognito_ && hwnd_) {
+    if (workspace_id_.empty() && !incognito_ && !little_only_ && hwnd_) {
         // This window's live page snapshot (see CheckCrashRecovery). Stale snapshots from a previous run
         // are collected first, then this window registers its own file.
         CheckCrashRecovery();
@@ -11581,8 +11757,14 @@ bool App::OnCreate() {
     // Memory Saver idle trim: poll input/focus/minimized state a couple of times per second (cheap
     // GetLastInputInfo/GetForegroundWindow calls) and lower the WebViews' memory priority when idle.
     SetTimer(hwnd_, kTimerIdle, 2000, nullptr);
+    // Sound: keyboard clicks open the output device only while the switch is on; background music
+    // starts now if it is enabled, and a one-second watchdog advances to the next track when needed.
+    SetTimer(hwnd_, kTimerMusic, 1000, nullptr);
+    RefreshKeySounds();
+    RefreshMusic(false);
+    RequestThemePalette();   // build the wallpaper palette in the background at startup
     StartEnvironment();
-    InitCloud();
+    if (!little_only_) InitCloud();
     return true;
 }
 
@@ -11600,6 +11782,9 @@ void App::WriteUiFiles() {
     WriteUtf8File(perm_path_, ui::kPermHtml);
     WriteUtf8File(close_path_, ui::kCloseConfirmHtml);
     WriteUtf8File(restore_path_, ui::kRestoreHtml);
+    WriteUtf8File(peek_bar_path_, ui::kPeekBarHtml);
+    WriteUtf8File(cmdbar_path_, ui::kCmdBarHtml);
+    WriteUtf8File(little_bar_path_, ui::kLittleBarHtml);
     WriteUtf8File(panel_path_, kPanelHtml);
     WriteUtf8File(lists_path_, kListsHtml);
     WriteUtf8File(settings_page_path_, kSettingsHtml);
@@ -11685,8 +11870,16 @@ void App::LoadSettings() {
             }
         }
     }
+    // A profile saved by an older build can still hold one of the old built-in default colour
+    // pairs (for example the midnight navy #0B1020 / #7DB7FF). Fold those into the current
+    // dark-grey default here and save once, so the settings page shows the real colours too.
+    if (UiMigrateLegacyDefaultPair(&settings_.ui_c1, &settings_.ui_accent) |
+        UiMigrateLegacyDefaultPair(&settings_.inc_c1, &settings_.inc_accent)) {
+        SaveSettings();
+    }
     zoom_mgr_.LoadState();
     chrome_h_ = CalcChromeHeight();
+    little_enabled_ = settings_.little_blake;
     settings_loaded_ = true;
     EnsureWallLum(CurrentWallToken());
 }
@@ -11716,9 +11909,13 @@ bool App::PinTopBar() const {
 }
 
 bool App::ShouldShowTopBar() const {
-    if (fullscreen_) return false;
     // Vertical layout has no top bar: the sidebar panel carries all of the browser chrome.
     if (settings_.layout == L"vertical") return false;
+    if (fullscreen_) {
+        // Fullscreen: the top bar auto-hides and is revealed by hovering the top edge of the screen.
+        if (edge_top_revealed_ || menu_visible_ || addr_focused_ || AddrFocusHold() || tab_drag_active_) return true;
+        return false;
+    }
     if (!settings_.frameless || PinTopBar() || menu_visible_ || addr_focused_ || AddrFocusHold() || edge_top_revealed_ || tab_drag_active_) {
         return true;
     }
@@ -11741,7 +11938,8 @@ bool App::CloseConfirmActive() const {
 }
 
 bool App::ShouldShowSidebar() const {
-    if (fullscreen_ || settings_.layout != L"vertical") return false;
+    // In fullscreen the vertical sidebar is hover-revealed from the screen edge (docked/rail are off).
+    if (settings_.layout != L"vertical") return false;
     if (CloseConfirmActive()) return false; // the close-all dialog owns the whole window until answered
     if (IsSidebarDocked()) return true;
     if (edge_side_revealed_) return true;
@@ -11774,41 +11972,6 @@ void App::StartSidebarWidthAnim(bool expand, int from_px) {
     int full = std::max(1, std::abs(DockedSidebarWidthPx(false) - DockedSidebarWidthPx(true)));
     int dist = std::abs(to_px - from_px);
     sidebar_anim_dur_ = std::max(70, std::min(kSidebarAnimMs, (int)((long long)kSidebarAnimMs * dist / full)));
-    sidebar_backdrop_fixed_ = false;
-    if (expand && sidebar_hwnd_ && last_content_rc_.right > last_content_rc_.left) {
-        // Target panel rect (fully expanded) against the page as it is laid out right now (rail reserve).
-        RECT rc{};
-        GetClientRect(hwnd_, &rc);
-        int w = std::max(1, (int)(rc.right - rc.left));
-        int h = std::max(1, (int)(rc.bottom - rc.top));
-        POINT tl{0, 0};
-        ClientToScreen(hwnd_, &tl);
-        UINT dpi = GetDpiForWindow(hwnd_);
-        if (!dpi) dpi = 96;
-        bool inset = SidebarInset();
-        int pad = inset ? MulDiv(5, dpi, 96) : 0;
-        int top = std::min(SidebarTopPx(), h);
-        int target_w = std::min(to_px, std::max(40, w - 2 * pad));
-        bool right_side = (settings_.sidebar_pos == L"right");
-        int px = right_side ? (tl.x + w - pad - target_w) : (tl.x + pad);
-        int py = tl.y + top;
-        int ph = std::max(40, h - top - pad);
-        RECT page_scr{tl.x + last_content_rc_.left, tl.y + last_content_rc_.top,
-                      tl.x + last_content_rc_.right, tl.y + last_content_rc_.bottom};
-        RECT panel_scr{px, py, px + target_w, py + ph};
-        RECT ov{};
-        if (IntersectRect(&ov, &page_scr, &panel_scr) && (ov.right - ov.left) >= 8 && (ov.bottom - ov.top) >= 8) {
-            std::wstring url = UiCaptureBackdropUrl(ov.left, ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
-            if (!url.empty()) {
-                sidebar_backdrop_url_ = url;
-                sidebar_backdrop_tab_ = active_id_;
-                sidebar_backdrop_is_page_ = false;
-                sidebar_backdrop_fixed_scr_ = ov;
-                sidebar_backdrop_fixed_ = true;
-                sidebar_over_page_ = true;
-            }
-        }
-    }
     KillTimer(hwnd_, kTimerEdgeFast);
     SetTimer(hwnd_, kTimerSidebarAnim, 15, nullptr);
 }
@@ -11842,16 +12005,6 @@ void App::FinishSidebarWidthAnim() {
     // Layout() applies the final content reserve (184 only now that the expanding panel fully covers
     // the page, so the page's resize/reflow stays hidden underneath it) and repositions the popup.
     Layout();
-    if (sidebar_backdrop_fixed_) {
-        // Overlay reveal (auto-expand hover): the pre-captured page strip is now exactly under the
-        // fully shown panel. Drop the fixed flag and let the regular logic keep that snapshot.
-        sidebar_backdrop_fixed_ = false;
-        PositionSidebarPopup();
-    }
-    // A docked toggle never leaves a page snapshot behind: once the slide is over the panel sits
-    // beside the page, so any snapshot still cached is dropped here. This keeps the glass from ever
-    // showing old page pixels (ghost text) under it after an interrupted or re-targeted slide.
-    if (!sidebar_over_page_) ClearSidebarBackdrop();
     ScheduleState();
 }
 
@@ -11883,7 +12036,6 @@ void App::RefreshSidebarRailShown(bool force) {
         if (sidebar_anim_active_ && hwnd_) KillTimer(hwnd_, kTimerSidebarAnim);
         sidebar_anim_active_ = false;
         sidebar_anim_expand_ = false;
-        sidebar_backdrop_fixed_ = false;
     };
     auto stop_pending = [&]() {
         sidebar_anim_pending_ = false;
@@ -11923,7 +12075,6 @@ void App::RefreshSidebarRailShown(bool force) {
             if (hwnd_) KillTimer(hwnd_, kTimerSidebarAnim);
             sidebar_anim_active_ = false;
             sidebar_anim_expand_ = false;
-            sidebar_backdrop_fixed_ = false;
         }
         sidebar_w_px_ = cur;
         tell_page(true);
@@ -12031,7 +12182,10 @@ int App::CalcChromeHeight() const {
 // revealed (hover) the toolbar is painted over the top strip of the page without moving or resizing
 // the page (see PageTopPx and FrameHoleRect).
 bool App::TopBarOverlay() const {
-    return settings_.layout != L"vertical" && settings_.frameless && !fullscreen_ && !PinTopBar();
+    if (settings_.layout == L"vertical") return false;
+    // Fullscreen: the revealed top bar overlays the page (never resizes it).
+    if (fullscreen_) return true;
+    return settings_.frameless && !PinTopBar();
 }
 
 // Top edge of the page container in window client pixels. Shared with any overlay panel that has to
@@ -12085,7 +12239,7 @@ int App::SidebarTopPx() const {
 
 void App::UpdateFramelessTimer() {
     if (!hwnd_) return;
-    bool need_edge = settings_.frameless || (settings_.layout == L"vertical");
+    bool need_edge = settings_.frameless || (settings_.layout == L"vertical") || fullscreen_;
     if (need_edge) SetTimer(hwnd_, kTimerEdge, 110, nullptr);
     else {
         KillTimer(hwnd_, kTimerEdge);
@@ -12126,9 +12280,11 @@ void App::OnDlPeekTimer() {
 }
 
 void App::OnEdgeTimer() {
-    if (!hwnd_ || shutting_down_ || fullscreen_) return;
+    if (!hwnd_ || shutting_down_) return;
     if (CloseConfirmActive()) return; // modal close-all dialog: no hover reveals behind it
-    bool watch_top = settings_.layout != L"vertical" && settings_.frameless && !PinTopBar();
+    // Fullscreen keeps the top bar (other layouts) and the sidebar (vertical) reachable: both
+    // auto-hide and reveal when the pointer reaches the matching screen edge.
+    bool watch_top = settings_.layout != L"vertical" && (fullscreen_ || (settings_.frameless && !PinTopBar()));
     bool rail_mode = IsSidebarRail() && settings_.auto_expand_tabs;
     bool watch_side = (settings_.layout == L"vertical" && (!IsSidebarDocked() || rail_mode));
     if (!watch_top && !watch_side) return;
@@ -12243,7 +12399,7 @@ void App::OnEdgeTimer() {
     // If a transient main-window state (e.g. right after exiting fullscreen) hid the popup while
     // edge_side_revealed_ stayed true, the normal hover comparison above is a no-op; recover here
     // so the next edge tick brings the panel back instead of waiting for the pointer to leave.
-    if (want_side && sidebar_ready_ && !fullscreen_) {
+    if (want_side && sidebar_ready_) {
         if (!sidebar_visible_) {
             PositionSidebarPopup();
         } else if (sidebar_alpha_hidden_ && sidebar_alpha_since_ &&
@@ -12497,9 +12653,7 @@ void App::HideSidebarPopupNow() {
     if (sidebar_hwnd_ && IsWindowVisible(sidebar_hwnd_)) ShowWindow(sidebar_hwnd_, SW_HIDE);
     if (was) {
         if (sidebar_controller_) sidebar_controller_->put_IsVisible(FALSE);
-        sidebar_over_page_ = false;
         sidebar_alpha_since_ = 0;
-        ClearSidebarBackdrop();
     }
     sidebar_visible_ = false;
 }
@@ -12522,10 +12676,7 @@ void App::PositionSidebarPopup() {
         // Hidden, minimized, inactive or closing: take the popup off screen immediately (also when
         // the cached flag disagrees with the real window state, so no detached popup can linger).
         HideSidebarPopupNow();
-        // Hidden (or never shown): drop the page snapshot so the next reveal captures the page fresh.
-        sidebar_over_page_ = false;
         sidebar_alpha_since_ = 0;
-        ClearSidebarBackdrop();
         return;
     }
     RECT rc{};
@@ -12567,97 +12718,6 @@ void App::PositionSidebarPopup() {
         SetWindowRgn(sidebar_hwnd_, nullptr, TRUE);
         sidebar_rgn_on_ = false;
         last_sidebar_rgn_ = {0, 0, 0, 0};
-    }
-    // Glass over the page: when the expanded panel covers part of the content page (the
-    // hover-revealed sidebar, or the auto-expand rail opening over the page) the sidebar must not
-    // paint the wallpaper slice. Snapshot the page area that will sit behind the panel - taken
-    // before the popup moves or becomes visible, while that area is still uncovered - and hand it
-    // to the sidebar page, which paints it under its glass card in place of the wallpaper. Docked
-    // beside the page there is no overlap, the snapshot is cleared and the wallpaper slice stays.
-    {
-        RECT page_screen{tl.x + last_content_rc_.left, tl.y + last_content_rc_.top,
-                         tl.x + last_content_rc_.right, tl.y + last_content_rc_.bottom};
-        RECT panel{x, y, x + sb_w, y + sb_h};
-        RECT ov{};
-        bool has_ov = IntersectRect(&ov, &page_screen, &panel) != FALSE &&
-                      (ov.right - ov.left) >= 8 && (ov.bottom - ov.top) >= 8;
-        sidebar_over_page_ = has_ov;
-        if (!has_ov && !(sidebar_backdrop_fixed_ && sidebar_anim_active_ && sidebar_anim_expand_)) {
-            // The panel is beside the page: nothing belongs under the glass. Drop any snapshot still
-            // cached (e.g. left over from an interrupted slide) right here, so the glass can never
-            // keep showing old page pixels under it.
-            sidebar_backdrop_fixed_ = false;
-            ClearSidebarBackdrop();
-        }
-        bool fixed_hold = sidebar_backdrop_fixed_ && !sidebar_backdrop_url_.empty();
-        bool send_backdrop = false;
-        RECT box{};
-        if (fixed_hold && has_ov) {
-            // Expanding slide: the page strip captured before the popup started to move is already the
-            // exact area under the fully open panel. Keep it anchored at its original screen position
-            // (the popup window clips it while it grows) instead of re-capturing the popup's own pixels.
-            sidebar_over_page_ = true;
-            box = {sidebar_backdrop_fixed_scr_.left - x, sidebar_backdrop_fixed_scr_.top - y,
-                   sidebar_backdrop_fixed_scr_.right - x, sidebar_backdrop_fixed_scr_.bottom - y};
-            send_backdrop = true;
-        } else if (!fixed_hold || !sidebar_anim_active_) {
-            if (has_ov) {
-                // The snapshot must never show a page that is no longer under the panel: the moment
-                // another tab becomes active, forget the picture of the previous one (the sidebar drops
-                // it right away instead of keeping the old page behind the glass while the new page is
-                // captured). The capture trigger re-captures the active page from its own WebView.
-                if (!sidebar_backdrop_url_.empty() && sidebar_backdrop_tab_ != active_id_) ClearSidebarBackdrop();
-                // Already covered by the visible popup (re-layout with the panel in the same spot):
-                // keep the snapshot taken when the panel opened; it is re-stretched to the new box.
-                // A page capture (sidebar_backdrop_is_page_) is anchored to the active page WebView and
-                // is refreshed when that page changes, so it is never replaced by a screen grab here.
-                bool covered = sidebar_visible_ && last_sidebar_win_rc_.right > last_sidebar_win_rc_.left &&
-                               last_sidebar_win_rc_.left <= ov.left && last_sidebar_win_rc_.top <= ov.top &&
-                               last_sidebar_win_rc_.right >= ov.right && last_sidebar_win_rc_.bottom >= ov.bottom;
-                // While a collapse waits for the rail paint or slides shut, never take a fresh screen
-                // grab: the area under the still-wide popup would capture the popup itself.
-                if (!covered && !sidebar_backdrop_is_page_ && main_visible && !pending_show_ && !IsIconic(hwnd_) &&
-                    !sidebar_anim_pending_ && !sidebar_anim_active_) {
-                    std::wstring url = UiCaptureBackdropUrl((int)ov.left, (int)ov.top, (int)(ov.right - ov.left), (int)(ov.bottom - ov.top));
-                    if (!url.empty()) {
-                        sidebar_backdrop_url_ = url;
-                        sidebar_backdrop_tab_ = active_id_;
-                    }
-                }
-                if (!sidebar_backdrop_url_.empty()) {
-                    // Snapshot box in the sidebar page's CSS px, relative to the panel's top-left. A screen
-                    // snapshot covers exactly the overlap; a page capture covers the whole active page
-                    // WebView, so the sidebar places it at the page's own spot (possibly outside the panel,
-                    // where the panel's own bounds clip it).
-                    box = ov;
-                    if (sidebar_backdrop_is_page_) {
-                        RECT wr = last_content_rc_;
-                        Tab* at = ActiveTab();
-                        if (at && at->has_bounds) wr = at->last_bounds;
-                        box = {tl.x + wr.left, tl.y + wr.top, tl.x + wr.right, tl.y + wr.bottom};
-                    }
-                    send_backdrop = true;
-                } else {
-                    ClearSidebarBackdrop();
-                }
-            } else {
-                sidebar_backdrop_url_.clear();
-                sidebar_backdrop_tab_ = 0;
-                sidebar_backdrop_is_page_ = false;
-                ClearSidebarBackdrop();
-            }
-        }
-        if (send_backdrop && sidebar_webview_ && sidebar_ready_) {
-            std::wstring msg = L"{\"type\":\"lb-backdrop\",\"x\":" + TenthsOfPx(box.left - x, dpi) +
-                               L",\"y\":" + TenthsOfPx(box.top - y, dpi) +
-                               L",\"w\":" + TenthsOfPx(box.right - box.left, dpi) +
-                               L",\"h\":" + TenthsOfPx(box.bottom - box.top, dpi) +
-                               L",\"url\":\"" + sidebar_backdrop_url_ + L"\"}";
-            if (msg != last_sidebar_backdrop_msg_) {
-                last_sidebar_backdrop_msg_ = msg;
-                sidebar_webview_->PostWebMessageAsJson(msg.c_str());
-            }
-        }
     }
     // Stay directly above our own owner window in the z-order: the popup belongs to this window's
     // shell (it must cover the page WebView, which is a child of the owner), but it must never be
@@ -12716,63 +12776,6 @@ void App::PositionSidebarPopup() {
     }
 }
 
-// The over-the-page snapshot is only valid while the page under the panel stays the same. When the
-// active page changes while the panel is still shown (switching tabs from the sidebar, a page
-// finishing loading, an internal page becoming ready) the panel covers the very area a screen grab
-// would need, so the active tab's WebView is captured directly a moment later, once it has painted
-// the new page, and the picture is re-anchored to that WebView's current bounds.
-void App::ScheduleSidebarBackdropRefresh(int delay_ms) {
-    if (!hwnd_ || shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_) return;
-    if (!sidebar_over_page_) return;  // nothing under the glass (docked beside the page / hidden)
-    sidebar_backdrop_attempts_ = 0;
-    SetTimer(hwnd_, kTimerSidebarBackdrop, (UINT)std::max(1, delay_ms), nullptr);
-}
-
-// A capture taken right after a tab is shown (or while a hibernated tab is still resuming) can come
-// back empty. Try again a few times, backing off, so the glass ends up showing the active page
-// instead of staying on the wallpaper slice. Bounded, and dropped as soon as the panel hides or the
-// active tab changes (the generation guard in OnSidebarBackdropCaptured).
-void App::ArmSidebarBackdropRetry() {
-    if (shutting_down_ || !hwnd_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || !sidebar_over_page_) return;
-    static const int kDelaysMs[] = {120, 200, 320, 480, 700};
-    const int max_attempts = (int)(sizeof(kDelaysMs) / sizeof(kDelaysMs[0]));
-    if (sidebar_backdrop_attempts_ >= max_attempts) return;
-    int d = kDelaysMs[sidebar_backdrop_attempts_];
-    sidebar_backdrop_attempts_++;
-    SetTimer(hwnd_, kTimerSidebarBackdrop, (UINT)std::max(1, d), nullptr);
-}
-
-void App::CaptureSidebarBackdropFromPage() {
-    if (shutting_down_ || !sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || !sidebar_over_page_) return;
-    Tab* t = ActiveTab();
-    if (!t || !t->webview || !t->controller || !t->visible || t->internal_pending || t->suspended || minimized_) {
-        ArmSidebarBackdropRetry();
-        return;
-    }
-    IStream* stream = nullptr;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) { ArmSidebarBackdropRetry(); return; }
-    unsigned gen = ++sidebar_backdrop_gen_;
-    auto* cb = new BackdropCaptureCb(this, gen, stream);
-    HRESULT hr = t->webview->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, stream, cb);
-    cb->Release();
-    stream->Release();
-    if (FAILED(hr)) {
-        ++sidebar_backdrop_gen_;  // drop anything that still arrives for this attempt
-        ArmSidebarBackdropRetry();
-    }
-}
-
-void App::OnSidebarBackdropCaptured(unsigned gen, const std::wstring& data_url) {
-    if (shutting_down_ || gen != sidebar_backdrop_gen_) return;  // superseded (tab switched / panel hidden)
-    if (!sidebar_visible_ || !sidebar_webview_ || !sidebar_ready_ || !sidebar_over_page_) return;
-    if (data_url.empty()) { ArmSidebarBackdropRetry(); return; }
-    sidebar_backdrop_url_ = data_url;
-    sidebar_backdrop_tab_ = active_id_;
-    sidebar_backdrop_is_page_ = true;
-    sidebar_backdrop_attempts_ = 0;
-    PositionSidebarPopup();
-}
-
 void App::RevealSidebar() {
     if (!sidebar_alpha_hidden_ || !sidebar_hwnd_ || !sidebar_visible_) return;
     // Only reveal the popup once the main window itself is on screen. While pending_show_ the
@@ -12818,6 +12821,7 @@ void App::OnSidebarController(HRESULT hr, ICoreWebView2Controller* c) {
     // (upward into the top strip, or out to another window): suppress selection drags while a button
     // is held so pointerup is never swallowed.
     { auto* h = new ScriptAddedCb(); sidebar_webview_->AddScriptToExecuteOnDocumentCreated(kNoDragSelectJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); sidebar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     sidebar_webview_->Navigate(sidebar_url_.c_str());
 }
 
@@ -12911,7 +12915,7 @@ void App::PositionWinCtlPopup() {
     DwmSetWindowAttribute(wctl_hwnd_, 33, &corner, sizeof(corner));
     COLORREF bcol = (COLORREF)0xFFFFFFFE; // DWMWA_COLOR_NONE
     DwmSetWindowAttribute(wctl_hwnd_, 34, &bcol, sizeof(bcol));
-    int rad = std::max(1, bh / 2); // full capsule: the window controls read as a floating glass pill
+    int rad = std::max(1, bh / 2); // full capsule: the window controls read as a floating pill
     RECT want_rgn{0, 0, bw, bh};
     if (!wctl_rgn_on_ || last_wctl_rgn_rad_ != rad || !EqualRect(&want_rgn, &last_wctl_rgn_)) {
         HRGN rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, rad * 2, rad * 2);
@@ -13589,10 +13593,17 @@ static bool ParseBoolVal(const std::wstring& v, bool* out) {
 // their settings in memory only). Every window broadcasts appearance changes to the others so that
 // normal and incognito windows stay in sync while both are open.
 static bool IsAppearanceSettingKey(const std::wstring& k) {
-    return k == L"theme_mode" || k == L"ui_c1" || k == L"ui_c2" || k == L"ui_accent" || k == L"ui_glass" || k == L"ui_anim"
-        || k == L"inc_c1" || k == L"inc_c2" || k == L"inc_accent" || k == L"inc_glass" || k == L"inc_anim" || k == L"font_family"
+    return k == L"theme_mode" || k == L"ui_c1" || k == L"ui_accent" || k == L"ui_anim"
+        || k == L"inc_c1" || k == L"inc_accent" || k == L"inc_anim" || k == L"font_family"
         || k == L"wallpaper_mode" || k == L"wallpaper_fit" || k == L"wallpaper_list" || k == L"wallpaper_cur" || k == L"wallpaper_interval"
         || k == L"wallpaper_slideshow" || k == L"wallpaper_album" || k == L"wallpaper_shuffle" || k == L"wallpaper_tints" || k == L"wallpaper_last";
+}
+
+// Wallpaper theme / page recoloring / see-through keys: shared by every window, so a change in one
+// window is broadcast to the others (they re-read these keys and rebuild their palette).
+static bool IsThemeSettingKey(const std::wstring& k) {
+    return k == L"wallpaper_theme" || k == L"recolor_pages" || k == L"recolor_exceptions"
+        || k == L"see_through" || k == L"see_through_alpha";
 }
 
 // Font family names come from the user's own picker, but settings.txt can be edited by hand:
@@ -13618,7 +13629,8 @@ static bool WallBool(const std::wstring& s) { return s == L"1" || s == L"true"; 
 static void WallTokens(const std::wstring& list, std::vector<std::wstring>* out);
 static std::wstring WallJoinTokens(const std::vector<std::wstring>& toks, const std::wstring& fallback);
 static void WallPlaylistTokens(const std::wstring& slideshowList, const std::wstring& library, std::vector<std::wstring>* out);
-static const wchar_t kWallLibraryDefault[] = L"builtin:aurora|builtin:violet|builtin:ember|builtin:jade|builtin:rose";
+static const wchar_t kWallLibraryDefault[] = L"";
+static void WallDeleteTokenFile(const std::wstring& uiDir, const std::wstring& token, std::wstring* tintsField);
 // Rust background engine (wallscore.dll): playlists, shuffle next pick, slideshow wake-up delay.
 static WallBridge g_wall;
 
@@ -13647,14 +13659,10 @@ static UINT WindowChromeChangedMessage() {
 std::wstring App::AppearanceValueOf(const std::wstring& key) const {
     if (key == L"theme_mode") return settings_.theme_mode;
     if (key == L"ui_c1") return settings_.ui_c1;
-    if (key == L"ui_c2") return settings_.ui_c2;
     if (key == L"ui_accent") return settings_.ui_accent;
-    if (key == L"ui_glass") return settings_.ui_glass;
     if (key == L"ui_anim") return settings_.ui_anim;
     if (key == L"inc_c1") return settings_.inc_c1;
-    if (key == L"inc_c2") return settings_.inc_c2;
     if (key == L"inc_accent") return settings_.inc_accent;
-    if (key == L"inc_glass") return settings_.inc_glass;
     if (key == L"inc_anim") return settings_.inc_anim;
     if (key == L"font_family") return settings_.font_family;
     if (key == L"wallpaper_mode") return settings_.wallpaper_mode;
@@ -13717,18 +13725,13 @@ void App::ReloadAppearanceFromDisk() {
         std::wstring v = Trim(lb::Utf8ToWide(line.substr(eq + 1)));
         if (k == L"theme_mode") {
             if ((v == L"dark" || v == L"light" || v == L"system") && settings_.theme_mode != v) { settings_.theme_mode = v; changed = true; }
-        } else if (k == L"ui_c1" || k == L"ui_c2" || k == L"ui_accent" || k == L"inc_c1" || k == L"inc_c2" || k == L"inc_accent") {
+        } else if (k == L"ui_c1" || k == L"ui_accent" || k == L"inc_c1" || k == L"inc_accent") {
             UiRgb col{};
             if (UiParseColor(v, &col)) {
                 std::wstring hex = UiHex(col);
-                std::wstring& dst = k == L"ui_c1" ? settings_.ui_c1 : k == L"ui_c2" ? settings_.ui_c2 : k == L"ui_accent" ? settings_.ui_accent
-                                  : k == L"inc_c1" ? settings_.inc_c1 : k == L"inc_c2" ? settings_.inc_c2 : settings_.inc_accent;
+                std::wstring& dst = k == L"ui_c1" ? settings_.ui_c1 : k == L"ui_accent" ? settings_.ui_accent
+                                  : k == L"inc_c1" ? settings_.inc_c1 : settings_.inc_accent;
                 if (dst != hex) { dst = hex; changed = true; }
-            }
-        } else if (k == L"ui_glass" || k == L"inc_glass") {
-            if (v == L"solid" || v == L"frosted" || v == L"clear") {
-                std::wstring& dst = k == L"ui_glass" ? settings_.ui_glass : settings_.inc_glass;
-                if (dst != v) { dst = v; changed = true; }
             }
         } else if (k == L"ui_anim" || k == L"inc_anim") {
             if (v == L"fast" || v == L"smooth") {
@@ -13738,6 +13741,18 @@ void App::ReloadAppearanceFromDisk() {
         } else if (k == L"font_family") {
             std::wstring nv = CleanFontFamily(v);
             if (nv != settings_.font_family) { settings_.font_family = nv; changed = true; }
+        } else if (k == L"wallpaper_theme" || k == L"recolor_pages" || k == L"see_through") {
+            bool b = false;
+            if (ParseBoolVal(v, &b)) {
+                bool& dst = k == L"wallpaper_theme" ? settings_.wallpaper_theme : (k == L"recolor_pages" ? settings_.recolor_pages : settings_.see_through);
+                if (dst != b) { dst = b; changed = true; }
+            }
+        } else if (k == L"see_through_alpha") {
+            int n = std::max(120, std::min(245, _wtoi(v.c_str())));
+            if (settings_.see_through_alpha != n) { settings_.see_through_alpha = n; changed = true; }
+        } else if (k == L"recolor_exceptions") {
+            std::wstring cmp = (v == L"-") ? std::wstring() : CleanLineText(v);
+            if (settings_.recolor_exceptions != cmp) { settings_.recolor_exceptions = cmp; changed = true; }
         } else if (IsAppearanceSettingKey(k) && k.rfind(L"wallpaper_", 0) == 0) {
             // Wallpaper keys are free-form text (list tokens, tints, numbers); compare verbatim.
             // Empty album / slideshow / tints are stored as "-" in settings.txt.
@@ -13758,6 +13773,14 @@ void App::ReloadAppearanceFromDisk() {
                 changed = true;
             }
         }
+    }
+    // Migrate old built-in default colour pairs only once the whole file is read (both lines of the
+    // pair are needed; checking after every line depended on line order), then persist the result.
+    bool migrated = UiMigrateLegacyDefaultPair(&settings_.ui_c1, &settings_.ui_accent);
+    if (UiMigrateLegacyDefaultPair(&settings_.inc_c1, &settings_.inc_accent)) migrated = true;
+    if (migrated) {
+        changed = true;
+        SaveSettings();   // one atomic write with the migrated pair
     }
     if (!changed) return;
     AfterSettingsChanged();
@@ -13860,6 +13883,9 @@ static const wchar_t* const kShortcutDefaults[][2] = {
     {L"opensettings", L"Ctrl+Shift+O"},
     {L"sidebar", L"Ctrl+S"},
     {L"searchbar", L"Ctrl+Space"},
+    {L"cmdbar", L"Ctrl+K"},
+    {L"peek", L"Alt+P"},
+    {L"little_blake", L"Alt+Shift+L"},
 };
 
 static bool ShortcutActionKnown(const std::wstring& a) {
@@ -14018,6 +14044,14 @@ static bool ShortcutOverridden(const std::wstring& shortcuts, const wchar_t* act
     return false;
 }
 
+// Effective binding of an action as display text: user override if present, otherwise its default
+// ("" for actions that have no shortcut). Used for the command bar row hints.
+static std::wstring ShortcutEffectiveLabel(const std::wstring& shortcuts, const wchar_t* action) {
+    for (const auto& b : ParseShortcutOverrides(shortcuts)) if (b.first == action) return b.second;
+    for (const auto& d : kShortcutDefaults) if (action == d[0]) return d[1];
+    return L"";
+}
+
 bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool save) {
     std::wstring k = lb::ToLowerAscii(key);
     std::wstring raw = Trim(value);
@@ -14039,20 +14073,14 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"theme_mode") {
         if (v == L"dark" || v == L"light" || v == L"system") settings_.theme_mode = v;
         else ok = false;
-    } else if (k == L"ui_c1" || k == L"ui_c2" || k == L"ui_accent" || k == L"inc_c1" || k == L"inc_c2" || k == L"inc_accent") {
+    } else if (k == L"ui_c1" || k == L"ui_accent" || k == L"inc_c1" || k == L"inc_accent") {
         UiRgb col{};
         if (UiParseColor(raw, &col)) {
             std::wstring hex = UiHex(col);
             if (k == L"ui_c1") settings_.ui_c1 = hex;
-            else if (k == L"ui_c2") settings_.ui_c2 = hex;
             else if (k == L"ui_accent") settings_.ui_accent = hex;
             else if (k == L"inc_c1") settings_.inc_c1 = hex;
-            else if (k == L"inc_c2") settings_.inc_c2 = hex;
             else settings_.inc_accent = hex;
-        } else ok = false;
-    } else if (k == L"ui_glass" || k == L"inc_glass") {
-        if (v == L"solid" || v == L"frosted" || v == L"clear") {
-            if (k == L"ui_glass") settings_.ui_glass = v; else settings_.inc_glass = v;
         } else ok = false;
     } else if (k == L"ui_anim" || k == L"inc_anim") {
         if (v == L"fast" || v == L"smooth") {
@@ -14060,6 +14088,19 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         } else ok = false;
     } else if (k == L"wallpaper_mode") {
         if (v == L"none" || v == L"picture" || v == L"slideshow") {
+            if (settings_.wallpaper_mode == L"none" && v != L"none") {
+                // Switching from None to Picture/Slideshow always starts with no pictures: drop and
+                // delete the previous pictures instead of bringing an old library back.
+                std::vector<std::wstring> old, olds;
+                WallTokens(settings_.wallpaper_list, &old);
+                WallTokens(settings_.wallpaper_slideshow, &olds);
+                for (const auto& tk : olds) if (std::find(old.begin(), old.end(), tk) == old.end()) old.push_back(tk);
+                for (const auto& tk : old) WallDeleteTokenFile(ui_dir_, tk, &settings_.wallpaper_tints);
+                settings_.wallpaper_list.clear();
+                settings_.wallpaper_slideshow.clear();
+                settings_.wallpaper_album.clear();
+                settings_.wallpaper_cur.clear();
+            }
             // Starting the slideshow: the first rotation happens one full interval later.
             if (v == L"slideshow" && settings_.wallpaper_mode != L"slideshow")
                 wall_reset = true;
@@ -14086,7 +14127,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         if (nv != settings_.wallpaper_interval) { settings_.wallpaper_interval = nv; wall_reset = true; }
     } else if (k == L"wallpaper_list") {
         // Library of available backgrounds: canonical order comes from the Rust engine
-        // (built-in gradients first, then imported pictures in the order they were added).
+        // (imported pictures in the order they were added).
         std::wstring cleaned = CleanLineText(raw);
         if (cleaned == L"-") cleaned.clear();
         std::wstring normalized = g_wall.library_normalize(cleaned);
@@ -14096,7 +14137,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         if (!out.empty() && std::find(out.begin(), out.end(), settings_.wallpaper_cur) == out.end()) settings_.wallpaper_cur = out[0];
     } else if (k == L"wallpaper_slideshow") {
         // Slideshow folder: only these pictures rotate. Empty ("-" or blank) means no folder has
-        // been chosen yet; the slideshow then falls back to the plain gradient (never built-ins).
+        // been chosen yet; the slideshow then falls back to the plain background.
         std::wstring cleaned = CleanLineText(raw);
         if (cleaned == L"-") cleaned.clear();
         std::vector<std::wstring> toks, out;
@@ -14111,15 +14152,15 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         settings_.wallpaper_album = (cleaned == L"-") ? L"" : cleaned;
     } else if (k == L"wallpaper_cur") {
         std::wstring cleaned = CleanLineText(raw);
-        if (cleaned == L"-") cleaned.clear();
-        std::wstring nv = cleaned.empty() ? L"builtin:aurora" : cleaned;
+        if (cleaned == L"-" || cleaned.rfind(L"builtin:", 0) == 0) cleaned.clear();
+        std::wstring nv = cleaned;
         if (nv != settings_.wallpaper_cur) { settings_.wallpaper_cur = nv; wall_reset = true; }
     } else if (k == L"wallpaper_tints") {
         std::wstring cleaned = CleanLineText(raw);
         settings_.wallpaper_tints = (cleaned == L"-") ? L"" : cleaned;
     } else if (k == L"wallpaper_last") {
         settings_.wallpaper_last = std::to_wstring(std::max(0, _wtoi(v.c_str())));
-    } else if (k == L"glass" || k == L"accent" || k == L"theme" || k == L"theme_bg" || k == L"glow") {
+    } else if (k == L"glass" || k == L"accent" || k == L"theme" || k == L"theme_bg" || k == L"glow" || k == L"ui_c2" || k == L"inc_c2" || k == L"ui_glass" || k == L"inc_glass") {
         // Retired appearance keys from older settings.txt files: accepted and ignored.
         ok = true;
     } else if (k == L"centered_addr") {
@@ -14210,6 +14251,20 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"density") {
         if (v == L"default" || v == L"compact") settings_.density = v;
         else ok = false;
+    } else if (k == L"peek_mod") {
+        if (v == L"alt" || v == L"ctrl" || v == L"shift") {
+            settings_.peek_mod = v;
+            SyncPeekMod();
+        } else {
+            ok = false;
+        }
+    } else if (k == L"peek_enabled") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) {
+            settings_.peek_enabled = b;
+            SyncPeekMod();
+            if (!b && peek_state_ != PeekClosed) ClosePeek(false, false);
+        }
     } else if (k == L"shortcuts") {
         // Full override list from settings.txt ("action=Ctrl+X|..."); entries are validated.
         std::wstring cleaned = CleanLineText(raw);
@@ -14227,6 +14282,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
             joined += next[i].first + L"=" + next[i].second;
         }
         settings_.shortcuts = joined;
+        if (hotkeys_registered_) { RefreshGlobalHotkeys(false); RefreshGlobalHotkeys(true); }
     } else if (k == L"shortcut") {
         // Single binding from Settings > System: "action <combo>" (empty / "default" resets it).
         // Duplicate bindings are never allowed: a combo already used by another action (its override
@@ -14264,6 +14320,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
                     joined += next[i].first + L"=" + next[i].second;
                 }
                 settings_.shortcuts = joined;
+        if (hotkeys_registered_) { RefreshGlobalHotkeys(false); RefreshGlobalHotkeys(true); }
             }
         }
     } else if (k == L"gpc") {
@@ -14314,6 +14371,72 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         settings_.toolbar_extra = (raw == L"-") ? L"" : CleanLineText(raw);
     } else if (k == L"pinned_exts") {
         settings_.pinned_exts = (raw == L"-") ? L"" : CleanLineText(raw);
+    } else if (k == L"key_sounds") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.key_sounds = b; RefreshKeySounds(); }
+    } else if (k == L"key_sounds_custom") {
+        std::wstring p = Trim(raw);
+        if (p == L"-") p.clear();
+        settings_.key_sounds_custom = p;
+    } else if (k == L"key_sounds_volume") {
+        int n = std::max(0, std::min(100, _wtoi(v.c_str())));
+        settings_.key_sounds_volume = n;
+        key_sounds_.SetVolume(n);
+    } else if (k == L"bg_music") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.bg_music = b; RefreshMusic(false); }
+    } else if (k == L"bg_music_volume") {
+        int n = std::max(0, std::min(100, _wtoi(v.c_str())));
+        settings_.bg_music_volume = n;
+        music_.SetVolume(n);
+    } else if (k == L"bg_music_tracks") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_tracks = (cleaned == L"-") ? L"" : cleaned;
+        int cnt = (int)MusicTracks().size();
+        if (cnt <= 0) settings_.bg_music_index = 0;
+        else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
+        RefreshMusic(true);
+    } else if (k == L"bg_music_index") {
+        int n = _wtoi(v.c_str());
+        int cnt = (int)MusicTracks().size();
+        if (n < 0) n = 0;
+        if (cnt > 0 && n >= cnt) n = cnt - 1;
+        if (n != settings_.bg_music_index) { settings_.bg_music_index = n; RefreshMusic(true); }
+    } else if (k == L"bg_music_loop") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.bg_music_loop = b; if (music_.IsPlaying() || music_.IsPaused()) RefreshMusic(true); }
+    } else if (k == L"wallpaper_theme") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.wallpaper_theme = b;
+    } else if (k == L"recolor_pages") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.recolor_pages = b;
+    } else if (k == L"recolor_exceptions") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.recolor_exceptions = (cleaned == L"-") ? L"" : cleaned;
+    } else if (k == L"see_through") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.see_through = b;
+    } else if (k == L"see_through_alpha") {
+        int n = std::max(120, std::min(245, _wtoi(v.c_str())));
+        settings_.see_through_alpha = n;
+    } else if (k == L"little_blake") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) { settings_.little_blake = b; little_enabled_ = b; }
+    } else if (k == L"little_x" || k == L"little_y" || k == L"little_w" || k == L"little_h") {
+        // x/y are screen coordinates and may be negative on monitors left of / above the primary.
+        const bool signed_xy = (k == L"little_x" || k == L"little_y");
+        size_t i = 0;
+        if (signed_xy && !v.empty() && v[0] == L'-') i = 1;
+        ok = v.size() > i && v.size() <= (signed_xy ? 6u : 5u);
+        for (; i < v.size() && ok; ++i) if (v[i] < L'0' || v[i] > L'9') ok = false;
+        int n = ok ? _wtoi(v.c_str()) : 0;
+        if (ok && n >= (signed_xy ? -32000 : 0) && n <= 32000) {
+            if (k == L"little_x") settings_.little_x = n;
+            else if (k == L"little_y") settings_.little_y = n;
+            else if (k == L"little_w") settings_.little_w = n;
+            else settings_.little_h = n;
+        } else ok = false;
     } else {
         ok = false;
     }
@@ -14330,7 +14453,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
                 if (wall_reset && k != L"wallpaper_last") PersistAppearanceKey(L"wallpaper_last");
             }
             SaveSettings();
-            if (IsAppearanceSettingKey(k)) {
+            if (IsAppearanceSettingKey(k) || IsThemeSettingKey(k)) {
                 if (UINT am = AppearanceChangedMessage()) PostMessageW(HWND_BROADCAST, am, 0, 0);
             } else if (!incognito_ && IsWindowChromeSettingKey(k)) {
                 // Other Blake windows (separate processes) re-read the shared shell settings.
@@ -14372,6 +14495,8 @@ std::string App::SettingsFileText() const {
     wb("swipe_nav", settings_.swipe_nav);
     wb("containers", settings_.containers);
     ws("density", settings_.density);
+    ws("peek_mod", settings_.peek_mod);
+    wb("peek_enabled", settings_.peek_enabled);
     ws("shortcuts", settings_.shortcuts.empty() ? L"-" : settings_.shortcuts);
     wb("gpc", settings_.gpc);
     wb("dnt", settings_.dnt);
@@ -14393,14 +14518,10 @@ std::string App::SettingsFileText() const {
     ws("pinned_exts", settings_.pinned_exts);
     ws("theme_mode", settings_.theme_mode);
     ws("ui_c1", settings_.ui_c1);
-    ws("ui_c2", settings_.ui_c2);
     ws("ui_accent", settings_.ui_accent);
-    ws("ui_glass", settings_.ui_glass);
     ws("ui_anim", settings_.ui_anim);
     ws("inc_c1", settings_.inc_c1);
-    ws("inc_c2", settings_.inc_c2);
     ws("inc_accent", settings_.inc_accent);
-    ws("inc_glass", settings_.inc_glass);
     ws("inc_anim", settings_.inc_anim);
     ws("wallpaper_mode", settings_.wallpaper_mode);
     ws("wallpaper_fit", settings_.wallpaper_fit);
@@ -14412,6 +14533,24 @@ std::string App::SettingsFileText() const {
     ws("wallpaper_shuffle", settings_.wallpaper_shuffle);
     ws("wallpaper_tints", settings_.wallpaper_tints.empty() ? L"-" : settings_.wallpaper_tints);
     ws("wallpaper_last", settings_.wallpaper_last);
+    wb("key_sounds", settings_.key_sounds);
+    data += "key_sounds_volume=" + std::to_string(settings_.key_sounds_volume) + "\r\n";
+    ws("key_sounds_custom", settings_.key_sounds_custom.empty() ? L"-" : settings_.key_sounds_custom);
+    wb("bg_music", settings_.bg_music);
+    data += "bg_music_volume=" + std::to_string(settings_.bg_music_volume) + "\r\n";
+    ws("bg_music_tracks", settings_.bg_music_tracks.empty() ? L"-" : settings_.bg_music_tracks);
+    data += "bg_music_index=" + std::to_string(settings_.bg_music_index) + "\r\n";
+    wb("bg_music_loop", settings_.bg_music_loop);
+    wb("wallpaper_theme", settings_.wallpaper_theme);
+    wb("recolor_pages", settings_.recolor_pages);
+    ws("recolor_exceptions", settings_.recolor_exceptions.empty() ? L"-" : settings_.recolor_exceptions);
+    wb("see_through", settings_.see_through);
+    data += "see_through_alpha=" + std::to_string(settings_.see_through_alpha) + "\r\n";
+    wb("little_blake", settings_.little_blake);
+    data += "little_x=" + std::to_string(settings_.little_x) + "\r\n";
+    data += "little_y=" + std::to_string(settings_.little_y) + "\r\n";
+    data += "little_w=" + std::to_string(settings_.little_w) + "\r\n";
+    data += "little_h=" + std::to_string(settings_.little_h) + "\r\n";
     return data;
 }
 
@@ -14658,11 +14797,7 @@ static bool WallEnsurePoster(const std::wstring& dir, const std::wstring& name) 
     }
     return true;
 }
-// --- Sidebar glass-over-the-page backdrop -----------------------------------------------
-// The floating sidebar is a separate layered popup, so its WebView cannot see the page behind it
-// live. When the expanded panel covers the page, the host snapshots the screen area behind it and
-// hands the picture to the sidebar page, which paints it under its glass card in place of the
-// wallpaper slice (see lbSidebarBackdrop in web_ui.h).
+// --- Screen capture helpers (close-confirm modal backdrop) ------------------------------
 static std::wstring UiBase64(const unsigned char* data, size_t len) {
     static const wchar_t kB64[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::wstring out;
@@ -14770,31 +14905,6 @@ static std::wstring UiCaptureBackdropUrl(int sx, int sy, int sw, int sh) {
     return result;
 }
 
-void App::ClearSidebarBackdrop() {
-    // Tell the sidebar page to drop the page snapshot (back to the wallpaper slice, or whatever
-    // applies when the panel is beside the page / hidden) and forget the cached picture so the
-    // next reveal snapshots the page fresh.
-    sidebar_backdrop_url_.clear();
-    sidebar_backdrop_tab_ = 0;
-    sidebar_backdrop_is_page_ = false;
-    ++sidebar_backdrop_gen_;  // a page capture still in flight is now stale
-    static const wchar_t kEmpty[] = L"{\"type\":\"lb-backdrop\",\"url\":\"\"}";
-    if (!sidebar_webview_ || !sidebar_ready_) { last_sidebar_backdrop_msg_.clear(); return; }
-    if (last_sidebar_backdrop_msg_ == kEmpty) return;
-    last_sidebar_backdrop_msg_ = kEmpty;
-    sidebar_webview_->PostWebMessageAsJson(kEmpty);
-}
-
-// Default tint per built-in wallpaper (must match LB_WALL_BUILTINS in the appearance engine).
-static std::wstring UiBuiltinWallTint(const std::wstring& id) {
-    if (id == L"aurora") return L"#3F4BD6";
-    if (id == L"violet") return L"#6A3FC8";
-    if (id == L"ember") return L"#C25A38";
-    if (id == L"jade") return L"#1E8E7C";
-    if (id == L"rose") return L"#B0437E";
-    return L"#3A46B8";
-}
-
 // Raw stored tint entry for an imported picture: "#RRGGBB@<brightness 0-100>" (older entries have
 // only "#RRGGBB"). Empty when the picture has no entry yet.
 static std::wstring WallTintRaw(const std::wstring& tintsField, const std::wstring& key) {
@@ -14811,7 +14921,6 @@ static std::wstring WallTintRaw(const std::wstring& tintsField, const std::wstri
 }
 
 std::wstring App::WallpaperTintOf(const std::wstring& token) const {
-    if (token.rfind(L"builtin:", 0) == 0) return UiBuiltinWallTint(token.substr(8));
     std::wstring key = (token.rfind(L"img:", 0) == 0) ? token.substr(4) : token;
     std::wstring raw = WallTintRaw(settings_.wallpaper_tints, key);
     return raw.empty() ? std::wstring(L"#3A46B8") : raw;
@@ -14825,17 +14934,255 @@ std::wstring App::CurrentWallToken() const {
         // In slideshow mode the picture shown is the current entry of the album playlist.
         std::vector<std::wstring> pl;
         WallPlaylistTokens(settings_.wallpaper_slideshow, settings_.wallpaper_list, &pl);
-        if (!pl.empty() && std::find(pl.begin(), pl.end(), wcur) == pl.end()) wcur = pl[0];
+        if (pl.empty()) return L"";
+        if (std::find(pl.begin(), pl.end(), wcur) == pl.end()) wcur = pl[0];
+        return wcur;
     }
+    // Picture mode: the picture has to still be part of the library. Removing the picture (or the
+    // whole list) leaves its old token in wallpaper_cur; reporting that stale token kept the theme
+    // palette alive from a deleted file and blocked the return to the default dark-grey theme.
+    // This applies to every kind of token (imported picture, solid colour, anything else).
+    std::vector<std::wstring> lib;
+    WallTokens(settings_.wallpaper_list, &lib);
+    if (wcur.empty() || std::find(lib.begin(), lib.end(), wcur) == lib.end()) return L"";
     return wcur;
 }
 
+// ---------------------------------------------------------------------------
+// Wallpaper-derived theme store, page recoloring and see-through transparency
+// ---------------------------------------------------------------------------
+struct ThemePaletteJob {
+    HWND hwnd = nullptr;
+    unsigned gen = 0;
+    std::wstring token;
+    std::wstring path;      // picture path when the token is "img:<file>"
+    COLORREF solid = 0;     // solid colour when the token is "#RRGGBB"
+    bool use_solid = false;
+    lbtheme::Palette pal;
+};
+
+static DWORD WINAPI ThemePaletteWorker(LPVOID param) {
+    ThemePaletteJob* job = static_cast<ThemePaletteJob*>(param);
+    // WIC needs COM on this thread. FromImageFile falls back to the default palette on any failure
+    // (missing or unreadable picture), so the UI thread always receives a usable palette.
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (job->use_solid) job->pal = lbtheme::FromSolidColor(job->solid);
+    else if (!job->path.empty()) job->pal = lbtheme::FromImageFile(job->path);
+    else job->pal = lbtheme::Default();
+    if (SUCCEEDED(ci)) CoUninitialize();
+    if (!job->hwnd || !PostMessageW(job->hwnd, WM_APP_THEME_PAL, (WPARAM)job->gen, (LPARAM)job)) delete job;
+    return 0;
+}
+
+static UiRgb UiFromColorRef(COLORREF c) { return UiRgb{(int)GetRValue(c), (int)GetGValue(c), (int)GetBValue(c)}; }
+
+// True when the wallpaper palette should drive the interface right now. Windows high contrast
+// always wins over the wallpaper theme.
+bool App::ThemeActive() const {
+    // The palette must belong to the wallpaper that is showing now: with no picture (or in None
+    // mode) a leftover palette is never applied, so the browser returns to the dark-grey default.
+    return settings_.wallpaper_theme && theme_pal_ready_ && !theme_token_.empty() && theme_pal_.valid &&
+           !lbtheme::HighContrastActive() && CurrentWallToken() == theme_token_;
+}
+
+// Ask the worker for the palette of the wallpaper that is showing now. Only one job runs at a
+// time and a finished job whose picture is no longer current is dropped, so a fast slideshow ends
+// up publishing only the newest picture's palette.
+void App::RequestThemePalette() {
+    if (!hwnd_ || shutting_down_) return;
+    std::wstring token = CurrentWallToken();
+    if (token.empty()) {
+        // No wallpaper showing (None, or the picture/slideshow was removed): drop the derived
+        // palette so every surface returns to the default dark-grey theme instead of keeping the
+        // last picture's colours.
+        if (theme_pal_ready_ || !theme_token_.empty() || theme_job_running_ || !theme_job_token_.empty()) {
+            ++theme_job_gen_;            // discard any in-flight palette job
+            theme_job_running_ = false;
+            theme_job_token_.clear();
+            theme_pal_ready_ = false;
+            theme_token_.clear();
+        }
+        return;
+    }
+    if (theme_pal_ready_ && token == theme_token_) return;
+    if (theme_job_running_ && token == theme_job_token_) return;
+    ThemePaletteJob* job = new ThemePaletteJob();
+    job->hwnd = hwnd_;
+    job->gen = ++theme_job_gen_;
+    job->token = token;
+    if (token.rfind(L"img:", 0) == 0) {
+        job->path = ui_dir_ + L"\\wallpapers\\" + token.substr(4);
+    } else if (!token.empty() && token[0] == L'#') {
+        unsigned v = (unsigned)wcstoul(token.c_str() + 1, nullptr, 16);
+        job->solid = RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+        job->use_solid = true;
+    }
+    theme_job_running_ = true;
+    theme_job_token_ = token;
+    HANDLE th = CreateThread(nullptr, 0, ThemePaletteWorker, job, 0, nullptr);
+    if (th) CloseHandle(th);
+    else { theme_job_running_ = false; delete job; }
+}
+
+void App::OnThemePaletteJob(unsigned gen, void* raw) {
+    ThemePaletteJob* job = static_cast<ThemePaletteJob*>(raw);
+    if (!job) return;
+    theme_job_running_ = false;
+    if (gen != theme_job_gen_ || shutting_down_) { delete job; return; }
+    if (job->token != CurrentWallToken()) {
+        // The wallpaper changed while this palette was being built: discard it and build the new one.
+        delete job;
+        RequestThemePalette();
+        return;
+    }
+    theme_token_ = job->token;
+    theme_pal_ = job->pal;
+    theme_pal_ready_ = true;
+    delete job;
+    ApplyThemePaletteChange();
+}
+
+std::wstring App::ThemeSettingsJson() const {
+    auto jb = [](bool v) { return std::wstring(v ? L"true" : L"false"); };
+    auto hx = [](COLORREF c) { return lb::Utf8ToWide(lbtheme::HexOf(c)); };
+    bool on = ThemeActive();
+    std::wstring s = L"\"wallpaper_theme\":" + jb(settings_.wallpaper_theme) +
+        L",\"recolor_pages\":" + jb(settings_.recolor_pages) +
+        L",\"recolor_exceptions\":\"" + JsonEscape(settings_.recolor_exceptions) + L"\"" +
+        L",\"see_through\":" + jb(settings_.see_through) +
+        L",\"see_through_alpha\":" + std::to_wstring(std::max(120, std::min(245, settings_.see_through_alpha))) +
+        L",\"tp_on\":" + jb(on);
+    if (on) {
+        const lbtheme::Palette& p = theme_pal_;
+        s += L",\"tp_bg1\":\"" + hx(p.c1) + L"\",\"tp_bg2\":\"" + hx(p.c2) +
+             L"\",\"tp_surface\":\"" + hx(p.surface) + L"\",\"tp_surface2\":\"" + hx(p.surface2) +
+             L"\",\"tp_text\":\"" + hx(p.text) + L"\",\"tp_muted\":\"" + hx(p.muted) +
+             L"\",\"tp_border\":\"" + hx(p.border) + L"\",\"tp_accent\":\"" + hx(p.accent) +
+             L"\",\"tp_hl\":\"" + hx(p.highlight) + L"\"";
+    }
+    return s;
+}
+
+// One palette change reaches every surface: native chrome, open settings/new-tab pages, the
+// Shields panel and the open web pages (recolored without reloading).
+void App::ApplyThemePaletteChange() {
+    if (!hwnd_ || shutting_down_) return;
+    ApplyWindowTheme();
+    BroadcastSettingsState();
+    BroadcastNewTabState();
+    BroadcastExtensionsState();
+    PushAppearanceToPanel();
+    ScheduleState();
+    SyncPageRecolor();
+    PushPeekTheme();
+    PushCmdBarTheme();
+    PushLittleTheme();
+}
+
+void App::ApplySeeThrough() {
+    if (!hwnd_ || pending_show_ || start_transparent_) return;
+    BYTE a = 255;
+    if (settings_.see_through) a = (BYTE)UiClampI(settings_.see_through_alpha, 120, 245);
+    SetLayeredWindowAttributes(hwnd_, 0, a, LWA_ALPHA);
+}
+
+static std::wstring ThemeUrlHost(const std::wstring& url) {
+    size_t p = url.find(L"://");
+    std::wstring rest = p == std::wstring::npos ? url : url.substr(p + 3);
+    size_t e = rest.find_first_of(L"/?#");
+    std::wstring host = e == std::wstring::npos ? rest : rest.substr(0, e);
+    size_t at = host.rfind(L'@');
+    if (at != std::wstring::npos) host = host.substr(at + 1);
+    size_t col = host.find(L':');
+    if (col != std::wstring::npos) host = host.substr(0, col);
+    return lb::ToLowerAscii(host);
+}
+
+bool App::IsRecolorException(const std::wstring& url) const {
+    const std::wstring& ex = settings_.recolor_exceptions;
+    if (ex.empty()) return false;
+    std::wstring host = ThemeUrlHost(url);
+    if (host.empty()) return false;
+    size_t pos = 0;
+    while (pos < ex.size()) {
+        size_t end = ex.find_first_of(L"|,; \t", pos);
+        std::wstring item = lb::ToLowerAscii(Trim(ex.substr(pos, end == std::wstring::npos ? std::wstring::npos : end - pos)));
+        if (!item.empty()) {
+            size_t sp = item.find(L"://");
+            if (sp != std::wstring::npos) item = item.substr(sp + 3);
+            size_t sl = item.find_first_of(L"/?#");
+            if (sl != std::wstring::npos) item = item.substr(0, sl);
+            while (!item.empty() && item[0] == L'.') item.erase(item.begin());
+            // A bare domain also covers its subdomains.
+            if (!item.empty() && (host == item || (host.size() > item.size() &&
+                host.compare(host.size() - item.size(), item.size(), item) == 0 && host[host.size() - item.size() - 1] == L'.'))) return true;
+        }
+        if (end == std::wstring::npos) break;
+        pos = end + 1;
+    }
+    return false;
+}
+
+void App::SyncPageRecolorTab(Tab* t) {
+    if (!t || !t->webview) return;
+    if (t->is_newtab || t->is_settings || t->is_extensions) return;
+    std::wstring url = t->url;
+    if (url.rfind(L"http://", 0) != 0 && url.rfind(L"https://", 0) != 0) return;
+    bool on = settings_.recolor_pages && ThemeActive() && !IsRecolorException(url);
+    if (!on && t->recolor_applied.empty()) return;   // nothing was ever recolored in this tab
+    std::wstring js = L"(function(){try{if(window.__lbRecolorSet)window.__lbRecolorSet(";
+    if (on) {
+        const lbtheme::Palette& p = theme_pal_;
+        auto hx = [](COLORREF c) { return lb::Utf8ToWide(lbtheme::HexOf(c)); };
+        js += L"true,{surface:\"" + hx(p.surface) + L"\",text:\"" + hx(p.text) + L"\",link:\"" + hx(p.accent) +
+              L"\",accent:\"" + hx(p.highlight) + L"\"}";
+    } else {
+        js += L"false,null";
+    }
+    js += L");}catch(e){}})()";
+    if (t->recolor_applied == js) return;
+    t->recolor_applied = js;
+    t->webview->ExecuteScript(js.c_str(), nullptr);
+}
+
+void App::SyncPageRecolor() {
+    for (auto& tp : tabs_) SyncPageRecolorTab(tp.get());
+}
+
 UiPalette App::CurrentPalette() const {
+    if (ThemeActive()) {
+        // Wallpaper theme: every native surface (frame, toolbar backing, sidebar, popups) uses the
+        // palette built from the wallpaper, so it matches the colours the pages receive.
+        const lbtheme::Palette& p = theme_pal_;
+        UiRgb c1 = UiFromColorRef(p.c1), ac = UiFromColorRef(p.accent);
+        UiPalette pal = UiResolvePalette(L"dark", UiHex(c1), UiHex(ac), settings_.ui_anim, incognito_, false);
+        pal.dark = true; pal.mode = L"dark";
+        pal.bg1 = c1;
+        pal.bg2 = UiFromColorRef(p.c2);
+        pal.cardBase = UiFromColorRef(p.surface);
+        pal.panel = UiFromColorRef(p.surface);
+        pal.hover = UiFromColorRef(p.surface2);
+        pal.active = UiMix(UiFromColorRef(p.surface2), UiFromColorRef(p.highlight), 0.22);
+        pal.text = UiFromColorRef(p.text);
+        pal.muted = UiFromColorRef(p.muted);
+        pal.dim = UiMix(pal.muted, pal.bg1, 0.30);
+        pal.dim2 = UiMix(pal.muted, pal.bg1, 0.48);
+        pal.line = UiFromColorRef(p.border);
+        pal.accent = ac;
+        pal.accentHi = UiFromColorRef(p.highlight);
+        pal.accent2 = UiFromColorRef(p.highlight);
+        pal.ink = UiInkFor(ac);
+        pal.accentSoft = UiMix(ac, pal.cardBase, 0.80);
+        pal.ok = UiRgb{99, 230, 160};
+        pal.danger = UiRgb{255, 180, 171};
+        pal.shadow = L"rgba(0,0,0,.48)";
+        pal.blur = 0; pal.sat = 1; pal.cardA = 0; pal.hoverA = 0; pal.activeA = 0; pal.lineA = 0.42;
+        return pal;
+    }
     std::wstring theme = settings_.theme_mode;
     std::wstring c1 = incognito_ ? settings_.inc_c1 : settings_.ui_c1;
-    std::wstring c2 = incognito_ ? settings_.inc_c2 : settings_.ui_c2;
     // With a background enabled the palette is tinted from the picture (mirrors the JS engine) so the
-    // native frame and pre-paint WebView backgrounds blend with the glass surfaces.
+    // native frame and pre-paint WebView backgrounds blend with the solid surfaces.
     bool wall_bright = false, have_tint = false;
     UiHsl th{};
     double ts = 0;
@@ -14854,26 +15201,25 @@ UiPalette App::CurrentPalette() const {
         }
     }
     if (wall_bright) {
-        // A bright (white/pastel) picture makes the dark glass scheme unreadable: use the light scheme
+        // A bright (white/pastel) picture makes the dark scheme unreadable: use the light scheme
         // tinted from the picture instead, so the frame, corners and pre-paint backing stay light.
         theme = L"light";
         c1 = UiHex(UiHslToRgb(th.h, std::min(ts, 0.5) * 0.55, 0.90));
-        c2 = UiHex(UiHslToRgb(th.h + 16.0, std::min(ts, 0.55) * 0.60, 0.80));
     }
     UiPalette pal = incognito_
-        ? UiResolvePalette(theme, c1, c2, settings_.inc_accent, settings_.inc_glass, settings_.inc_anim, true, sys_light_)
-        : UiResolvePalette(theme, c1, c2, settings_.ui_accent, settings_.ui_glass, settings_.ui_anim, false, sys_light_);
+        ? UiResolvePalette(theme, c1, settings_.inc_accent, settings_.inc_anim, true, sys_light_)
+        : UiResolvePalette(theme, c1, settings_.ui_accent, settings_.ui_anim, false, sys_light_);
     if (have_tint && !wall_bright) {
         const UiRgb WHITE{255, 255, 255};
         double s = ts;
         if (pal.dark) {
             pal.bg1 = UiHslToRgb(th.h, s * 0.62, 0.085);
-            pal.bg2 = UiHslToRgb(th.h + 18.0, s * 0.78, 0.24);
+            pal.bg2 = UiHslToRgb(th.h, std::min(s * 0.62, 0.62), 0.225);
             pal.cardBase = UiMix(pal.bg1, pal.bg2, 0.50);
             pal.panel = UiMix(pal.bg1, pal.bg2, 0.58);
         } else {
             pal.bg1 = UiHslToRgb(th.h, std::min(s, 0.5) * 0.55, 0.90);
-            pal.bg2 = UiHslToRgb(th.h + 16.0, std::min(s, 0.55) * 0.60, 0.80);
+            pal.bg2 = UiHslToRgb(th.h + 6.0, std::min(s, 0.5) * 0.55 * 0.58, 0.885);
             pal.cardBase = UiMix(WHITE, pal.bg2, 0.34);
             pal.panel = UiMix(WHITE, pal.bg2, 0.42);
         }
@@ -14933,6 +15279,7 @@ void App::RevealWindow() {
     if (start_transparent_) {
         start_transparent_ = false;
         SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+        ApplySeeThrough();   // see-through transparency, when enabled, dims the window right from its first frame
         if (show_cmd_ == SW_SHOWMAXIMIZED) ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
         else if (show_cmd_ == SW_SHOWMINIMIZED) ShowWindow(hwnd_, SW_SHOWMINIMIZED);
     }
@@ -15044,7 +15391,13 @@ void App::AfterSettingsChanged() {
     if (settings_loaded_) EnsureWallLum(CurrentWallToken());
     chrome_h_ = CalcChromeHeight();
     UpdateWallpaperTimer();
+    RequestThemePalette();   // rebuild the palette first when the wallpaper changed; applies async
     ApplyWindowTheme();
+    ApplySeeThrough();
+    SyncPageRecolor();
+    SyncPeekMod();
+    PushPeekTheme();
+    PushCmdBarTheme();
     Layout();
     BroadcastNewTabState();
     BroadcastSettingsState();
@@ -15198,6 +15551,25 @@ static void WallSetTint(const std::wstring& name, const std::wstring& tint, std:
     *tintsField = tints;
 }
 
+
+// Deletes the picture file (and poster + tint entry) behind an "img:<name>" wallpaper token.
+static void WallDeleteTokenFile(const std::wstring& uiDir, const std::wstring& token, std::wstring* tintsField) {
+    if (token.rfind(L"img:", 0) != 0) return;
+    std::wstring name = token.substr(4);
+    if (name.empty() || name.find(L"..") != std::wstring::npos || name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) return;
+    DeleteFileW((uiDir + L"\\wallpapers\\" + name).c_str());
+    DeleteFileW((uiDir + L"\\wallpapers\\.posters\\" + name + L".poster.jpg").c_str());
+    if (tintsField) {
+        std::vector<std::wstring> items, keep;
+        WallTokens(*tintsField, &items);
+        for (const auto& item : items) {
+            size_t eq = item.find(L'=');
+            std::wstring k2 = eq == std::wstring::npos ? item : item.substr(0, eq);
+            if (k2 != name) keep.push_back(item);
+        }
+        *tintsField = WallJoinTokens(keep, L"");
+    }
+}
 // Older libraries stored only the tint colour of each picture. Sample the current picture once more
 // (WIC, same as on import) so its brightness is stored too and the UI can switch to the light scheme
 // over bright pictures. Runs only when the entry has no "@" part, so normally it costs one string check.
@@ -15223,6 +15595,64 @@ static std::wstring WallAddToLibrary(const std::wstring& library, const std::wst
 }
 
 bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& arg) {
+    if (cmd == L"pickmusic") {
+        // Multi-select picker for background music; tracks are stored pipe-separated and only the
+        // files the user adds here are ever played.
+        std::vector<wchar_t> buf(32768, 0);
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"Music (*.mp3;*.wav;*.wma;*.m4a)\0*.mp3;*.wav;*.wma;*.m4a\0All files (*.*)\0*.*\0";
+        ofn.lpstrFile = buf.data();
+        ofn.nMaxFile = (DWORD)buf.size();
+        ofn.lpstrTitle = L"Add music";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+        if (!GetOpenFileNameW(&ofn)) return false;
+        // Explorer-style multi-select: the first string is the folder when several files are chosen,
+        // otherwise it is the single full path.
+        std::vector<std::wstring> picked;
+        const wchar_t* p = buf.data();
+        std::wstring first = p;
+        p += first.size() + 1;
+        if (*p) {
+            while (*p) { std::wstring nm = p; picked.push_back(first + L"\\" + nm); p += nm.size() + 1; }
+        } else {
+            picked.push_back(first);
+        }
+        if (picked.empty()) return false;
+        std::wstring tracks = settings_.bg_music_tracks == L"-" ? std::wstring() : settings_.bg_music_tracks;
+        for (const auto& fn : picked) {
+            if (fn.empty() || fn.find(L'|') != std::wstring::npos) continue;
+            bool dup = false;
+            size_t pos = 0;
+            while (pos <= tracks.size()) {
+                size_t bar = tracks.find(L'|', pos);
+                std::wstring it = tracks.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos);
+                if (_wcsicmp(it.c_str(), fn.c_str()) == 0) { dup = true; break; }
+                if (bar == std::wstring::npos) break;
+                pos = bar + 1;
+            }
+            if (dup) continue;
+            if (!tracks.empty()) tracks += L"|";
+            tracks += fn;
+        }
+        if (tracks.empty()) return false;
+        settings_.bg_music_tracks = tracks;
+        int cnt = (int)MusicTracks().size();
+        if (settings_.bg_music_index >= cnt) settings_.bg_music_index = cnt > 0 ? cnt - 1 : 0;
+        SaveSettings();
+        RefreshMusic(true);
+        PostStatus(L"Music added");
+        return true;
+    }
+    if (cmd == L"musicnext") {
+        std::vector<std::wstring> tracks = MusicTracks();
+        if (tracks.size() < 2) return false;
+        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
+        SaveSettings();
+        RefreshMusic(true);
+        return true;
+    }
     if (cmd == L"wallnext") {
         if (settings_.wallpaper_mode != L"slideshow") return false;
         return AdvanceWallpaper();
@@ -15251,13 +15681,26 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
         // canvas sampler stays only as a fallback for cases the host cannot sample.
         WallEnsurePoster(dir, name);
         WallSetTint(name, tint, &settings_.wallpaper_tints);
-        settings_.wallpaper_list = WallAddToLibrary(settings_.wallpaper_list, token);
+        // Picture mode holds exactly one picture: adding a new wallpaper replaces and deletes the
+        // old library/slideshow pictures, so an old picture can never reappear after removing it.
+        {
+            std::vector<std::wstring> old, olds;
+            WallTokens(settings_.wallpaper_list, &old);
+            WallTokens(settings_.wallpaper_slideshow, &olds);
+            for (const auto& tk : olds) if (std::find(old.begin(), old.end(), tk) == old.end()) old.push_back(tk);
+            for (const auto& tk : old) if (tk != token) WallDeleteTokenFile(ui_dir_, tk, &settings_.wallpaper_tints);
+            settings_.wallpaper_slideshow.clear();
+            settings_.wallpaper_album.clear();
+            settings_.wallpaper_list = token;
+        }
         settings_.wallpaper_cur = token;
         settings_.wallpaper_mode = L"picture";
         settings_.wallpaper_last = std::to_wstring((long long)time(nullptr));
         if (incognito_) {
             PersistAppearanceKey(L"wallpaper_tints");
             PersistAppearanceKey(L"wallpaper_list");
+            PersistAppearanceKey(L"wallpaper_slideshow");
+            PersistAppearanceKey(L"wallpaper_album");
             PersistAppearanceKey(L"wallpaper_cur");
             PersistAppearanceKey(L"wallpaper_mode");
             PersistAppearanceKey(L"wallpaper_last");
@@ -15331,13 +15774,13 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
     }
     if (cmd == L"wallremove") {
         std::wstring token = Trim(arg);
-        if (token.empty() || token.rfind(L"builtin:", 0) == 0) return false;
+        if (token.empty()) return false;
         std::vector<std::wstring> toks, keep;
         WallTokens(settings_.wallpaper_list, &toks);
         for (const auto& tk : toks) if (tk != token) keep.push_back(tk);
         settings_.wallpaper_list = WallJoinTokens(keep, kWallLibraryDefault);
         // Also drop the picture from the slideshow album (an emptied album leaves the slideshow
-        // with no folder chosen, which shows the plain gradient until a folder is picked).
+        // with no folder chosen, which shows the plain background until a folder is picked).
         std::vector<std::wstring> stoks, skeep;
         WallTokens(settings_.wallpaper_slideshow, &stoks);
         bool hadAlbum = !stoks.empty();
@@ -15449,9 +15892,17 @@ void App::RemoveMruTab(int id) {
 }
 
 void App::ApplyFontSizeToTab(Tab* t) {
-    if (!t || !t->webview || t->is_newtab || t->is_settings || t->is_extensions) return;
+    if (!t || !t->webview) return;
     int fs = settings_.font_size;
     if (fs != 12 && fs != 14 && fs != 16 && fs != 20 && fs != 24) fs = 16;
+    if (t->is_newtab || t->is_settings || t->is_extensions) {
+        // Internal pages are the browser interface: scale the whole page so Font size changes the UI.
+        double z = (double)fs / 16.0;
+        wchar_t zb[32]; swprintf(zb, 32, L"%.4f", z);
+        std::wstring js = std::wstring(L"(function(){try{document.documentElement.style.zoom='") + zb + L"';}catch(e){}})();";
+        t->webview->ExecuteScript(js.c_str(), nullptr);
+        return;
+    }
     // Medium (16) is the default and must leave the page's own root font-size alone: sites like
     // YouTube set an inline font-size on <html> (e.g. 62.5%) that every rem-sized element depends
     // on, so clearing it inflated their text. Only a non-default choice overrides the root size,
@@ -15935,6 +16386,8 @@ std::wstring App::SettingsJson() const {
            L",\"keep_sites\":\"" + JsonEscape(settings_.keep_sites) +
            L"\",\"show_toasts\":" + jb(settings_.show_toasts) +
            L",\"swipe_nav\":" + jb(settings_.swipe_nav) +
+           L",\"peek_mod\":\"" + JsonEscape(settings_.peek_mod) + L"\"" +
+            L",\"peek_enabled\":" + jb(settings_.peek_enabled) +
         L",\"containers\":" + jb(settings_.containers) +
            L",\"density\":\"" + JsonEscape(settings_.density) +
            L"\",\"shortcuts\":\"" + JsonEscape(settings_.shortcuts) +
@@ -15958,14 +16411,10 @@ std::wstring App::SettingsJson() const {
            L"\",\"pinned_exts\":\"" + JsonEscape(settings_.pinned_exts) +
            L"\",\"theme_mode\":\"" + JsonEscape(settings_.theme_mode) +
            L"\",\"ui_c1\":\"" + JsonEscape(settings_.ui_c1) +
-           L"\",\"ui_c2\":\"" + JsonEscape(settings_.ui_c2) +
            L"\",\"ui_accent\":\"" + JsonEscape(settings_.ui_accent) +
-           L"\",\"ui_glass\":\"" + JsonEscape(settings_.ui_glass) +
            L"\",\"ui_anim\":\"" + JsonEscape(settings_.ui_anim) +
            L"\",\"inc_c1\":\"" + JsonEscape(settings_.inc_c1) +
-           L"\",\"inc_c2\":\"" + JsonEscape(settings_.inc_c2) +
            L"\",\"inc_accent\":\"" + JsonEscape(settings_.inc_accent) +
-           L"\",\"inc_glass\":\"" + JsonEscape(settings_.inc_glass) +
            L"\",\"inc_anim\":\"" + JsonEscape(settings_.inc_anim) +
             L"\",\"wallpaper_mode\":\"" + JsonEscape(settings_.wallpaper_mode) +
             L"\",\"wallpaper_fit\":\"" + JsonEscape(settings_.wallpaper_fit) +
@@ -15981,7 +16430,16 @@ std::wstring App::SettingsJson() const {
             L",\"chrome_h\":" + std::to_wstring(ContentOffsetCssY()) +
             L",\"content_x\":" + std::to_wstring(ContentOffsetCssX()) +
             L",\"sidebar_x\":" + std::to_wstring(SidebarOffsetCssX()) +
-            L",\"sidebar_y\":" + std::to_wstring(SidebarOffsetCssY()) + L"," + FrameHoleJson() + L"}";
+            L",\"key_sounds\":" + jb(settings_.key_sounds) +
+             L",\"key_sounds_custom\":\"" + JsonEscape(settings_.key_sounds_custom) + L"\"" +
+             L",\"little_blake\":" + jb(settings_.little_blake) +
+            L",\"key_sounds_volume\":" + std::to_wstring(settings_.key_sounds_volume) +
+            L",\"bg_music\":" + jb(settings_.bg_music) +
+            L",\"bg_music_volume\":" + std::to_wstring(settings_.bg_music_volume) +
+            L",\"bg_music_tracks\":\"" + JsonEscape(settings_.bg_music_tracks) + L"\"" +
+            L",\"bg_music_index\":" + std::to_wstring(settings_.bg_music_index) +
+            L",\"bg_music_loop\":" + jb(settings_.bg_music_loop) +
+            L",\"sidebar_y\":" + std::to_wstring(SidebarOffsetCssY()) + L"," + ThemeSettingsJson() + L"," + FrameHoleJson() + L"}";
 }
 
 // Physical pixels -> CSS pixels with two decimals (fractional DPI scales such as 125% stay exact).
@@ -16065,8 +16523,10 @@ std::wstring App::FrameHoleJson() const {
 // It stays on while the auto-hide top bar is hidden (the layer then only paints the frame ring), so
 // revealing the toolbar is a repaint inside an already-present WebView instead of a surface resize.
 bool App::FrameBackdropOn() const {
+    // Split View needs the full-window chrome layer even without the rounded frame: it draws the
+    // pane rings, handles, address strips and the backdrop between panes.
     return ui_child_ != nullptr && ui_controller_ != nullptr && ui_webview_ != nullptr &&
-        settings_.rounded_frame && !fullscreen_ && !minimized_;
+        (settings_.rounded_frame || SplitOn()) && !fullscreen_ && !minimized_;
 }
 
 int App::WinWidthCss() const {
@@ -16213,6 +16673,17 @@ std::wstring App::BuildSettingsPageJson() {
     s += L"],\"downloads\":" + DownloadsJson(100) +
          L",\"shields\":" + lb::Utf8ToWide(sh) +
          L",\"cloud\":" + CloudJson() +
+         L",\"musicTracks\":[";
+    {
+        std::vector<std::wstring> mt = MusicTracks();
+        for (size_t i = 0; i < mt.size(); ++i) {
+            if (i) s += L",";
+            size_t sl = mt[i].find_last_of(L"\\/");
+            std::wstring nm = sl == std::wstring::npos ? mt[i] : mt[i].substr(sl + 1);
+            s += L"{\"name\":\"" + JsonEscape(nm) + L"\",\"path\":\"" + JsonEscape(mt[i]) + L"\"}";
+        }
+    }
+    s += L"],\"musicIndex\":" + std::to_wstring(settings_.bg_music_index) +
          L",\"appVersion\":\"" + JsonEscape(AppVersionString()) + L"\"" +
          L",\"update\":" + BuildUpdateJson() + L"}";
     return s;
@@ -16936,12 +17407,38 @@ void App::ShowTabContextMenu(int tab_id, int screen_x, int screen_y) {
         tabctx_screen_x_ = MulDiv(screen_x, dpi, 96);
         tabctx_screen_y_ = MulDiv(screen_y, dpi, 96);
     }
+    tabctx_key_ = L"tabctx";
     active_sub_key_ = L"tabctx";
     submenu_pending_show_ = true;
     if (!submenu_ready_) return;
     std::wstring state_json = BuildStateJson();
     submenu_webview_->PostWebMessageAsJson(state_json.c_str());
     std::wstring j = L"{\"type\":\"showsub\",\"key\":\"tabctx\",\"tabId\":" + std::to_wstring(tab_id) + L"}";
+    submenu_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+// Context menu of a pane, opened from the address label in the pane footer. It reuses the submenu
+// popup (and its placement logic) but shows the "pane" page: layouts for the current pane count,
+// swap panes, separate the page, close the pane.
+void App::ShowPaneMenu(int tab_id, int screen_x, int screen_y) {
+    if (!env_ || shutting_down_ || !FindTab(tab_id)) return;
+    HideMenu();
+    EnsurePopupWindows();
+    // The pane whose address label was clicked is the focused pane from now on.
+    if (active_id_ != tab_id && SplitOn() && split_layout_.HasTab(tab_id)) SplitFocusPane(tab_id, true);
+    tabctx_mode_ = true;
+    tabctx_id_ = tab_id;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    tabctx_screen_x_ = MulDiv(screen_x, dpi, 96);
+    tabctx_screen_y_ = MulDiv(screen_y, dpi, 96);
+    tabctx_key_ = L"pane";
+    active_sub_key_ = L"pane";
+    submenu_pending_show_ = true;
+    if (!submenu_ready_) return;
+    std::wstring state_json = BuildStateJson();
+    submenu_webview_->PostWebMessageAsJson(state_json.c_str());
+    std::wstring j = L"{\"type\":\"showsub\",\"key\":\"pane\",\"tabId\":" + std::to_wstring(tab_id) + L"}";
     submenu_webview_->PostWebMessageAsJson(j.c_str());
 }
 
@@ -17034,8 +17531,8 @@ const int kToastLift = 8;
 inline double ToastEaseOut(double t) { double u = 1.0 - t; return 1.0 - u * u * u; }
 }
 
-void App::ShowToastPopup(const std::wstring& text) {
-    if (!hwnd_ || shutting_down_ || text.empty() || !settings_.show_toasts) return;
+void App::ShowToastPopup(const std::wstring& text, bool force) {
+    if (!hwnd_ || shutting_down_ || text.empty() || (!settings_.show_toasts && !force)) return;
     if (!toast_hwnd_) {
         toast_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                       kToastClass, L"", WS_POPUP,
@@ -17160,30 +17657,43 @@ void App::ApplyUiHoleRegion(int w, int h) {
     UINT dpi = GetDpiForWindow(hwnd_);
     if (!dpi) dpi = 96;
     int radpx = MulDiv(10, dpi, 96);
-    RECT cr = FrameHoleRect();
+    // One hole for a single page; with Split View every pane page is cut out of the layer, so the
+    // strips between the panes (rings, handles, address labels, gaps) stay visible and clickable.
+    std::vector<RECT> holes;
+    if (SplitOn()) holes = split_hole_rcs_;
+    else holes.push_back(FrameHoleRect());
+    if (holes.empty()) on = false;
     if (!on) {
         if (ui_region_on_) {
             SetWindowRgn(ui_child_, nullptr, TRUE);
             ui_region_on_ = false;
             ui_region_rc_ = {0, 0, 0, 0};
+            ui_region_rcs_.clear();
             ui_region_rad_ = 0;
         }
         return;
     }
-    if (ui_region_on_ && ui_region_rad_ == radpx && EqualRect(&cr, &ui_region_rc_)) return;
-    HRGN full = CreateRectRgn(0, 0, w, h);
-    HRGN hole = CreateRoundRectRgn(cr.left, cr.top, cr.right, cr.bottom, radpx * 2, radpx * 2);
-    HRGN out = (full && hole) ? CreateRectRgn(0, 0, 0, 0) : nullptr;
-    if (out && CombineRgn(out, full, hole, RGN_DIFF) != ERROR) {
+    bool same = ui_region_on_ && ui_region_rad_ == radpx && ui_region_rcs_.size() == holes.size();
+    for (size_t i = 0; same && i < holes.size(); ++i) same = EqualRect(&ui_region_rcs_[i], &holes[i]) != 0;
+    if (same) return;
+    HRGN out = CreateRectRgn(0, 0, w, h);
+    bool ok = out != nullptr;
+    for (size_t i = 0; ok && i < holes.size(); ++i) {
+        HRGN hole = CreateRoundRectRgn(holes[i].left, holes[i].top, holes[i].right, holes[i].bottom, radpx * 2, radpx * 2);
+        if (hole) {
+            if (CombineRgn(out, out, hole, RGN_DIFF) == ERROR) ok = false;
+            DeleteObject(hole);
+        }
+    }
+    if (ok) {
         SetWindowRgn(ui_child_, out, TRUE); // the window owns the region now
         ui_region_on_ = true;
-        ui_region_rc_ = cr;
+        ui_region_rc_ = holes[0];
+        ui_region_rcs_ = holes;
         ui_region_rad_ = radpx;
     } else if (out) {
         DeleteObject(out);
     }
-    if (full) DeleteObject(full);
-    if (hole) DeleteObject(hole);
 }
 
 // --- Sidebar toggle freeze-frame mask --------------------------------------------------------------
@@ -17228,7 +17738,7 @@ void App::MaybeBeginSideMask(const RECT& new_rc) {
     if (fullscreen_ || minimized_ || pending_show_ || shutting_down_) return;
     if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
     if (CloseConfirmActive()) return;
-    if (split_other_id_ > 0 && split_other_id_ != active_id_ && FindTab(split_other_id_)) return;
+    if (SplitOn()) return;
     Tab* t = ActiveTab();
     if (!t || !t->controller || !t->visible || !t->has_bounds || t->id != active_id_) return;
     const RECT ob = last_content_rc_;
@@ -18043,6 +18553,8 @@ void App::SetFullscreen(bool on) {
         }
     } else {
         fullscreen_ = false;
+        edge_top_revealed_ = false;
+        edge_side_revealed_ = false;
         int corner = 2; // DWMWCP_ROUND
         DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));
         SetWindowLongPtrW(hwnd_, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
@@ -18050,6 +18562,7 @@ void App::SetFullscreen(bool on) {
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     }
+    UpdateFramelessTimer();
     ApplyWindowTheme();
     Layout();
     ScheduleState();
@@ -18059,13 +18572,29 @@ void App::ToggleFullscreen() {
     SetFullscreen(!fullscreen_);
 }
 
+// A page in a split pane received focus (the user clicked inside it): follow it with the focused
+// pane so the toolbar, shortcuts and the accent ring match the page that is being used.
+void App::OnPaneGotFocus(int id) {
+    if (!SplitOn() || !split_layout_.HasTab(id)) return;
+    if (active_id_ == id) return;
+    if (shutting_down_) return;
+    SplitFocusPane(id, false);
+}
+
 void App::OnTabFullScreenChanged(int id) {
     Tab* t = FindTab(id);
-    if (!t || !t->webview || id != active_id_) return;
+    if (!t || !t->webview) return;
+    if (id != active_id_) return;
     BOOL fs = FALSE;
-    if (SUCCEEDED(t->webview->get_ContainsFullScreenElement(&fs))) {
-        SetFullscreen(fs != FALSE);
+    if (FAILED(t->webview->get_ContainsFullScreenElement(&fs))) return;
+    // In Split View a fullscreen video fills its own pane first, never the whole window.
+    // If the split was created during a fullscreen video, leaving fullscreen still leaves window
+    // fullscreen so the browser can never get stuck there.
+    if (SplitOn()) {
+        if (!fs && fullscreen_) SetFullscreen(false);
+        return;
     }
+    SetFullscreen(fs != FALSE);
 }
 
 void App::LaunchWindowUrl(const std::wstring& url) {
@@ -18180,7 +18709,6 @@ void App::NewTabBelow(int id) {
     active_id_ = nid;
     if (env_) CreateTabController(nid);
     Layout();
-    ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
 }
 
@@ -18195,7 +18723,7 @@ void App::MoveTabToNewWindow(int id) {
 void App::HibernateOtherTabs(int id) {
     int count = 0, audio = 0;
     for (auto& t : tabs_) {
-        if (t->id != id && t->id != active_id_ && t->id != split_other_id_ && !t->suspended && !t->is_newtab && !t->is_settings && !t->is_extensions) {
+        if (t->id != id && t->id != active_id_ && !SplitHasTab(t->id) && !t->suspended && !t->is_newtab && !t->is_settings && !t->is_extensions) {
             // Tabs that are playing audio keep running in the background instead of being frozen.
             if (t->playing_audio) { audio++; continue; }
             SuspendTab(t.get(), true);
@@ -18210,7 +18738,12 @@ void App::HibernateTab(int id) {
     Tab* t = FindTab(id);
     if (!t || t->id == active_id_ || t->is_newtab || t->is_settings || t->is_extensions) return;
     if (t->playing_audio) { PostStatus(L"Tabs playing audio are not hibernated"); return; }
-    if (split_other_id_ == id) split_other_id_ = 0;
+    if (SplitHasTab(id)) {
+        // A pane cannot be frozen: it leaves the split (its space goes to the neighbour) and the
+        // tab stays open in the strip, hibernated.
+        SplitRemovePane(id);
+        Layout();
+    }
     SuspendTab(t, true);
     PostStatus(L"Tab hibernated");
     ScheduleState();
@@ -18274,11 +18807,136 @@ std::wstring App::GroupsJson() const {
     return s;
 }
 
-void App::SwapSplitPanes() {
-    if (split_other_id_ == 0 || !FindTab(split_other_id_)) return;
-    std::swap(active_id_, split_other_id_);
+// ---------------------------------------------------------------------------
+// Split View host core: layout tree, focus, drop targets, presets, persistence
+// ---------------------------------------------------------------------------
+bool App::SplitOn() const { return split_layout_.PaneCount() > 1; }
+
+bool App::SplitHasTab(int id) const { return split_layout_.HasTab(id); }
+
+// The "other" pane shown beside the focused one (next pane in tree order). 0 when not split.
+int App::SplitOtherId() const {
+    if (!SplitOn()) return 0;
+    auto ts = split_layout_.Tabs();
+    if (ts.size() < 2) return 0;
+    size_t i = 0;
+    for (; i < ts.size(); ++i) if (ts[i] == active_id_) break;
+    if (i >= ts.size()) {
+        for (i = 0; i < ts.size(); ++i) if (ts[i] == split_focus_) break;
+    }
+    if (i >= ts.size()) i = 0;
+    return ts[(i + 1) % ts.size()];
+}
+
+// Keep the tree in step with the tab list and the focused pane:
+//  - dead tabs leave the tree;
+//  - the active tab, when it is not in the tree, takes over the focused pane's slot (so switching
+//    to a tab outside the split shows it in place instead of tearing the split down);
+//  - one page left means the split has ended.
+void App::SplitEnsure() {
+    if (tabs_.empty()) { split_layout_.Clear(); split_focus_ = 0; return; }
+    auto ts = split_layout_.Tabs();
+    for (int id : ts) {
+        if (!FindTab(id)) split_layout_.RemoveTab(id);
+    }
+    if (split_layout_.Empty()) {
+        if (FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+        split_focus_ = active_id_;
+        return;
+    }
+    ts = split_layout_.Tabs();
+    if (!split_layout_.HasTab(split_focus_)) split_focus_ = ts[0];
+    if (FindTab(active_id_) && !split_layout_.HasTab(active_id_)) {
+        split_layout_.ReplaceTab(split_focus_, active_id_);
+        split_focus_ = active_id_;
+    }
+    if (split_layout_.HasTab(active_id_)) split_focus_ = active_id_;
+}
+
+void App::SplitFocusPane(int id, bool focus_content) {
+    if (id <= 0 || !FindTab(id)) return;
+    if (side_mask_active_) EndSideMask(false);
+    HideShieldsPanel();
+    if (searchbar_open_) CloseFloatingSearch(false);
+    if (split_layout_.HasTab(id)) split_focus_ = id;
+    active_id_ = id;
+    TouchMruTab(id);
+    Layout();
+    if (focus_content && !overlay_open_) FocusActiveContent();
+    ScheduleState();
+}
+
+// Put a tab into the layout beside targetTab on the given edge (0 left, 1 right, 2 top, 3 bottom).
+// Refuses a fifth pane with a short message. Returns false when nothing changed.
+bool App::SplitAddPane(int newTab, int targetTab, int edge) {
+    if (newTab <= 0 || !FindTab(newTab)) return false;
+    if (edge < 0 || edge > 3) edge = 1;
+    if (!FindTab(targetTab) || targetTab == newTab) targetTab = active_id_;
+    if (split_layout_.Empty() && FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+    if (!split_layout_.HasTab(targetTab)) {
+        // Target is not a pane (yet): start from the active pane.
+        if (FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+        targetTab = active_id_;
+    }
+    if (targetTab == newTab) return false;
+    int r = split_layout_.InsertAt(newTab, targetTab, edge);
+    if (r == 5) { ShowToastPopup(L"Split View shows up to 4 pages at once", true); return false; }   // always shown: direct feedback for a refused drop
+    if (r == 3) return false;
+    split_focus_ = newTab;
+    active_id_ = newTab;
+    TouchMruTab(newTab);
     Layout();
     ScheduleState();
+    return true;
+}
+
+// Take a tab out of the split; its space goes to the neighbour. When it was the focused pane the
+// neighbour takes focus. The tab itself stays open in the tab strip.
+void App::SplitRemovePane(int id) {
+    if (!split_layout_.HasTab(id)) return;
+    auto before = split_layout_.Tabs();
+    int neighbour = 0;
+    if (before.size() > 1) {
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (before[i] == id) { neighbour = before[(i + 1) % before.size()]; break; }
+        }
+    }
+    split_layout_.RemoveTab(id);
+    if (split_layout_.Empty()) {
+        if (FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+        split_focus_ = active_id_;
+        return;
+    }
+    if (active_id_ == id || !FindTab(active_id_)) {
+        if (neighbour && FindTab(neighbour)) active_id_ = neighbour;
+    }
+    if (!split_layout_.HasTab(split_focus_) || split_focus_ == id) {
+        split_focus_ = split_layout_.HasTab(active_id_) ? active_id_ : split_layout_.FirstTab();
+    }
+}
+
+void App::SplitApplyPreset(int preset) {
+    if (!SplitOn()) return;
+    if (split_layout_.ApplyPreset(preset)) {
+        Layout();
+        ScheduleState();
+    }
+}
+
+void App::SwapSplitPanes() {
+    if (!SplitOn()) return;
+    auto ts = split_layout_.Tabs();
+    if (ts.size() < 2) return;
+    int a = split_layout_.HasTab(active_id_) ? active_id_ : ts[0];
+    size_t i = 0;
+    for (; i < ts.size(); ++i) if (ts[i] == a) break;
+    int b = ts[(i + 1) % ts.size()];
+    if (split_layout_.SwapTabs(a, b)) {
+        // Focus follows the page the user was looking at into its new position.
+        split_focus_ = active_id_;
+        Layout();
+        ScheduleState();
+    }
 }
 
 void App::SaveActivePage() {
@@ -18296,38 +18954,355 @@ void App::SaveActivePage() {
 
 void App::ToggleSplitView(int id) {
     if (id <= 0) return;
-    if (split_other_id_ > 0 && (id == split_other_id_ || (id == active_id_ && split_other_id_ > 0))) {
-        SeparateSplitView();
+    if (id != active_id_ && split_layout_.HasTab(id)) {
+        // The tab is already a pane: clicking "split" on it just focuses it.
+        SplitFocusPane(id, true);
         return;
     }
     if (id == active_id_) {
-        // Pick another existing tab, or create a new tab beside active.
+        if (SplitOn()) {
+            // Same button toggles the split off: the focused page keeps the whole area.
+            SeparateSplitView();
+            return;
+        }
+        // Add the next existing tab beside the active page, or open a fresh tab when alone.
+        int other = 0;
         for (auto& tb : tabs_) {
-            if (tb->id != active_id_) { split_other_id_ = tb->id; break; }
+            if (tb->id != active_id_) { other = tb->id; break; }
         }
-        if (split_other_id_ == 0) {
-            auto nt = std::make_unique<Tab>();
-            nt->id = next_id_++;
-            nt->pending_url = CurrentNewTabUrl();
-            nt->is_newtab = true;
-            nt->title = L"New Tab";
-            split_other_id_ = nt->id;
-            int nid = nt->id;
-            tabs_.push_back(std::move(nt));
-            if (env_) CreateTabController(nid);
+        if (other == 0) {
+            if (!env_) return;
+            NewTab();                       // becomes active
+            int nid = active_id_;
+            // The new tab is the active one now; put the original page back in focus as the first pane.
+            other = active_id_;
+            int first = 0;
+            for (auto& tb : tabs_) if (tb->id != other && !first) first = tb->id;
+            if (!first) return;
+            split_layout_.SetSingle(first);
+            split_focus_ = first;
+            active_id_ = first;
+            if (!SplitAddPane(other, first, 1)) { /* refusal leaves a single page */ }
+            return;
         }
-    } else {
-        split_other_id_ = id;
+        SplitAddPane(other, active_id_, 1);
+        return;
     }
+    // A different tab was chosen from the tab strip / tab menu: it joins the split beside the
+    // focused pane (on the right), or takes the focused pane's place when applicable.
+    if (!SplitAddPane(id, active_id_, 1)) {
+        // Already shown? Then focus it.
+        if (split_layout_.HasTab(id)) SplitFocusPane(id, true);
+    }
+}
+
+void App::SeparateSplitView() {
+    if (split_layout_.Empty()) return;
+    int keep = FindTab(active_id_) ? active_id_ : split_layout_.FirstTab();
+    if (split_layout_.PaneCount() <= 1 && split_layout_.FirstTab() == keep) return;
+    split_layout_.SetSingle(keep);
+    split_focus_ = keep;
     Layout();
     ScheduleState();
 }
 
-void App::SeparateSplitView() {
-    if (split_other_id_ == 0) return;
-    split_other_id_ = 0;
+// Pane geometry and labels for the chrome page: everything it needs to draw the pane rings, the
+// handle strip on top and the address strip at the bottom of every pane (CSS px).
+std::wstring App::PanesJson() const {
+    if (!SplitOn()) return L"[]";
+    std::wstring s = L"[";
+    bool first = true;
+    for (const auto& p : panes_) {
+        Tab* t = nullptr;   // const-safe lookup: FindTab itself is not const
+        for (const auto& tt : tabs_) { if (tt->id == p.tab) { t = tt.get(); break; } }
+        if (!t) continue;
+        if (!first) s += L",";
+        first = false;
+        std::wstring title = t->is_newtab ? std::wstring(L"New Tab") : (t->is_extensions ? std::wstring(L"Extensions") : (t->is_settings ? std::wstring(L"Settings") : t->title));
+        if (title.empty()) title = t->is_newtab ? L"New Tab" : (t->is_extensions ? L"Extensions" : (t->is_settings ? L"Settings" : (t->url.empty() ? L"New Tab" : HostLabel(t->url))));
+        std::wstring disp_url = t->is_newtab ? std::wstring() : (t->is_extensions ? std::wstring(L"lite://extensions") : (t->is_settings ? std::wstring(L"lite://settings") : t->url));
+        if (disp_url.size() > 160) disp_url = disp_url.substr(0, 160) + L"\u2026";
+        const lbsplit::Rect& c = p.cell;
+        const lbsplit::Rect& h = p.hole;
+        s += L"{\"id\":" + std::to_wstring(p.tab) +
+             L",\"focused\":" + (p.tab == active_id_ ? L"true" : L"false") +
+             L",\"x\":" + CssPx(h.l) + L",\"y\":" + CssPx(h.t) + L",\"w\":" + CssPx(h.w()) + L",\"h\":" + CssPx(h.h()) +
+             L",\"hx\":" + CssPx(c.l) + L",\"hy\":" + CssPx(c.t) + L",\"hw\":" + CssPx(c.w()) + L",\"hh\":" + CssPx(std::max(0, h.t - c.t)) +
+             L",\"fx\":" + CssPx(c.l) + L",\"fy\":" + CssPx(h.b) + L",\"fw\":" + CssPx(c.w()) + L",\"fh\":" + CssPx(std::max(0, c.b - h.b)) +
+             L",\"cx\":" + CssPx(c.l) + L",\"cy\":" + CssPx(c.t) + L",\"cw\":" + CssPx(c.w()) + L",\"ch\":" + CssPx(c.h()) +
+             L",\"title\":\"" + JsonEscape(title) + L"\",\"url\":\"" + JsonEscape(disp_url) + L"\"}";
+    }
+    s += L"]";
+    return s;
+}
+
+// Divider handles between panes for the chrome overlay: the gap rectangles (CSS px) with the
+// layout node they resize. Empty for a reflowed grid (display only, nothing to resize).
+std::wstring App::DividersJson() const {
+    if (!SplitOn() || split_dividers_.empty()) return L"[]";
+    std::wstring s = L"[";
+    bool first = true;
+    for (const auto& d : split_dividers_) {
+        if (!first) s += L",";
+        first = false;
+        s += L"{\"n\":" + std::to_wstring(d.node) + L",\"hz\":" + (d.horizontal ? L"true" : L"false") +
+             L",\"x\":" + CssPx(d.rc.l) + L",\"y\":" + CssPx(d.rc.t) + L",\"w\":" + CssPx(d.rc.w()) + L",\"h\":" + CssPx(d.rc.h()) + L"}";
+    }
+    s += L"]";
+    return s;
+}
+
+// A divider handle in the chrome layer is being dragged: move the split at the pointer. The chrome
+// page sends pointer positions in CSS pixels; window geometry is in physical pixels.
+void App::SplitDividerDragTo(int sx, int sy) {
+    if (!split_div_drag_ || split_div_node_ < 0 || !hwnd_) return;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    POINT pt{MulDiv(sx, dpi, 96), MulDiv(sy, dpi, 96)};
+    ScreenToClient(hwnd_, &pt);
+    bool rf = settings_.rounded_frame && !fullscreen_;
+    int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
+    int min_pane = MulDiv(160, dpi, 96);
+    const RECT& cr = last_content_rc_;
+    lbsplit::Rect content{cr.left, cr.top, cr.right, cr.bottom};
+    // DragDivider clamps to the minimum pane size; Layout() then moves the pages.
+    // Divider.horizontal means a horizontal strip (panes stacked): the pointer's y moves it; otherwise x.
+    if (split_layout_.DragDivider(split_div_node_, split_div_horiz_ ? pt.y : pt.x, content, gap, min_pane)) {
+        Layout();
+        // Layout() moves the pages but does not push state on its own: tell the chrome layer so the
+        // pane rings, handles and divider gaps follow the new geometry while the drag is running.
+        ScheduleState();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+// --- Split View persistence ---------------------------------------------------------------
+// split_restore.txt keeps the layout tree and, for every pane in leaf order, the page address.
+// Restoring reuses tabs that are already open with that address and opens the rest, so a window
+// closed with a split comes back the same way without reloading anything that was already there.
+std::wstring App::SplitRestorePath() const {
+    return data_dir_ + L"\\split_restore.txt";
+}
+
+void App::SplitSaveState() {
+    if (incognito_ || !workspace_id_.empty() || data_dir_.empty()) return;
+    std::wstring content;
+    if (SplitOn()) {
+        content = L"tree " + split_layout_.Serialize() + L"\r\n";
+        for (int id : split_layout_.Tabs()) {
+            Tab* t = FindTab(id);
+            std::wstring u;
+            if (t && !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url)) u = t->url;
+            content += L"pane " + std::to_wstring(id) + L"\t" + u + L"\r\n";
+        }
+    }
+    if (content == split_saved_sig_) return;
+    split_saved_sig_ = content;
+    if (content.empty()) DeleteFileW(SplitRestorePath().c_str());
+    else lb::WriteFileUtf8Atomic(SplitRestorePath(), lb::WideToUtf8(content));
+}
+
+void App::SplitTryRestore() {
+    if (incognito_ || !workspace_id_.empty() || data_dir_.empty() || !env_) return;
+    std::string raw;
+    if (!lb::ReadFileUtf8(data_dir_ + L"\\split_restore.txt", &raw)) return;
+    std::wstring text = lb::Utf8ToWide(raw);
+    std::wstring tree;
+    std::vector<std::wstring> urls;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = nl == std::wstring::npos ? text.size() : nl + 1;
+        if (line.rfind(L"tree ", 0) == 0) tree = Trim(line.substr(5));
+        else if (line.rfind(L"pane ", 0) == 0) {
+            size_t tab = line.find(L'\t', 5);
+            urls.push_back(tab == std::wstring::npos ? std::wstring() : Trim(line.substr(tab + 1)));
+        }
+    }
+    if (tree.empty() || urls.size() < 2) return;
+    // Leaf ids in the serialized tree, in leaf order, to pair with the saved addresses.
+    std::vector<int> oldIds;
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i] != L'L') continue;
+        size_t e = i + 1;
+        while (e < tree.size() && tree[e] >= L'0' && tree[e] <= L'9') e++;
+        if (e == i + 1) continue;
+        oldIds.push_back(_wtoi(tree.substr(i + 1, e - i - 1).c_str()));
+        i = e - 1;
+    }
+    if (oldIds.size() != urls.size()) return;
+    std::vector<int> newIds(oldIds.size(), 0);
+    std::vector<int> claimed;
+    for (size_t i = 0; i < urls.size(); ++i) {
+        int found = 0;
+        if (!urls[i].empty()) {
+            for (auto& t : tabs_) {
+                if (t->is_newtab || t->is_settings || t->is_extensions) continue;
+                if (t->url != urls[i]) continue;
+                if (std::find(claimed.begin(), claimed.end(), t->id) != claimed.end()) continue;
+                found = t->id;
+                break;
+            }
+        }
+        if (!found) {
+            int want = next_id_;            // NewTab takes the next id
+            NewTab(urls[i]);                // a saved empty address opens a fresh New Tab
+            found = want;
+        }
+        claimed.push_back(found);
+        newIds[i] = found;
+    }
+    // Rewrite the leaf ids of the tree string to the tabs that carry each page now.
+    std::wstring mapped;
+    size_t li = 0;
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i] == L'L' && li < newIds.size()) {
+            size_t e = i + 1;
+            while (e < tree.size() && tree[e] >= L'0' && tree[e] <= L'9') e++;
+            if (e > i + 1) {
+                mapped += L"L" + std::to_wstring(newIds[li++]);
+                i = e - 1;
+                continue;
+            }
+        }
+        mapped += tree[i];
+    }
+    lbsplit::Layout lay;
+    if (!lbsplit::Layout::Deserialize(mapped, lay) || lay.PaneCount() < 2) return;
+    split_layout_ = lay;
+    if (!split_layout_.HasTab(active_id_)) active_id_ = newIds[0];
+    split_focus_ = active_id_;
     Layout();
     ScheduleState();
+}
+
+// --- Split View geometry helpers -----------------------------------------------------------
+int App::SplitHitPane(POINT pt_client) const {
+    for (size_t i = 0; i < panes_.size(); ++i) {
+        const lbsplit::Rect& c = panes_[i].cell;
+        if (pt_client.x >= c.l && pt_client.x < c.r && pt_client.y >= c.t && pt_client.y < c.b) return (int)i;
+    }
+    return -1;
+}
+
+// Which edge of the pane the pointer is closest to (0 left, 1 right, 2 top, 3 bottom).
+int App::SplitEdgeAt(int paneIndex, POINT pt_client) const {
+    if (paneIndex < 0 || paneIndex >= (int)panes_.size()) return -1;
+    const lbsplit::Rect& c = panes_[paneIndex].cell;
+    double w = std::max(1, c.w()), h = std::max(1, c.h());
+    double nx = ((double)pt_client.x - c.l) / w - 0.5;
+    double ny = ((double)pt_client.y - c.t) / h - 0.5;
+    if (fabs(nx) >= fabs(ny)) return nx < 0.0 ? 0 : 1;
+    return ny < 0.0 ? 2 : 3;
+}
+
+void App::SplitHideDropPreview() {
+    if (split_preview_hwnd_ && split_preview_on_) ShowWindow(split_preview_hwnd_, SW_HIDE);
+    split_preview_on_ = false;
+    split_drop_target_ = 0;
+    split_drop_edge_ = -1;
+}
+
+// While a tab or pane handle is dragged, show a translucent preview over the half of the pane the
+// page would take if it were released now.
+void App::SplitUpdateDropPreview(int sx, int sy) {
+    if (!hwnd_ || !SplitOn() || split_drag_tab_ <= 0 || !FindTab(split_drag_tab_)) { SplitHideDropPreview(); return; }
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    // Pages report pointer positions in CSS pixels; window geometry is in physical pixels.
+    POINT p{MulDiv(sx, dpi, 96), MulDiv(sy, dpi, 96)};
+    ScreenToClient(hwnd_, &p);
+    RECT cl{};
+    GetClientRect(hwnd_, &cl);
+    int idx = -1;
+    if (p.x >= 0 && p.y >= 0 && p.x < cl.right && p.y < cl.bottom && p.y >= chrome_h_) idx = SplitHitPane(p);
+    if (idx >= 0 && panes_[idx].tab == split_drag_tab_) idx = -1;   // dropping a pane on itself does nothing
+    if (idx < 0) { SplitHideDropPreview(); return; }
+    int edge = SplitEdgeAt(idx, p);
+    split_drop_target_ = panes_[idx].tab;
+    split_drop_edge_ = edge;
+    const lbsplit::Rect& c = panes_[idx].cell;
+    RECT pr{c.l, c.t, c.r, c.b};
+    if (edge == 0) pr.right = c.l + c.w() / 2;
+    else if (edge == 1) pr.left = c.l + c.w() / 2;
+    else if (edge == 2) pr.bottom = c.t + c.h() / 2;
+    else pr.top = c.t + c.h() / 2;
+    if (split_preview_on_ && EqualRect(&split_preview_rc_, &pr)) return;
+    int pw = std::max(2, (int)(pr.right - pr.left)), ph = std::max(2, (int)(pr.bottom - pr.top));
+    if (!split_preview_hwnd_) {
+        split_preview_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                              kSplitPreviewClass, L"", WS_POPUP, 0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (!split_preview_hwnd_) return;
+    }
+    const UiPalette pal = CurrentPalette();
+    const UiRgb ac = pal.accent2;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = pw;
+    bmi.bmiHeader.biHeight = -ph;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC scr = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(scr);
+    HBITMAP bmp = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp && bits && mem) {
+        HGDIOBJ old_bmp = SelectObject(mem, bmp);
+        memset(bits, 0, (size_t)pw * (size_t)ph * 4);
+        const float rad = (float)MulDiv(10, dpi, 96);
+        const float bw = (float)std::max(2, MulDiv(2, dpi, 96));
+        const float hx = (float)pw * 0.5f, hy = (float)ph * 0.5f;
+        const float bx = std::max(0.0f, hx - rad), by = std::max(0.0f, hy - rad);
+        auto* px = reinterpret_cast<unsigned int*>(bits);
+        for (int y = 0; y < ph; ++y) {
+            for (int x = 0; x < pw; ++x) {
+                float pxx = (float)x + 0.5f, pyy = (float)y + 0.5f;
+                float qx = fabsf(pxx - hx) - bx, qy = fabsf(pyy - hy) - by;
+                float ox = qx > 0.0f ? qx : 0.0f, oy = qy > 0.0f ? qy : 0.0f;
+                float in = std::min(std::max(qx, qy), 0.0f);
+                float d = sqrtf(ox * ox + oy * oy) + in - rad;
+                float aa = 0.5f - d;
+                if (aa <= 0.0f) continue;
+                if (aa > 1.0f) aa = 1.0f;
+                float ring = 1.0f - fabsf(d + bw * 0.5f) / (bw * 0.5f);
+                if (ring < 0.0f) ring = 0.0f;
+                if (ring > 1.0f) ring = 1.0f;
+                float a = aa * (0.16f + 0.74f * ring);
+                a = std::min(1.0f, a);
+                unsigned ia = (unsigned)(a * 255.0f + 0.5f);
+                unsigned ir = (unsigned)std::min((float)ia, (float)ac.r * a + 0.5f);
+                unsigned ig = (unsigned)std::min((float)ia, (float)ac.g * a + 0.5f);
+                unsigned ib = (unsigned)std::min((float)ia, (float)ac.b * a + 0.5f);
+                px[(size_t)y * (size_t)pw + (size_t)x] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+            }
+        }
+        POINT tl{pr.left, pr.top};
+        ClientToScreen(hwnd_, &tl);
+        SIZE sz{pw, ph};
+        POINT pt_src{0, 0};
+        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(split_preview_hwnd_, scr, &tl, &sz, mem, &pt_src, 0, &bf, ULW_ALPHA);
+        SelectObject(mem, old_bmp);
+        ShowWindow(split_preview_hwnd_, SW_SHOWNOACTIVATE);
+        split_preview_on_ = true;
+        split_preview_rc_ = pr;
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    if (scr) ReleaseDC(nullptr, scr);
+}
+
+// Release of a dragged tab or pane handle: the page takes the target pane's edge. A fifth pane is
+// refused with a short message; a no-op when the drop lands on the dragged tab's own pane.
+void App::SplitDropTabOnPane(int tabId, int targetTab, int edge, bool from_pane_drag) {
+    SplitHideDropPreview();
+    if (tabId <= 0 || !FindTab(tabId)) return;
+    if (targetTab <= 0 || !FindTab(targetTab) || targetTab == tabId) return;
+    if (!SplitAddPane(tabId, targetTab, edge)) return;
+    if (!from_pane_drag) split_drop_consumed_ = true;   // the page's tabdetach/tabdropinside that follows is ignored
+    if (!overlay_open_) FocusActiveContent();
 }
 
 void App::CloseOtherTabs(int id) {
@@ -18379,6 +19354,124 @@ void App::CopyTabUrl(int id) {
     CloseClipboard();
 }
 
+// ---------------------------------------------------------------------------
+// Keyboard sounds + background music
+// ---------------------------------------------------------------------------
+void App::LogAudio(const std::string& line) const {
+    if (data_dir_.empty()) return;
+    std::wstring p = data_dir_ + L"\\audio.log";
+    HANDLE h = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[48];
+    wsprintfA(ts, "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string out = std::string(ts) + line + "\r\n";
+    DWORD wr = 0;
+    WriteFile(h, out.data(), (DWORD)out.size(), &wr, nullptr);
+    CloseHandle(h);
+}
+
+std::vector<std::wstring> App::MusicTracks() const {
+    std::vector<std::wstring> out;
+    size_t pos = 0;
+    while (pos <= settings_.bg_music_tracks.size()) {
+        size_t bar = settings_.bg_music_tracks.find(L'|', pos);
+        std::wstring item = Trim(settings_.bg_music_tracks.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos));
+        if (!item.empty()) out.push_back(item);
+        if (bar == std::wstring::npos) break;
+        pos = bar + 1;
+    }
+    return out;
+}
+
+void App::RefreshKeySounds() {
+    if (settings_.key_sounds && !settings_.key_sounds_custom.empty()) {
+        key_sounds_.Shutdown();
+        key_sounds_failed_logged_ = false;
+        return;
+    }
+    if (settings_.key_sounds) {
+        key_sounds_.SetVolume(settings_.key_sounds_volume);
+        if (!key_sounds_.Ready()) {
+            if (!key_sounds_.Init() && !key_sounds_failed_logged_) {
+                key_sounds_failed_logged_ = true;
+                LogAudio("key sounds: no audio output device: " + lb::WideToUtf8(key_sounds_.LastError()));
+            }
+        }
+    } else {
+        key_sounds_.Shutdown();
+        key_sounds_failed_logged_ = false;
+    }
+}
+
+void App::OnKeyPing() {
+    if (!settings_.key_sounds) return;
+    if (!settings_.key_sounds_custom.empty()) {
+        if (GetFileAttributesW(settings_.key_sounds_custom.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            PlaySoundW(settings_.key_sounds_custom.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+            return;
+        }
+    }
+    if (!key_sounds_.Ready()) RefreshKeySounds();
+    key_sounds_.Play();
+}
+
+bool App::AnyTabPlayingAudio() const {
+    for (const auto& t : tabs_) if (t->playing_audio && !t->muted) return true;
+    return false;
+}
+
+void App::RefreshMusic(bool restart) {
+    if (!settings_.bg_music) {
+        music_.Stop();
+        music_paused_by_watcher_ = false;
+        return;
+    }
+    std::vector<std::wstring> tracks = MusicTracks();
+    if (tracks.empty()) { music_.Stop(); music_paused_by_watcher_ = false; return; }
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= (int)tracks.size()) idx = 0;
+    if (!restart && (music_.IsPlaying() || music_.IsPaused())) return;  // already on this track
+    bool was_ducked = music_paused_by_watcher_;
+    music_paused_by_watcher_ = false;
+    if (!music_.Play(tracks[idx], settings_.bg_music_loop, settings_.bg_music_volume)) {
+        LogAudio("background music: cannot play " + lb::WideToUtf8(tracks[idx]) + ": " + lb::WideToUtf8(music_.LastError()));
+        return;
+    }
+    // Restarting while a tab is already making sound must not start music over it.
+    if (was_ducked && AnyTabPlayingAudio()) { music_.Pause(); music_paused_by_watcher_ = true; }
+}
+
+void App::UpdateMusicDuck() {
+    if (!settings_.bg_music) { music_paused_by_watcher_ = false; return; }
+    if (AnyTabPlayingAudio()) {
+        if (music_.IsPlaying()) { music_.Pause(); music_paused_by_watcher_ = true; }
+    } else if (music_paused_by_watcher_) {
+        music_paused_by_watcher_ = false;
+        if (music_.IsPaused()) music_.Resume();   // resumes only because Blake paused it
+    }
+}
+
+void App::OnMusicWatchTimer() {
+    if (!settings_.bg_music || music_paused_by_watcher_ || music_.IsPaused() || !music_.IsPlaying()) return;
+    wchar_t buf[48] = {0};
+    if (mciSendStringW(L"status lbmus mode", buf, 47, nullptr) != 0) return;
+    if (_wcsicmp(buf, L"stopped") != 0) return;   // still playing (or MCI busy)
+    // The track reached its end without looping: play the next one, or stop when looping is off.
+    std::vector<std::wstring> tracks = MusicTracks();
+    if (tracks.empty()) return;
+    if (settings_.bg_music_loop) {
+        RefreshMusic(true);
+    } else if (tracks.size() > 1) {
+        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
+        SaveSettings();
+        RefreshMusic(true);
+    } else {
+        music_.Stop();
+    }
+}
+
 void App::OnTabAudioChanged(int id) {
     Tab* t = FindTab(id);
     if (!t || !t->webview) return;
@@ -18400,10 +19493,11 @@ void App::OnTabAudioChanged(int id) {
                     }
                 } else if (!t->suspended && !t->is_settings && !t->is_extensions) {
                     // Playback stopped: let Memory Saver run its normal course for this hidden tab again.
-                    bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+                    bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
                     if (!t->visible && !is_active) SuspendTab(t, false);
                 }
                 ScheduleState();
+                UpdateMusicDuck();
             }
         }
         wv8->Release();
@@ -19147,6 +20241,1498 @@ void App::OpenChromeExtPage(const std::wstring& id, const std::wstring& rel_path
     FocusActiveContent();
 }
 
+// ===========================================================================
+// Peek link preview: static helpers
+// ===========================================================================
+// Modifier token accepted by the Peek detector (lbi::kPeekJs / window.__lbPeekSetMod).
+static std::wstring PeekModValue(const std::wstring& raw) {
+    std::wstring m = lb::ToLowerAscii(Trim(raw));
+    if (m == L"ctrl" || m == L"shift" || m == L"alt") return m;
+    return L"alt";
+}
+// Active detector token: the chosen modifier, or "off" while Peek is disabled (links stay normal).
+static std::wstring PeekModCurrent(const AppSettings& s) {
+    return s.peek_enabled ? PeekModValue(s.peek_mod) : std::wstring(L"off");
+}
+// Document-creation prelude: sets window.__lbPeekMod before any page script runs.
+static std::wstring PeekModScriptJs(const std::wstring& mod) {
+    return L"window.__lbPeekMod='" + mod + L"';";
+}
+// Live-document update for pages that are already loaded.
+static std::wstring PeekModApplyJs(const std::wstring& mod) {
+    return L"try{if(window.__lbPeekSetMod)window.__lbPeekSetMod('" + mod + L"')}catch(e){}";
+}
+static std::wstring PeekHtmlEscape(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 16);
+    for (wchar_t ch : s) {
+        switch (ch) {
+            case L'&': out += L"&amp;"; break;
+            case L'<': out += L"&lt;"; break;
+            case L'>': out += L"&gt;"; break;
+            case L'"': out += L"&quot;"; break;
+            case L'\'': out += L"&#39;"; break;
+            default: out += ch; break;
+        }
+    }
+    return out;
+}
+static std::wstring PeekReplaceAll(std::wstring s, const std::wstring& from, const std::wstring& to) {
+    if (from.empty()) return s;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::wstring::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+// Human-readable reason for a failed preview navigation (WebView2 error status).
+static std::wstring PeekErrorText(COREWEBVIEW2_WEB_ERROR_STATUS est) {
+    switch (est) {
+        case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED:
+            return L"The site's address couldn't be found (DNS lookup failed).";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT:
+            return L"The site took too long to respond.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED:
+            return L"The connection was interrupted.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT:
+            return L"Couldn't connect to the site.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET:
+            return L"The connection was closed unexpectedly.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE:
+            return L"The server can't be reached right now.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE:
+            return L"The server sent an invalid or empty response.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT:
+            return L"The site's security certificate doesn't match its address.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED:
+            return L"The site's security certificate has expired.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID:
+            return L"The site's security certificate isn't valid.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
+            return L"The site's security certificate has been revoked.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS:
+            return L"The client certificate contains errors.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED:
+            return L"The site redirected too many times or to an invalid address.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED:
+            return L"The request was cancelled.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED:
+            return L"This page requires a username and password.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED:
+            return L"This network requires proxy authentication.";
+        default:
+            return L"Something went wrong while loading this page.";
+    }
+}
+struct PeekColors {
+    UiRgb bg, bg2, surface, surface2, text, muted, border, accent, accentText, hl;
+};
+static PeekColors PeekColorsOf(const UiPalette& p) {
+    PeekColors k;
+    k.bg = p.bg1;
+    k.bg2 = UiMix(p.bg1, p.bg2, 0.60);
+    k.surface = p.cardBase;
+    k.surface2 = p.hover;
+    k.text = p.text;
+    k.muted = p.muted;
+    k.border = UiMix(p.line, p.cardBase, 0.40);
+    k.accent = p.accent;
+    k.accentText = p.ink;
+    k.hl = p.accentHi;
+    return k;
+}
+static std::wstring PeekThemeJson(const UiPalette& p) {
+    PeekColors k = PeekColorsOf(p);
+    return L"{\"type\":\"theme\",\"bg\":\"" + UiHex(k.bg) + L"\",\"bg2\":\"" + UiHex(k.bg2) +
+           L"\",\"surface\":\"" + UiHex(k.surface) + L"\",\"surface2\":\"" + UiHex(k.surface2) +
+           L"\",\"text\":\"" + UiHex(k.text) + L"\",\"muted\":\"" + UiHex(k.muted) +
+           L"\",\"border\":\"" + UiHex(k.border) + L"\",\"accent\":\"" + UiHex(k.accent) +
+           L"\",\"accentText\":\"" + UiHex(k.accentText) + L"\",\"hl\":\"" + UiHex(k.hl) + L"\"}";
+}
+static std::wstring PeekThemeCss(const UiPalette& p) {
+    PeekColors k = PeekColorsOf(p);
+    return L"--bg:" + UiHex(k.bg) + L";--bg2:" + UiHex(k.bg2) + L";--surface:" + UiHex(k.surface) +
+           L";--surface2:" + UiHex(k.surface2) + L";--text:" + UiHex(k.text) + L";--muted:" + UiHex(k.muted) +
+           L";--border:" + UiHex(k.border) + L";--accent:" + UiHex(k.accent) +
+           L";--accent-text:" + UiHex(k.accentText) + L";--hl:" + UiHex(k.hl) + L";";
+}
+static std::wstring PeekErrorPage(const UiPalette& p, const std::wstring& url, const std::wstring& err) {
+    std::wstring html = lb::Utf8ToWide(std::string(ui::kPeekErrorHtml));
+    html = PeekReplaceAll(html, L"{{THEME}}", PeekThemeCss(p));
+    html = PeekReplaceAll(html, L"{{URL}}", PeekHtmlEscape(url));
+    html = PeekReplaceAll(html, L"{{ERR}}", PeekHtmlEscape(err));
+    return html;
+}
+
+
+// Blurred, dark backdrop behind the Peek card. DWM acrylic is not usable everywhere (with Windows
+// transparency effects turned off it renders as a flat opaque tint, not a blur), so the page
+// behind Peek is captured straight from the screen, box-blurred, darkened and handed to the dim
+// window as a premultiplied bitmap via UpdateLayeredWindow. That gives a real frosted backdrop on
+// every machine, independent of DWM accent support.
+static bool PeekBuildBackdrop(std::vector<unsigned char>& out, const RECT& rc) {
+    out.clear();
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w < 8 || h < 8 || w > 8192 || h > 8192) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;         // top-down rows, same order as the screen
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BOOL got = BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
+    GdiFlush();
+
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const unsigned char* px = static_cast<const unsigned char*>(bits);
+    std::vector<float> cr(n), cg(n), cb(n), tmp(static_cast<size_t>(w > h ? w : h));
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        cb[i] = px[i * 4 + 0];
+        cg[i] = px[i * 4 + 1];
+        cr[i] = px[i * 4 + 2];
+        if (px[i * 4 + 0] | px[i * 4 + 1] | px[i * 4 + 2]) any = true;
+    }
+    if (got && any) {
+        // Two box-blur passes (horizontal + vertical each) over a radius that scales with the pane.
+        int rad = std::min(w, h) / 40;
+        if (rad < 5) rad = 5;
+        if (rad > 22) rad = 22;
+        const int win = 2 * rad + 1;
+        auto blurH = [&](std::vector<float>& a) {
+            for (int y = 0; y < h; ++y) {
+                float* row = &a[static_cast<size_t>(y) * w];
+                double sum = 0.0;               // fresh sliding window for every row
+                for (int x = -rad; x <= rad; ++x) sum += row[std::min(w - 1, std::max(0, x))];
+                for (int x = 0; x < w; ++x) {
+                    tmp[x] = static_cast<float>(sum / win);
+                    sum += row[std::min(w - 1, x + rad + 1)] - row[std::max(0, x - rad)];
+                }
+                for (int x = 0; x < w; ++x) row[x] = tmp[x];
+            }
+        };
+        auto blurV = [&](std::vector<float>& a) {
+            for (int x = 0; x < w; ++x) {
+                double sum = 0.0;               // fresh sliding window for every column
+                for (int y = -rad; y <= rad; ++y) sum += a[static_cast<size_t>(std::min(h - 1, std::max(0, y))) * w + x];
+                for (int y = 0; y < h; ++y) {
+                    tmp[y] = static_cast<float>(sum / win);
+                    sum += a[static_cast<size_t>(std::min(h - 1, y + rad + 1)) * w + x] -
+                           a[static_cast<size_t>(std::max(0, y - rad)) * w + x];
+                }
+                for (int y = 0; y < h; ++y) a[static_cast<size_t>(y) * w + x] = tmp[y];
+            }
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            blurH(cr); blurH(cg); blurH(cb);
+            blurV(cr); blurV(cg); blurV(cb);
+        }
+        // Dark, slightly cool tint over the blurred page so the card and its text stay readable.
+        const float keep = 0.50f, tintR = 5.0f, tintG = 5.5f, tintB = 8.0f;
+        out.resize(n * 4);
+        for (size_t i = 0; i < n; ++i) {
+            out[i * 4 + 0] = static_cast<unsigned char>(std::min(255.0f, cb[i] * keep + tintB) + 0.5f); // B
+            out[i * 4 + 1] = static_cast<unsigned char>(std::min(255.0f, cg[i] * keep + tintG) + 0.5f); // G
+            out[i * 4 + 2] = static_cast<unsigned char>(std::min(255.0f, cr[i] * keep + tintR) + 0.5f); // R
+            out[i * 4 + 3] = 0;                                                                        // X (BI_RGB)
+        }
+    }
+
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    return got && any;
+}
+// ===========================================================================
+// Peek link preview: host methods
+// ===========================================================================
+bool App::PeekOwnerRect(int tabId, RECT& out) const {
+    if (tabId <= 0) return false;
+    if (SplitOn()) {
+        for (const auto& g : panes_) {
+            if (g.tab == tabId) {
+                out = RECT{g.hole.l, g.hole.t, g.hole.r, g.hole.b};
+                return out.right > out.left && out.bottom > out.top;
+            }
+        }
+        return false;
+    }
+    if (tabId == active_id_) {
+        out = last_content_rc_;
+        return out.right > out.left && out.bottom > out.top;
+    }
+    return false;
+}
+
+HRESULT App::CreatePeekCardController() {
+    if (!env_ || !peek_hwnd_) return E_FAIL;
+    auto* cb = new ControllerCb(this, -15);
+    if (!peek_container_.empty()) {
+        // Same WebView2 profile as the owner tab's container (cookies, storage, cache).
+        HRESULT hr = E_FAIL;
+        ICoreWebView2Environment10* env10 = nullptr;
+        if (SUCCEEDED(env_->QueryInterface(wv_iid<ICoreWebView2Environment10>(), reinterpret_cast<void**>(&env10))) && env10) {
+            ICoreWebView2ControllerOptions* opts = nullptr;
+            if (SUCCEEDED(env10->CreateCoreWebView2ControllerOptions(&opts)) && opts) {
+                hr = opts->put_ProfileName(peek_container_.c_str());
+                if (SUCCEEDED(hr)) {
+                    ICoreWebView2ControllerOptions3* o3 = nullptr;
+                    if (SUCCEEDED(opts->QueryInterface(wv_iid<ICoreWebView2ControllerOptions3>(), reinterpret_cast<void**>(&o3))) && o3) {
+                        o3->put_DefaultBackgroundColor(ControllerBg(2));
+                        o3->Release();
+                    }
+                    hr = env10->CreateCoreWebView2ControllerWithOptions(peek_hwnd_, opts, cb);
+                }
+                opts->Release();
+            }
+            env10->Release();
+        }
+        cb->Release();
+        return SUCCEEDED(hr) ? hr : E_FAIL;
+    }
+    HRESULT hr = CreateControllerWithBg(env_, peek_hwnd_, nullptr, ControllerBg(2), cb);
+    cb->Release();
+    return hr;
+}
+
+void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
+    (void)x;
+    (void)y;
+    if (shutting_down_ || !env_ || !hwnd_ || !settings_.peek_enabled) return;
+    Tab* o = FindTab(ownerTab);
+    if (!o || !o->webview) return;
+    if (!IsHttpUrlText(url)) return;
+    // Same link, same owner, already showing: toggle closed.
+    if (peek_state_ == PeekOpen && peek_owner_tab_ == ownerTab && peek_url_ == url) {
+        ClosePeekAnimated(true);
+        return;
+    }
+    if (peek_state_ != PeekClosed) ClosePeek(false, false);
+    peek_owner_tab_ = ownerTab;
+    peek_url_ = url;
+    peek_container_ = o->container;
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_direct_nav_ = false;
+    peek_pending_nav_.clear();
+    last_peek_bar_json_.clear();
+    last_peek_theme_json_.clear();
+    peek_state_ = PeekLoading;
+    // A fresh preview starts with no Back/Forward history of its own: both buttons stay off until
+    // the first page has loaded and the old history behind it has been dropped (see OnPeekNavDone).
+    peek_fresh_nav_ = true;
+    peek_hist_reset_pending_ = true;
+    if (hwnd_) SetTimer(hwnd_, kTimerPeekHist, 2500, nullptr);
+    if (!PeekOwnerRect(peek_owner_tab_, peek_owner_rc_)) {
+        peek_owner_tab_ = 0;
+        peek_url_.clear();
+        peek_container_.clear();
+        peek_state_ = PeekClosed;
+        return;
+    }
+    peek_owner_rc_valid_ = true;
+    if (!peek_bar_created_ && env_ && hwnd_) {
+        // Peek bar above the card: its own small WebView (id -16) rendering ui::kPeekBarHtml.
+        peek_bar_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kPeekClass, L"",
+                                         WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                         0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (peek_bar_hwnd_) {
+            SetWindowLongPtrW(peek_bar_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            ApplyPopupRoundCorners(peek_bar_hwnd_);
+            peek_bar_created_ = true;
+            peek_bar_ready_ = false;
+            auto* bcb = new ControllerCb(this, -16);
+            HRESULT bhr = CreateControllerWithBg(env_, peek_bar_hwnd_, nullptr, ControllerBg(1), bcb);
+            bcb->Release();
+            if (FAILED(bhr)) {
+                DestroyWindow(peek_bar_hwnd_);
+                peek_bar_hwnd_ = nullptr;
+                peek_bar_created_ = false;
+            }
+        }
+    }
+    if (!peek_created_) {
+        peek_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kPeekClass, L"",
+                                     WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                     0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (!peek_hwnd_) {
+            peek_owner_tab_ = 0;
+            peek_url_.clear();
+            peek_container_.clear();
+            peek_owner_rc_valid_ = false;
+            peek_state_ = PeekClosed;
+            return;
+        }
+        SetWindowLongPtrW(peek_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ApplyPopupRoundCorners(peek_hwnd_);
+        // Layered with LWA_ALPHA at full opacity: WM_PAINT fills it with the blurred+tinted page
+        // capture (drawn opaque) when available, or with black at 110 alpha if the capture failed.
+        peek_dim_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, kPeekClass, L"", WS_POPUP,
+                                         0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (peek_dim_hwnd_) {
+            SetWindowLongPtrW(peek_dim_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            peek_backdrop_ok_ = false;
+            peek_dim_applied_ = 255;
+            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, 255, LWA_ALPHA);
+        }
+        // Pixel dissolve overlay: a click-through per-pixel-alpha window stacked above the card and
+        // bar. It hides them with a mosaic of square pixels that breaks apart (show) or closes in
+        // over them (exit), replacing the old scale/fade popup animation.
+        peek_pix_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                                         kPeekClass, L"", WS_POPUP, 0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (peek_pix_hwnd_) SetWindowLongPtrW(peek_pix_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        peek_created_ = true;
+        peek_ready_ = false;
+        peek_pending_nav_ = url;
+        HRESULT hr = CreatePeekCardController();
+        if (FAILED(hr)) {
+            peek_pending_nav_.clear();
+            ClosePeek(false);
+            if (peek_pix_hwnd_) { DestroyWindow(peek_pix_hwnd_); peek_pix_hwnd_ = nullptr; }
+            if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
+            if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
+            peek_created_ = false;
+        }
+        return;
+    }
+    if (!peek_ready_) {
+        peek_pending_nav_ = url;
+        return;
+    }
+    PositionPeek();
+    ShowPeekWindows();
+    peek_webview_->Navigate(url.c_str());
+    PushPeekBarState();
+    PushPeekTheme();
+    if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    if (hwnd_) SetTimer(hwnd_, kTimerPeekReveal, 120, nullptr);
+}
+
+void App::ClosePeekAnimated(bool restoreFocus) {
+    if (peek_state_ == PeekClosed) return;
+    if (peek_anim_active_ && peek_anim_closing_) {
+        if (restoreFocus) peek_close_restore_focus_ = true;
+        return;
+    }
+    // Fall back to an instant close when the preview windows are not on screen (minimized,
+    // shutting down, controller teardown, ...) so structural closes are never delayed.
+    if (shutting_down_ || !hwnd_ || !peek_ready_ || !peek_hwnd_ || !peek_bar_hwnd_ || !peek_pix_hwnd_ || minimized_ ||
+        !IsWindowVisible(peek_hwnd_) || !IsWindowVisible(peek_bar_hwnd_) || !peek_owner_rc_valid_) {
+        ClosePeek(restoreFocus);
+        return;
+    }
+    KillTimer(hwnd_, kTimerPeekReveal);
+    KillTimer(hwnd_, kTimerPeekAnim);
+    if (!peek_has_geom_) PositionPeek();
+    RECT pr = peek_pix_rc_;
+    if (pr.right <= pr.left || pr.bottom <= pr.top) { ClosePeek(restoreFocus); return; }
+    peek_anim_active_ = true;
+    peek_anim_closing_ = true;
+    peek_close_restore_focus_ = restoreFocus;
+    peek_anim_step_ = 0;
+    peek_anim_frames_ = 12;
+    SetWindowPos(peek_pix_hwnd_, HWND_TOP, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PaintPeekDissolve(0, peek_anim_frames_, true);
+    SetTimer(hwnd_, kTimerPeekAnim, 16, nullptr);
+}
+
+void App::PaintPeekDissolve(int step, int frames, bool closing) {
+    if (!peek_pix_hwnd_ || !IsWindow(peek_pix_hwnd_)) return;
+    RECT rc = peek_pix_rc_;
+    int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
+    if (w <= 0 || h <= 0) return;
+    UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
+    if (!dpi) dpi = 96;
+    int cell = MulDiv(16, dpi, 96);
+    if (cell < 6) cell = 6;
+    // Mosaic colours follow the current theme so the dissolve blends into the Peek card.
+    const UiPalette pal = CurrentPalette();
+    const int r1 = UiClampI(pal.bg1.r, 0, 255), g1 = UiClampI(pal.bg1.g, 0, 255), b1 = UiClampI(pal.bg1.b, 0, 255);
+    const int r2 = UiClampI(pal.bg2.r, 0, 255), g2 = UiClampI(pal.bg2.g, 0, 255), b2 = UiClampI(pal.bg2.b, 0, 255);
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    unsigned char* px = static_cast<unsigned char*>(bits);
+    memset(px, 0, (size_t)w * (size_t)h * 4);
+    const int cols = (w + cell - 1) / cell, rows = (h + cell - 1) / cell;
+    double p = frames > 0 ? (double)step / (double)frames : 1.0;
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    const double diag = (double)(cols + rows > 0 ? cols + rows : 1);
+    for (int cy = 0; cy < rows; ++cy) {
+        for (int cx = 0; cx < cols; ++cx) {
+            // Deterministic per-cell threshold: pseudo-random grain + a diagonal sweep so the
+            // pixels break apart (show) / close in (exit) in a scattered wave across the card.
+            unsigned int hs = (unsigned int)(cx * 374761393u + cy * 668265263u + 0x9E3779B9u);
+            hs = (hs ^ (hs >> 13)) * 1274126177u;
+            hs ^= hs >> 16;
+            const double rnd = (double)(hs & 0xFFFFu) / 65535.0;
+            const double sweep = (double)(cx + cy) / diag;
+            const double th = 0.02 + 0.96 * (0.38 * rnd + 0.62 * sweep);
+            const bool cover = closing ? (p > th) : (p < th);
+            if (!cover) continue;
+            const bool alt = (hs & 0x10000u) != 0;
+            const unsigned char bb = (unsigned char)(alt ? b2 : b1), gg = (unsigned char)(alt ? g2 : g1), rr = (unsigned char)(alt ? r2 : r1);
+            const int x0 = cx * cell, y0 = cy * cell;
+            const int x1 = (x0 + cell < w) ? x0 + cell : w, y1 = (y0 + cell < h) ? y0 + cell : h;
+            for (int y = y0; y < y1; ++y) {
+                unsigned char* row = px + (size_t)y * (size_t)w * 4;
+                for (int x = x0; x < x1; ++x) {
+                    row[x * 4] = bb; row[x * 4 + 1] = gg; row[x * 4 + 2] = rr; row[x * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+    POINT ptDst{rc.left, rc.top};
+    SIZE sz{w, h};
+    POINT ptSrc{0, 0};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(peek_pix_hwnd_, screen, &ptDst, &sz, mem, &ptSrc, 0, &bf, ULW_ALPHA);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+}
+
+void App::ClosePeek(bool restoreFocus, bool unloadContent) {
+    if (peek_state_ == PeekClosed) return;
+    if (hwnd_) { KillTimer(hwnd_, kTimerPeekReveal); KillTimer(hwnd_, kTimerPeekAnim); KillTimer(hwnd_, kTimerPeekHist); }
+    peek_anim_active_ = false;
+    peek_anim_closing_ = false;
+    peek_anim_step_ = 0;
+    if (peek_pix_hwnd_) ShowWindow(peek_pix_hwnd_, SW_HIDE);
+    if (peek_hwnd_) ShowWindow(peek_hwnd_, SW_HIDE);
+    if (peek_bar_hwnd_) ShowWindow(peek_bar_hwnd_, SW_HIDE);
+    if (peek_dim_hwnd_) ShowWindow(peek_dim_hwnd_, SW_HIDE);
+    // Unload the hidden preview page so media/scripts stop. Skipped when a new link is about to
+    // replace the document right away: two Navigate calls in one tick would abort each other and
+    // the completion of the aborted about:blank navigation would be reported as a failed load.
+    if (unloadContent && peek_webview_) peek_webview_->Navigate(L"about:blank");
+    peek_state_ = PeekClosed;
+    peek_owner_tab_ = 0;
+    peek_url_.clear();
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_container_.clear();
+    peek_direct_nav_ = false;
+    peek_fresh_nav_ = false;
+    peek_hist_reset_pending_ = false;
+    peek_pending_nav_.clear();
+    peek_owner_rc_valid_ = false;
+    peek_has_geom_ = false;
+    last_peek_bar_json_.clear();
+    last_peek_theme_json_.clear();
+    ScheduleState();
+    if (restoreFocus && !shutting_down_) FocusActiveContent();
+}
+
+void App::PeekExpand() {
+    if (peek_state_ == PeekClosed || peek_url_.empty()) return;
+    std::wstring u = peek_url_;
+    std::wstring c = peek_container_;
+    ClosePeek(false);
+    NewTab(u, -1, c);
+    FocusActiveContent();
+}
+
+void App::PeekRetry() {
+    if (peek_state_ != PeekFailed || !peek_webview_ || !IsHttpUrlText(peek_url_)) return;
+    peek_state_ = PeekLoading;
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_direct_nav_ = false;
+    peek_fresh_nav_ = true;
+    peek_hist_reset_pending_ = true;
+    if (hwnd_) SetTimer(hwnd_, kTimerPeekHist, 2500, nullptr);
+    PushPeekBarState();
+    peek_webview_->Navigate(peek_url_.c_str());
+    ScheduleState();
+}
+
+void App::PeekNavigate(const std::wstring& url) {
+    if (peek_state_ == PeekClosed || (peek_anim_active_ && peek_anim_closing_) || !peek_webview_ || !IsHttpUrlText(url)) return;
+    peek_direct_nav_ = true;
+    peek_url_ = url;
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_state_ = PeekLoading;
+    PushPeekBarState();
+    peek_webview_->Navigate(url.c_str());
+    ScheduleState();
+}
+
+void App::OnPeekController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) { c->Close(); c->Release(); } return; }
+    auto teardown = [this]() {
+        ClosePeek(false);
+        if (peek_controller_) { peek_controller_->Close(); peek_controller_->Release(); peek_controller_ = nullptr; }
+        if (peek_webview_) { peek_webview_->Release(); peek_webview_ = nullptr; }
+        if (peek_bar_controller_) { peek_bar_controller_->Close(); peek_bar_controller_->Release(); peek_bar_controller_ = nullptr; }
+        if (peek_bar_webview_) { peek_bar_webview_->Release(); peek_bar_webview_ = nullptr; }
+        if (peek_bar_hwnd_) { DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+        if (peek_pix_hwnd_) { DestroyWindow(peek_pix_hwnd_); peek_pix_hwnd_ = nullptr; }
+        if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
+        if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
+        peek_created_ = false;
+        peek_ready_ = false;
+        peek_bar_created_ = false;
+        peek_bar_ready_ = false;
+        peek_pending_nav_.clear();
+    };
+    if (FAILED(hr) || !c || !peek_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        teardown();
+        return;
+    }
+    peek_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&peek_webview_)) || !peek_webview_) {
+        c->Close();
+        peek_controller_->Release();
+        peek_controller_ = nullptr;
+        c->Release();
+        teardown();
+        return;
+    }
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(peek_webview_->get_Settings(&st)) && st) {
+        st->put_IsStatusBarEnabled(FALSE);
+        st->put_IsBuiltInErrorPageEnabled(FALSE);   // own themed error card instead
+        st->put_IsZoomControlEnabled(TRUE);
+        st->put_AreDefaultContextMenusEnabled(TRUE);
+        st->put_AreDevToolsEnabled(TRUE);
+        st->Release();
+    }
+    { auto* h = new MessageCb(this, -15); peek_webview_->add_WebMessageReceived(h, &peek_tok_msg_); h->Release(); }
+    { auto* h = new AccelCb(this, -15); c->add_AcceleratorKeyPressed(h, &peek_tok_key_); h->Release(); }
+    { auto* h = new NavDoneCb(this, -15); peek_webview_->add_NavigationCompleted(h, &peek_tok_done_); h->Release(); }
+    { auto* h = new TitleCb(this, -15); peek_webview_->add_DocumentTitleChanged(h, &peek_tok_title_); h->Release(); }
+    { auto* h = new NewWinCb(this, -15); peek_webview_->add_NewWindowRequested(h, &peek_tok_newwin_); h->Release(); }
+    { auto* h = new HistoryCb(this, -15); peek_webview_->add_HistoryChanged(h, &peek_tok_hist_); h->Release(); }
+    { auto* h = new WindowCloseCb(this, -15); peek_webview_->add_WindowCloseRequested(h, &peek_tok_close_); h->Release(); }
+    // Document-creation scripts: Peek link detector, page recolor engine, keyping signal.
+    { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kRecolorJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
+    peek_ready_ = true;
+    // Document-creation scripts register asynchronously: navigating before the last one is in
+    // place would load the first preview page without the link detector (Alt+click inside the
+    // preview would do nothing on that first page). Wait for the registration callback, or go
+    // straight ahead when the modifier script is already registered from an earlier Peek.
+    if (!RefreshPeekPreviewModScript()) OnPeekCardScriptsReady();
+}
+
+void App::OnPeekCardScriptsReady() {
+    if (!peek_webview_) return;
+    if (peek_state_ != PeekClosed && !peek_pending_nav_.empty()) {
+        std::wstring nav = peek_pending_nav_;
+        peek_pending_nav_.clear();
+        PositionPeek();
+        peek_webview_->Navigate(nav.c_str());
+        PushPeekTheme();
+        PushPeekBarState();
+        if (hwnd_) SetTimer(hwnd_, kTimerPeekReveal, 120, nullptr);
+    }
+    // The preview is modal over the dimmed page: keyboard focus (Escape, Back) belongs to the card
+    // from the start, without activating another top-level window. Closing returns focus to the page.
+    if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+void App::OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) c->Release(); return; }
+    if (FAILED(hr) || !c || !peek_bar_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        if (peek_bar_hwnd_) { ClosePeek(false); DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+        peek_bar_created_ = false;
+        peek_bar_ready_ = false;
+        return;
+    }
+    peek_bar_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 1);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&peek_bar_webview_)) || !peek_bar_webview_) {
+        c->Close();
+        peek_bar_controller_->Release();
+        peek_bar_controller_ = nullptr;
+        c->Release();
+        ClosePeek(false);
+        DestroyWindow(peek_bar_hwnd_);
+        peek_bar_hwnd_ = nullptr;
+        peek_bar_created_ = false;
+        return;
+    }
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(peek_bar_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, peek_bar_webview_);
+    { auto* h = new MessageCb(this, -16); peek_bar_webview_->add_WebMessageReceived(h, &peek_tok_bar_msg_); h->Release(); }
+    { auto* h = new AccelCb(this, -16); c->add_AcceleratorKeyPressed(h, &peek_tok_bar_key_); h->Release(); }
+    { auto* h = new NavDoneCb(this, -16); peek_bar_webview_->add_NavigationCompleted(h, &peek_tok_bar_done_); h->Release(); }
+    peek_bar_ready_ = true;
+    peek_bar_doc_ready_ = false;
+    last_peek_bar_json_.clear();
+    last_peek_theme_json_.clear();
+    // Unlike the card, a controller created for the small bar HWND does not come up visible on its
+    // own (its WebView2 child windows stay hidden), so the bar rendered blank. Show it explicitly.
+    c->put_IsVisible(TRUE);
+    PositionPeek();
+    if (!peek_bar_url_.empty()) peek_bar_webview_->Navigate(peek_bar_url_.c_str());
+}
+
+void App::OnPeekNavDone(ICoreWebView2NavigationCompletedEventArgs* args, ICoreWebView2* sender) {
+    if (!args || peek_state_ == PeekClosed) return;
+    std::wstring src_url;
+    if (sender) {
+        LPWSTR src = nullptr;
+        if (SUCCEEDED(sender->get_Source(&src)) && src) src_url = src;
+        FreeString(src);
+    }
+    // Completions for internal navigations (the about:blank error card from NavigateToString)
+    // never overwrite the state of the real preview navigation.
+    if (!IsHttpUrlText(src_url)) return;
+    BOOL ok = FALSE;
+    args->get_IsSuccess(&ok);
+    COREWEBVIEW2_WEB_ERROR_STATUS est = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+    args->get_WebErrorStatus(&est);
+    // WebView2 reports HTTP error responses (StackOverflow's 403, any 404/500 page) as a failed
+    // navigation with the UNKNOWN error status even though the server sent a real page. Treat
+    // those as loaded pages so Peek shows what the server returned; real transport failures
+    // (DNS, timeout, refused connection, ...) carry a specific status and keep the error card.
+    if (!ok && est == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return;
+    if (!ok && est == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN) ok = TRUE;
+    if (peek_fresh_nav_) {
+        peek_fresh_nav_ = false;
+        // A fresh preview loads on top of whatever the hidden card showed before (usually the
+        // about:blank unloaded when the previous preview closed). Drop everything behind this first
+        // page so Back/Forward only walk pages visited inside this preview: Back stays disabled
+        // until something is opened from the preview, and can never land on a blank page.
+        if (peek_webview_) {
+            peek_hist_reset_pending_ = true;
+            peek_webview_->CallDevToolsProtocolMethod(L"Page.resetNavigationHistory", L"{}", nullptr);
+            if (hwnd_) SetTimer(hwnd_, kTimerPeekHist, 240, nullptr);
+        }
+    }
+    if (ok) {
+        peek_state_ = PeekOpen;
+        peek_direct_nav_ = false;
+        peek_last_error_.clear();
+        peek_url_ = src_url;
+        // Fresh document: push the page recolor theme (same contract as SyncPageRecolorTab).
+        if (peek_webview_ && settings_.recolor_pages && ThemeActive() && !IsRecolorException(peek_url_)) {
+            const lbtheme::Palette& p = theme_pal_;
+            auto hx = [](COLORREF cc) { return lb::Utf8ToWide(lbtheme::HexOf(cc)); };
+            std::wstring js = L"(function(){try{if(window.__lbRecolorSet)window.__lbRecolorSet(true,{surface:\"" + hx(p.surface) +
+                              L"\",text:\"" + hx(p.text) + L"\",link:\"" + hx(p.accent) + L"\",accent:\"" + hx(p.highlight) + L"\"});}catch(e){}})()";
+            peek_webview_->ExecuteScript(js.c_str(), nullptr);
+        }
+        peek_title_.clear();
+        LPWSTR title = nullptr;
+        if (sender && SUCCEEDED(sender->get_DocumentTitle(&title)) && title) {
+            peek_title_ = Trim(title);
+        }
+        FreeString(title);
+        PushPeekBarState();
+        if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    } else {
+        peek_state_ = PeekFailed;
+        peek_direct_nav_ = false;
+        peek_title_.clear();
+        peek_last_error_ = PeekErrorText(est);
+        PushPeekBarState();
+        if (peek_webview_) {
+            std::wstring html = PeekErrorPage(CurrentPalette(), peek_url_, peek_last_error_);
+            peek_webview_->NavigateToString(html.c_str());
+        }
+    }
+    ScheduleState();
+}
+
+void App::OnPeekTitle(ICoreWebView2* sender) {
+    if (!sender) return;
+    if (peek_state_ != PeekOpen && peek_state_ != PeekLoading) return;
+    LPWSTR title = nullptr;
+    std::wstring ts;
+    if (SUCCEEDED(sender->get_DocumentTitle(&title)) && title) ts = Trim(title);
+    FreeString(title);
+    if (ts == peek_title_) return;
+    peek_title_ = ts;
+    PushPeekBarState();
+}
+
+void App::OnPeekMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (peek_anim_active_ && peek_anim_closing_) return;
+    if (msg == L"peekretry") { PeekRetry(); return; }
+    if (StartsWithI(msg, L"peekopen ")) {
+        size_t sp2 = msg.rfind(L' ');
+        size_t sp1 = (sp2 != std::wstring::npos && sp2 > 0) ? msg.rfind(L' ', sp2 - 1) : std::wstring::npos;
+        if (sp1 == std::wstring::npos || sp1 <= 9) return;
+        std::wstring url = Trim(msg.substr(9, sp1 - 9));
+        if (IsHttpUrlText(url)) PeekNavigate(url);
+    }
+}
+
+void App::OnPeekBarMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (peek_anim_active_ && peek_anim_closing_ && msg != L"peekclose") return;
+    if (msg == L"peekbarready") {
+        // The bar page is loaded and listening: push the theme and state it missed while loading.
+        peek_bar_doc_ready_ = true;
+        last_peek_bar_json_.clear();
+        last_peek_theme_json_.clear();
+        PushPeekTheme();
+        PushPeekBarState();
+    } else if (msg == L"peekclose") ClosePeekAnimated(true);
+    else if (msg == L"peekexpand") PeekExpand();
+    else if (msg == L"peekback") {
+        BOOL c = FALSE;
+        if (peek_webview_ && peek_state_ != PeekClosed && !peek_hist_reset_pending_ && SUCCEEDED(peek_webview_->get_CanGoBack(&c)) && c) peek_webview_->GoBack();
+    } else if (msg == L"peekfwd") {
+        BOOL c = FALSE;
+        if (peek_webview_ && peek_state_ != PeekClosed && SUCCEEDED(peek_webview_->get_CanGoForward(&c)) && c) peek_webview_->GoForward();
+    }
+}
+
+void App::PushPeekBarState() {
+    if (!peek_bar_webview_ || !peek_bar_ready_ || !peek_bar_doc_ready_ || peek_state_ == PeekClosed) return;
+    const wchar_t* st = peek_state_ == PeekLoading ? L"loading" : (peek_state_ == PeekOpen ? L"open" : L"failed");
+    bool canB = false, canF = false;
+    if (peek_webview_ && !peek_hist_reset_pending_) {
+        BOOL b = FALSE, f = FALSE;
+        if (SUCCEEDED(peek_webview_->get_CanGoBack(&b))) canB = b != FALSE;
+        if (SUCCEEDED(peek_webview_->get_CanGoForward(&f))) canF = f != FALSE;
+    }
+    std::wstring j = L"{\"type\":\"bar\",\"url\":\"" + JsonEscape(peek_url_) + L"\",\"title\":\"" + JsonEscape(peek_title_) +
+                     L"\",\"state\":\"" + st + L"\",\"back\":" + (canB ? L"true" : L"false") + L",\"fwd\":" + (canF ? L"true" : L"false") + L"}";
+    if (j == last_peek_bar_json_) return;
+    last_peek_bar_json_ = j;
+    peek_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::PushPeekTheme() {
+    if (!peek_bar_webview_ || !peek_bar_ready_ || !peek_bar_doc_ready_ || peek_state_ == PeekClosed) return;
+    std::wstring j = PeekThemeJson(CurrentPalette());
+    if (j == last_peek_theme_json_) return;
+    last_peek_theme_json_ = j;
+    peek_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::PositionPeek() {
+    if (!hwnd_ || peek_state_ == PeekClosed || !peek_owner_rc_valid_ || !peek_ready_ || minimized_) return;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    int margin = MulDiv(28, dpi, 96);
+    int gap = MulDiv(8, dpi, 96);
+    int barH = MulDiv(40, dpi, 96);
+    int paneW = (int)(peek_owner_rc_.right - peek_owner_rc_.left);
+    int paneH = (int)(peek_owner_rc_.bottom - peek_owner_rc_.top);
+    if (paneW < 80 || paneH < 80) return;
+    int minW = MulDiv(320, dpi, 96), minH = MulDiv(220, dpi, 96);
+    int cardW = std::min(MulDiv(peek_w_css_, dpi, 96), std::max(minW, paneW - 2 * margin));
+    int cardH = std::min(MulDiv(peek_h_css_, dpi, 96), std::max(minH, paneH - 2 * margin - barH - gap));
+    if (cardW > paneW) cardW = paneW;
+    if (cardH > paneH) cardH = paneH;
+    int totalH = barH + gap + cardH;
+    RECT grp;
+    grp.left = peek_owner_rc_.left + (paneW - cardW) / 2;
+    grp.top = peek_owner_rc_.top + (paneH - totalH) / 2;
+    grp.right = grp.left + cardW;
+    grp.bottom = grp.top + totalH;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromRect(&peek_owner_rc_, MONITOR_DEFAULTTONEAREST);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        RECT wa = mi.rcWork;
+        int dx = 0, dy = 0;
+        if (grp.left < wa.left) dx = (int)(wa.left - grp.left);
+        else if (grp.right > wa.right) dx = (int)(wa.right - grp.right);
+        if (grp.top < wa.top) dy = (int)(wa.top - grp.top);
+        else if (grp.bottom > wa.bottom) dy = (int)(wa.bottom - grp.bottom);
+        if (dx || dy) OffsetRect(&grp, dx, dy);
+    }
+    RECT bar_rc{grp.left, grp.top, grp.right, grp.top + barH};
+    RECT card_rc{grp.left, grp.top + barH + gap, grp.right, grp.bottom};
+    RECT dim_rc = peek_owner_rc_;
+    RECT pix_rc{bar_rc.left, bar_rc.top, bar_rc.right, card_rc.bottom};
+    if (peek_has_geom_ && EqualRect(&card_rc, &peek_last_card_rc_) && EqualRect(&bar_rc, &peek_last_bar_rc_) &&
+        EqualRect(&dim_rc, &peek_last_dim_rc_)) {
+        if (peek_anim_active_ && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_)) {
+            SetWindowPos(peek_pix_hwnd_, HWND_TOP, pix_rc.left, pix_rc.top, pix_rc.right - pix_rc.left, pix_rc.bottom - pix_rc.top, SWP_NOACTIVATE);
+        }
+        return;
+    }
+    // The pixel dissolve replaces the old popup scale/fade: the card and bar keep their final
+    // geometry the whole time and the mosaic overlay handles the show/exit transition.
+    peek_pix_rc_ = pix_rc;
+    // If Peek is already on screen (window resized / split changed), take its windows off screen
+    // first so the backdrop capture below sees only the page behind them, not the old popup.
+    const bool had_visible = peek_dim_hwnd_ && IsWindowVisible(peek_dim_hwnd_);
+    const bool had_pix_visible = had_visible && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_);
+    if (had_visible) {
+        if (had_pix_visible) ShowWindow(peek_pix_hwnd_, SW_HIDE);
+        if (peek_bar_hwnd_ && IsWindowVisible(peek_bar_hwnd_)) ShowWindow(peek_bar_hwnd_, SW_HIDE);
+        if (peek_hwnd_ && IsWindowVisible(peek_hwnd_)) ShowWindow(peek_hwnd_, SW_HIDE);
+        ShowWindow(peek_dim_hwnd_, SW_HIDE);
+        typedef HRESULT(WINAPI* DwmFlushFn)();
+        static DwmFlushFn flush = []() -> DwmFlushFn {
+            HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+            return dwm ? reinterpret_cast<DwmFlushFn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmFlush"))) : nullptr;
+        }();
+        if (flush) flush();                         // wait for the compositor to apply the hides
+    }
+    if (peek_dim_hwnd_) {
+        peek_backdrop_ok_ = PeekBuildBackdrop(peek_backdrop_bgra_, dim_rc);
+        peek_dim_alpha_ = peek_backdrop_ok_ ? 255 : 110;
+        if (peek_dim_alpha_ != peek_dim_applied_) {
+            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, (BYTE)peek_dim_alpha_, LWA_ALPHA);
+            peek_dim_applied_ = peek_dim_alpha_;
+        }
+    }
+    if (peek_dim_hwnd_) {
+        SetWindowPos(peek_dim_hwnd_, HWND_TOP, dim_rc.left, dim_rc.top, dim_rc.right - dim_rc.left, dim_rc.bottom - dim_rc.top, SWP_NOACTIVATE);
+        InvalidateRect(peek_dim_hwnd_, nullptr, FALSE); // repaint with the fresh blurred capture
+    }
+    if (peek_hwnd_) {
+        int cw = (int)(card_rc.right - card_rc.left), ch = (int)(card_rc.bottom - card_rc.top);
+        SetWindowPos(peek_hwnd_, HWND_TOP, card_rc.left, card_rc.top, cw, ch, SWP_NOACTIVATE);
+        int rad = MulDiv(14, dpi, 96);
+        HRGN rgn = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, rad, rad);
+        if (rgn && !SetWindowRgn(peek_hwnd_, rgn, FALSE)) DeleteObject(rgn);
+    }
+    if (peek_bar_hwnd_ && peek_bar_ready_) {
+        int bw = (int)(bar_rc.right - bar_rc.left), bh = (int)(bar_rc.bottom - bar_rc.top);
+        SetWindowPos(peek_bar_hwnd_, HWND_TOP, bar_rc.left, bar_rc.top, bw, bh, SWP_NOACTIVATE);
+        int brad = MulDiv(10, dpi, 96);
+        HRGN brgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, brad, brad);
+        if (brgn && !SetWindowRgn(peek_bar_hwnd_, brgn, FALSE)) DeleteObject(brgn);
+    }
+    if (peek_pix_hwnd_ && peek_anim_active_ && IsWindowVisible(peek_pix_hwnd_)) {
+        SetWindowPos(peek_pix_hwnd_, HWND_TOP, pix_rc.left, pix_rc.top, pix_rc.right - pix_rc.left, pix_rc.bottom - pix_rc.top, SWP_NOACTIVATE);
+    }
+    if (peek_controller_) {
+        RECT b{0, 0, card_rc.right - card_rc.left, card_rc.bottom - card_rc.top};
+        peek_controller_->put_Bounds(b);
+    }
+    if (peek_bar_controller_ && peek_bar_ready_) {
+        RECT b{0, 0, bar_rc.right - bar_rc.left, bar_rc.bottom - bar_rc.top};
+        peek_bar_controller_->put_Bounds(b);
+    }
+    peek_last_card_rc_ = card_rc;
+    peek_last_bar_rc_ = bar_rc;
+    peek_last_dim_rc_ = dim_rc;
+    peek_has_geom_ = (peek_bar_ready_ && peek_bar_controller_ != nullptr && peek_bar_hwnd_ != nullptr);
+    // Geometry changed while Peek was already on screen (window resize / split change): the windows
+    // were hidden for the backdrop capture, so bring them back at their new placement.
+    if (had_visible) {
+        ShowPeekWindows();
+        if (had_pix_visible && peek_pix_hwnd_) {
+            ShowWindow(peek_pix_hwnd_, SW_SHOWNOACTIVATE);
+            SetWindowPos(peek_pix_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+void App::ShowPeekWindows() {
+    if (peek_state_ == PeekClosed) return;
+    if (peek_dim_hwnd_) ShowWindow(peek_dim_hwnd_, SW_SHOWNOACTIVATE);
+    if (peek_hwnd_ && peek_ready_) ShowWindow(peek_hwnd_, SW_SHOWNOACTIVATE);
+    if (peek_bar_hwnd_ && peek_bar_ready_) ShowWindow(peek_bar_hwnd_, SW_SHOWNOACTIVATE);
+    // Re-assert stacking: dim below card, bar above card.
+    if (peek_dim_hwnd_) SetWindowPos(peek_dim_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (peek_hwnd_) SetWindowPos(peek_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (peek_bar_hwnd_ && peek_bar_ready_) SetWindowPos(peek_bar_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // The dissolve overlay sits above the bar and card while it is animating.
+    if (peek_anim_active_ && peek_pix_hwnd_ && IsWindowVisible(peek_pix_hwnd_))
+        SetWindowPos(peek_pix_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (peek_controller_) peek_controller_->put_IsVisible(TRUE);
+    if (peek_bar_controller_) peek_bar_controller_->put_IsVisible(TRUE);
+}
+
+// ===========================================================================
+// Command bar (Ctrl+K): host methods
+// ===========================================================================
+// Whitelist of actions the bar can run (act:<id>). Each one maps to an existing App member so the
+// bar performs exactly the same operation as the toolbar buttons, menus and shortcuts.
+static const wchar_t* const kCmdBarActionIds[] = {
+    L"newtab", L"newwindow", L"incognito", L"closetab", L"reopenclosed", L"back", L"forward", L"reload",
+    L"focusaddr", L"find", L"print", L"viewsource", L"copyurl", L"savepage", L"togglebookmark",
+    L"bookmarkall", L"deletedata", L"history", L"bookmarks", L"downloads", L"opensettings", L"openext",
+    L"devtools", L"fullscreen", L"tabsplit", L"tabsplitoff", L"swapsplit"};
+static bool CmdBarActionKnown(const std::wstring& id) {
+    for (const wchar_t* a : kCmdBarActionIds) if (id == a) return true;
+    return false;
+}
+// tab:<n> is parsed strictly: ASCII digits only, no sign, no overflow, positive.
+static bool CmdBarParseTabId(const std::wstring& digits, int* out) {
+    if (digits.empty() || digits.size() > 9) return false;
+    long long v = 0;
+    for (wchar_t c : digits) {
+        if (c < L'0' || c > L'9') return false;
+        v = v * 10 + (c - L'0');
+    }
+    if (v <= 0 || v > 2147483647LL) return false;
+    if (out) *out = (int)v;
+    return true;
+}
+
+// Recents live in root_data_dir_\cmdbar.txt (shared by all normal windows). Only act:<whitelisted>
+// and space:<hex id> entries are persisted: tab ids are window-local and restart every launch.
+void App::LoadCmdBarRecents() {
+    if (cmdbar_recent_loaded_) return;
+    cmdbar_recent_loaded_ = true;
+    cmdbar_recent_.clear();
+    if (incognito_) return;   // incognito windows neither read nor write the shared list
+    std::string raw;
+    if (!lb::ReadFileUtf8(root_data_dir_ + L"\\cmdbar.txt", &raw)) return;
+    std::wstring text = lb::Utf8ToWide(raw);
+    size_t pos = 0;
+    while (pos < text.size() && cmdbar_recent_.size() < 60) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = nl == std::wstring::npos ? text.size() : nl + 1;
+        if (line.empty()) continue;
+        bool valid = false;
+        if (StartsWithI(line, L"act:")) valid = CmdBarActionKnown(line.substr(4));
+        else if (StartsWithI(line, L"space:")) valid = IsWsHexId(line.substr(6));
+        // "tab:" lines are never accepted from disk (a stale id would point at a different tab).
+        if (!valid) continue;
+        bool dup = false;
+        for (const auto& r : cmdbar_recent_) if (r == line) { dup = true; break; }
+        if (!dup) cmdbar_recent_.push_back(line);
+    }
+}
+
+void App::SaveCmdBarRecents() {
+    if (incognito_) return;
+    std::string out;
+    int n = 0;
+    for (const auto& r : cmdbar_recent_) {
+        if (n >= 60) break;
+        if (!StartsWithI(r, L"act:") && !StartsWithI(r, L"space:")) continue;   // tabs are session-only
+        out += lb::WideToUtf8(r);
+        out += "\n";
+        ++n;
+    }
+    lb::WriteFileUtf8Atomic(root_data_dir_ + L"\\cmdbar.txt", out);
+}
+
+void App::RecordCmdBarUse(const std::wstring& id) {
+    if (id.empty()) return;
+    bool is_tab = StartsWithI(id, L"tab:");
+    bool is_space = StartsWithI(id, L"space:");
+    bool is_act = StartsWithI(id, L"act:");
+    int tab_n = 0;
+    if (is_tab) { if (!CmdBarParseTabId(id.substr(4), &tab_n)) return; }
+    else if (is_space) { if (!IsWsHexId(id.substr(6))) return; }
+    else if (is_act) { if (!CmdBarActionKnown(id.substr(4))) return; }
+    else return;
+    LoadCmdBarRecents();
+    cmdbar_recent_.erase(std::remove(cmdbar_recent_.begin(), cmdbar_recent_.end(), id), cmdbar_recent_.end());
+    cmdbar_recent_.insert(cmdbar_recent_.begin(), id);
+    if (cmdbar_recent_.size() > 60) cmdbar_recent_.resize(60);
+    if (is_tab) {
+        cmdbar_tab_recent_.erase(std::remove(cmdbar_tab_recent_.begin(), cmdbar_tab_recent_.end(), tab_n), cmdbar_tab_recent_.end());
+        cmdbar_tab_recent_.insert(cmdbar_tab_recent_.begin(), tab_n);
+        if (cmdbar_tab_recent_.size() > 30) cmdbar_tab_recent_.resize(30);
+    }
+    SaveCmdBarRecents();   // no-op in incognito (memory only)
+}
+
+std::wstring App::BuildCmdBarStateJson() {
+    LoadCmdBarRecents();
+    // Tab recents only mean something while the tab exists: closed tabs drop out right here.
+    cmdbar_tab_recent_.erase(std::remove_if(cmdbar_tab_recent_.begin(), cmdbar_tab_recent_.end(),
+                                            [this](int id) { return FindTab(id) == nullptr; }),
+                             cmdbar_tab_recent_.end());
+    // Workspaces: none in incognito windows.
+    std::vector<WorkspaceInfo> ws;
+    std::vector<WorkspaceTabRec> wstabs;
+    if (!incognito_) ReadWorkspacesFile(root_data_dir_, &ws, &wstabs);
+    // Workspace window: its tab rows carry the workspace name as a chip.
+    std::wstring ws_name;
+    if (!workspace_id_.empty()) {
+        for (const auto& w : ws) if (w.id == workspace_id_) { ws_name = w.name; break; }
+        if (ws_name.empty()) ws_name = workspace_name_;
+    }
+    std::wstring s = L"{\"type\":\"state\",\"tabs\":[";
+    bool first = true;
+    for (const auto& tp : tabs_) {
+        const Tab* t = tp.get();
+        if (!t) continue;
+        if (!first) s += L",";
+        first = false;
+        s += L"{\"id\":" + std::to_wstring(t->id) + L",\"title\":\"" + JsonEscape(t->title) + L"\",\"url\":\"" + JsonEscape(t->url) + L"\"";
+        if (!ws_name.empty()) s += L",\"space\":\"" + JsonEscape(ws_name) + L"\"";
+        s += L"}";
+    }
+    s += L"],\"spaces\":[";
+    for (size_t i = 0; i < ws.size(); ++i) {
+        int n = 0;
+        for (const auto& t : wstabs) if (t.ws == ws[i].id) ++n;
+        std::wstring label = ws[i].name.empty() ? ws[i].id : ws[i].name;
+        std::wstring hint = std::to_wstring(n) + L" tabs";
+        if (ws[i].id == workspace_id_) hint += L" \u00B7 current";
+        if (i) s += L",";
+        s += L"{\"id\":\"" + JsonEscape(ws[i].id) + L"\",\"label\":\"" + JsonEscape(label) + L"\",\"hint\":\"" + JsonEscape(hint) +
+             L"\",\"kw\":\"" + JsonEscape(L"workspace space " + ws[i].id) + L"\"}";
+    }
+    s += L"],\"actions\":[";
+    // Only actions whose precondition currently holds are sent: every row the bar shows can run.
+    bool first_act = true;
+    auto addAct = [&](const wchar_t* id, const std::wstring& label, const std::wstring& hint, const wchar_t* kw) {
+        if (!first_act) s += L",";
+        first_act = false;
+        s += L"{\"id\":\"" + std::wstring(id) + L"\",\"label\":\"" + JsonEscape(label) + L"\",\"hint\":\"" + JsonEscape(hint) +
+             L"\",\"kw\":\"" + JsonEscape(kw) + L"\"}";
+    };
+    auto sh = [this](const wchar_t* a) { return ShortcutEffectiveLabel(settings_.shortcuts, a); };
+    Tab* at = ActiveTab();
+    bool can_back = false, can_fwd = false;
+    if (at && at->webview) {
+        BOOL b = FALSE, f = FALSE;
+        if (SUCCEEDED(at->webview->get_CanGoBack(&b))) can_back = b != FALSE;
+        if (SUCCEEDED(at->webview->get_CanGoForward(&f))) can_fwd = f != FALSE;
+    }
+    bool split = SplitOn();
+    int panes = split ? split_layout_.PaneCount() : 0;
+    addAct(L"newtab", L"New tab", sh(L"newtab"), L"tab");
+    addAct(L"newwindow", L"New window", sh(L"newwindow"), L"window");
+    addAct(L"incognito", L"New Incognito window", sh(L"incognito"), L"window private");
+    if (at) addAct(L"closetab", L"Close tab", sh(L"closetab"), L"close");
+    if (!recent_closed_.empty()) addAct(L"reopenclosed", L"Reopen closed tab", sh(L"reopenclosed"), L"undo");
+    if (can_back) addAct(L"back", L"Back", sh(L"back"), L"history");
+    if (can_fwd) addAct(L"forward", L"Forward", sh(L"forward"), L"history");
+    if (at) addAct(L"reload", L"Reload page", sh(L"reload"), L"refresh");
+    addAct(L"focusaddr", L"Focus address bar", sh(L"focusaddr"), L"url");
+    if (at) {
+        addAct(L"find", L"Find in page", sh(L"find"), L"search");
+        addAct(L"print", L"Print", sh(L"print"), L"");
+        addAct(L"viewsource", L"View page source", sh(L"viewsource"), L"source html");
+        addAct(L"copyurl", L"Copy page link", sh(L"copyurl"), L"link");
+        addAct(L"savepage", L"Save page as...", L"", L"download");
+    }
+    // Same precondition as ToggleBookmark itself (it refuses incognito windows, new tab pages and
+    // non-http(s) pages); the label follows the current bookmark state of the active page.
+    if (!incognito_ && at && !at->is_newtab && IsHttpUrlText(at->url)) {
+        addAct(L"togglebookmark", IsBookmarked(at->url) ? L"Remove bookmark" : L"Bookmark this page", sh(L"bookmark"), L"star favorite");
+    }
+    if (tabs_.size() > 1) addAct(L"bookmarkall", L"Bookmark all tabs", sh(L"bookmarkall"), L"favorite");
+    addAct(L"deletedata", L"Delete browsing data", sh(L"deletedata"), L"clear history cookies cache");
+    addAct(L"history", L"History", sh(L"history"), L"");
+    addAct(L"bookmarks", L"Bookmarks", sh(L"bookmarks"), L"favorites");
+    addAct(L"downloads", L"Downloads", sh(L"downloads"), L"files");
+    addAct(L"opensettings", L"Open settings", sh(L"opensettings"), L"preferences options");
+    addAct(L"openext", L"Extensions", L"", L"addons");
+    addAct(L"devtools", L"Developer tools", sh(L"devtools"), L"inspect");
+    addAct(L"fullscreen", L"Fullscreen", sh(L"fullscreen"), L"");
+    if (!split && at) addAct(L"tabsplit", L"Split view: add this tab", L"", L"split pane");
+    if (split && panes >= 2) {
+        addAct(L"tabsplitoff", L"Separate split view", L"", L"unsplit close pane");
+        addAct(L"swapsplit", L"Swap split panes", L"", L"switch");
+    }
+    s += L"],\"mru\":[";
+    {
+        std::vector<std::wstring> seen;
+        bool first_mru = true;
+        auto addMru = [&](const std::wstring& id) {
+            for (const auto& x : seen) if (x == id) return;
+            seen.push_back(id);
+            if (!first_mru) s += L",";
+            first_mru = false;
+            s += L"\"" + JsonEscape(id) + L"\"";
+        };
+        // Session tab recents (only tabs that still exist), then the persisted list.
+        for (int id : cmdbar_tab_recent_) if (id > 0 && FindTab(id)) addMru(L"tab:" + std::to_wstring(id));
+        for (const auto& r : cmdbar_recent_) addMru(r);
+    }
+    s += L"]}";
+    return s;
+}
+
+void App::RunCmdBarAction(const std::wstring& id) {
+    if (!CmdBarActionKnown(id)) return;   // unknown ids are ignored
+    HideCmdBar(true);
+    // Same as an accelerator that opens a popup: anchor popups at their default spot.
+    vert_anchor_x_ = -1;
+    vert_anchor_y_ = -1;
+    if (id == L"newtab") { NewTab(); FocusActiveContent(); }
+    else if (id == L"newwindow") LaunchWindow(false);
+    else if (id == L"incognito") LaunchWindow(true);
+    else if (id == L"closetab") { if (ActiveTab()) CloseTab(active_id_); }
+    else if (id == L"reopenclosed") ReopenClosed();
+    else if (id == L"back") GoBack();
+    else if (id == L"forward") GoForward();
+    else if (id == L"reload") Reload();
+    else if (id == L"focusaddr") FocusAddressUi();
+    else if (id == L"find") FocusFind();
+    else if (id == L"print") PrintPage();
+    else if (id == L"viewsource") RequestViewSource(ActiveTab());
+    else if (id == L"copyurl") CopyActiveUrl();
+    else if (id == L"savepage") SaveActivePage();
+    else if (id == L"togglebookmark") { ToggleBookmark(); Layout(); BroadcastSettingsState(); }
+    else if (id == L"bookmarkall") BookmarkAllTabs();
+    else if (id == L"deletedata") OpenDeleteDataModal();
+    else if (id == L"history") OpenMenuSub(L"history");
+    else if (id == L"bookmarks") OpenMenuSub(L"bookmarks");
+    else if (id == L"downloads") ToggleDownloadsPopup();
+    else if (id == L"opensettings") OpenSettingsTab(L"");
+    else if (id == L"openext") OpenExtensionsTab();
+    else if (id == L"devtools") OpenDevTools();
+    else if (id == L"fullscreen") ToggleFullscreen();
+    else if (id == L"tabsplit") ToggleSplitView(active_id_);
+    else if (id == L"tabsplitoff") SeparateSplitView();
+    else if (id == L"swapsplit") SwapSplitPanes();
+}
+
+void App::OpenCmdBar() {
+    if (shutting_down_ || !hwnd_ || !env_) return;
+    if (cmdbar_open_ && cmdbar_ready_) {
+        // Already showing: refresh the lists and reset the page to a fresh, empty query.
+        PositionCmdBar();
+        PushCmdBarTheme();
+        PushCmdBarState(true);
+        if (cmdbar_hwnd_) {
+            ShowWindow(cmdbar_hwnd_, SW_SHOWNOACTIVATE);
+            SetForegroundWindow(cmdbar_hwnd_);
+        }
+        if (cmdbar_controller_) cmdbar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        if (cmdbar_webview_) cmdbar_webview_->PostWebMessageAsJson(L"{\"type\":\"open\"}");
+        return;
+    }
+    cmdbar_open_ = true;
+    cmdbar_want_open_ = true;
+    if (!cmdbar_created_) {
+        cmdbar_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kCmdBarClass, L"",
+                                       WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                       0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (!cmdbar_hwnd_) {
+            cmdbar_open_ = false;
+            cmdbar_want_open_ = false;
+            return;
+        }
+        SetWindowLongPtrW(cmdbar_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ApplyPopupRoundCorners(cmdbar_hwnd_);
+        cmdbar_created_ = true;
+        cmdbar_ready_ = false;
+        cmdbar_tok_msg_ = {};
+        cmdbar_tok_key_ = {};
+        cmdbar_tok_done_ = {};
+        last_cmdbar_state_json_.clear();
+        last_cmdbar_theme_json_.clear();
+        auto* cb = new ControllerCb(this, -14);
+        HRESULT hr = CreateControllerWithBg(env_, cmdbar_hwnd_, nullptr, ControllerBg(2), cb);
+        cb->Release();
+        if (FAILED(hr)) {
+            // Creation failed right away: tear down completely so the next Ctrl+K retries cleanly.
+            if (cmdbar_hwnd_) { DestroyWindow(cmdbar_hwnd_); cmdbar_hwnd_ = nullptr; }
+            cmdbar_created_ = false;
+            cmdbar_ready_ = false;
+            cmdbar_open_ = false;
+            cmdbar_want_open_ = false;
+        }
+        return;   // OnCmdBarController / OnCmdBarNavDone continue once the page is ready
+    }
+    if (!cmdbar_ready_) return;   // still loading (or recovering): the ready callback opens it
+    PositionCmdBar();
+    PushCmdBarTheme();
+    PushCmdBarState(true);
+    if (cmdbar_hwnd_) {
+        ShowWindow(cmdbar_hwnd_, SW_SHOWNOACTIVATE);
+        SetForegroundWindow(cmdbar_hwnd_);
+    }
+    if (cmdbar_controller_) cmdbar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    if (cmdbar_webview_) cmdbar_webview_->PostWebMessageAsJson(L"{\"type\":\"open\"}");
+}
+
+void App::HideCmdBar(bool restoreFocus) {
+    if (!cmdbar_open_ && !cmdbar_want_open_) return;
+    // Clear the flags BEFORE hiding: the hide itself produces a WA_INACTIVE on the popup, which must
+    // not re-enter this function.
+    cmdbar_open_ = false;
+    cmdbar_want_open_ = false;
+    if (cmdbar_hwnd_) ShowWindow(cmdbar_hwnd_, SW_HIDE);
+    if (restoreFocus && !shutting_down_) {
+        // Hand the foreground back to the browser window first so keys land on the page again, then
+        // focus the active tab's WebView (the focused split pane when a split view is open).
+        if (hwnd_ && IsWindowVisible(hwnd_) && !overlay_open_) SetForegroundWindow(hwnd_);
+        FocusActiveContent();
+    }
+}
+
+void App::PositionCmdBar() {
+    if (!hwnd_ || !cmdbar_hwnd_) return;
+    UINT dpi = GetDpiForWindow(cmdbar_hwnd_);
+    if (!dpi) dpi = 96;
+    RECT wr{};
+    if (!GetWindowRect(hwnd_, &wr)) return;
+    // Centre over the part of the main window that is on its monitor's work area.
+    RECT area = wr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+        area.left = std::max(wr.left, (LONG)mi.rcWork.left);
+        area.right = std::min(wr.right, (LONG)mi.rcWork.right);
+        area.top = std::max(wr.top, (LONG)mi.rcWork.top);
+        area.bottom = std::min(wr.bottom, (LONG)mi.rcWork.bottom);
+        if (area.right <= area.left) { area.left = mi.rcWork.left; area.right = mi.rcWork.right; }
+        if (area.bottom <= area.top) { area.top = mi.rcWork.top; area.bottom = mi.rcWork.bottom; }
+    }
+    int margin = MulDiv(8, dpi, 96);
+    int w = MulDiv(660, dpi, 96);
+    int h = MulDiv(440, dpi, 96);
+    int avail_w = (int)(area.right - area.left) - 2 * margin;
+    int avail_h = (int)(area.bottom - area.top) - 2 * margin;
+    if (avail_w > 0 && w > avail_w) w = std::max(1, avail_w);
+    if (avail_h > 0 && h > avail_h) h = std::max(1, avail_h);
+    int x = (int)area.left + (((int)(area.right - area.left)) - w) / 2;
+    int y = (int)area.top + MulDiv(96, dpi, 96);
+    if (x < area.left + margin) x = (int)area.left + margin;
+    if (x + w > area.right - margin) x = (int)area.right - margin - w;
+    if (y < area.top + margin) y = (int)area.top + margin;
+    if (y + h > area.bottom - margin) y = (int)area.bottom - margin - h;
+    if (x < area.left) x = (int)area.left;
+    if (y < area.top) y = (int)area.top;
+    SetWindowPos(cmdbar_hwnd_, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+    ApplyPopupRoundCorners(cmdbar_hwnd_);
+    int rad = MulDiv(14, dpi, 96);
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
+    if (rgn && !SetWindowRgn(cmdbar_hwnd_, rgn, FALSE)) DeleteObject(rgn);
+    if (cmdbar_controller_) {
+        RECT b{0, 0, w, h};
+        cmdbar_controller_->put_Bounds(b);
+        cmdbar_controller_->put_IsVisible(TRUE);
+    }
+}
+
+void App::OnCmdBarController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) { c->Close(); c->Release(); } return; }
+    auto teardown = [this]() {
+        if (cmdbar_controller_) { cmdbar_controller_->Close(); cmdbar_controller_->Release(); cmdbar_controller_ = nullptr; }
+        if (cmdbar_webview_) { cmdbar_webview_->Release(); cmdbar_webview_ = nullptr; }
+        if (cmdbar_hwnd_) { DestroyWindow(cmdbar_hwnd_); cmdbar_hwnd_ = nullptr; }
+        cmdbar_created_ = false;
+        cmdbar_ready_ = false;
+        cmdbar_open_ = false;
+        cmdbar_want_open_ = false;
+        cmdbar_tok_msg_ = {};
+        cmdbar_tok_key_ = {};
+        cmdbar_tok_done_ = {};
+        last_cmdbar_state_json_.clear();
+        last_cmdbar_theme_json_.clear();
+    };
+    if (FAILED(hr) || !c || !cmdbar_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        teardown();
+        return;
+    }
+    cmdbar_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&cmdbar_webview_)) || !cmdbar_webview_) {
+        c->Close();
+        cmdbar_controller_->Release();
+        cmdbar_controller_ = nullptr;
+        c->Release();
+        teardown();
+        return;
+    }
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(cmdbar_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, cmdbar_webview_);
+    { auto* h = new MessageCb(this, -14); cmdbar_webview_->add_WebMessageReceived(h, &cmdbar_tok_msg_); h->Release(); }
+    { auto* h = new AccelCb(this, -14); c->add_AcceleratorKeyPressed(h, &cmdbar_tok_key_); h->Release(); }
+    { auto* h = new NavDoneCb(this, -14); cmdbar_webview_->add_NavigationCompleted(h, &cmdbar_tok_done_); h->Release(); }
+    PositionCmdBar();
+    if (!cmdbar_url_.empty()) cmdbar_webview_->Navigate(cmdbar_url_.c_str());
+}
+
+void App::OnCmdBarNavDone() {
+    // The bar page just (re)loaded: its message listener is only ready now (earlier posts are dropped).
+    last_cmdbar_state_json_.clear();
+    last_cmdbar_theme_json_.clear();
+    cmdbar_ready_ = true;
+    if (shutting_down_) return;
+    PushCmdBarTheme();
+    PushCmdBarState(true);
+    if (!cmdbar_open_) return;
+    PositionCmdBar();
+    if (cmdbar_hwnd_) {
+        ShowWindow(cmdbar_hwnd_, SW_SHOWNOACTIVATE);
+        SetForegroundWindow(cmdbar_hwnd_);
+    }
+    if (cmdbar_controller_) cmdbar_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    // "open" goes after the state so the page clears its query and renders the fresh list.
+    if (cmdbar_want_open_ && cmdbar_webview_) cmdbar_webview_->PostWebMessageAsJson(L"{\"type\":\"open\"}");
+    cmdbar_want_open_ = false;
+}
+
+void App::OnCmdBarMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"cmdbarclose") { HideCmdBar(true); return; }
+    if (!StartsWithI(msg, L"cmdbarrun ")) return;
+    std::wstring id = Trim(msg.substr(10));
+    if (id.empty() || !cmdbar_open_) return;
+    if (StartsWithI(id, L"tab:")) {
+        int n = 0;
+        if (!CmdBarParseTabId(id.substr(4), &n)) return;
+        if (!FindTab(n)) {
+            // The tab closed while the list was showing: run nothing, keep the bar open and push a
+            // fresh state so the dead row disappears.
+            PushCmdBarState(true);
+            return;
+        }
+        RecordCmdBarUse(L"tab:" + std::to_wstring(n));
+        HideCmdBar(true);
+        SwitchTab(n);
+        FocusActiveContent();   // SwitchTab focuses the pane holding the tab in split view
+        return;
+    }
+    if (StartsWithI(id, L"space:")) {
+        std::wstring wid = id.substr(6);
+        if (incognito_ || !IsWsHexId(wid)) return;
+        std::vector<WorkspaceInfo> ws;
+        std::vector<WorkspaceTabRec> wstabs;
+        ReadWorkspacesFile(root_data_dir_, &ws, &wstabs);
+        bool exists = false;
+        for (const auto& w : ws) if (w.id == wid) { exists = true; break; }
+        if (!exists) { PushCmdBarState(true); return; }
+        RecordCmdBarUse(L"space:" + wid);
+        HideCmdBar(true);
+        LaunchWorkspaceWindow(wid);
+        return;
+    }
+    if (StartsWithI(id, L"act:")) {
+        std::wstring aid = id.substr(4);
+        if (!CmdBarActionKnown(aid)) return;
+        RecordCmdBarUse(L"act:" + aid);
+        RunCmdBarAction(aid);
+        return;
+    }
+    // Unknown ids are ignored.
+}
+
+void App::PushCmdBarTheme() {
+    if (!cmdbar_webview_ || !cmdbar_ready_) return;
+    // Same palette mapping as the Peek bar (--bg/--surface/--accent/... from the current palette).
+    std::wstring j = PeekThemeJson(CurrentPalette());
+    if (j == last_cmdbar_theme_json_) return;
+    last_cmdbar_theme_json_ = j;
+    cmdbar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::PushCmdBarState(bool force) {
+    if (!cmdbar_webview_ || !cmdbar_ready_) return;
+    std::wstring j = BuildCmdBarStateJson();
+    if (!force && j == last_cmdbar_state_json_) return;
+    last_cmdbar_state_json_ = j;
+    cmdbar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::RefreshPeekModScript(Tab* t) {
+    if (!t || !t->webview) return;
+    std::wstring js = PeekModScriptJs(PeekModValue(settings_.peek_mod));
+    if (t->peek_mod_script_js == js) return;
+    t->peek_mod_script_js = js;
+    if (!t->t_peekmod.empty()) {
+        t->webview->RemoveScriptToExecuteOnDocumentCreated(t->t_peekmod.c_str());
+        t->t_peekmod.clear();
+    }
+    auto* cb = new PeekModScriptCb(this, t->id, js);
+    t->webview->AddScriptToExecuteOnDocumentCreated(js.c_str(), cb);
+    cb->Release();
+}
+
+bool App::RefreshPeekPreviewModScript() {
+    if (!peek_webview_) return false;
+    std::wstring js = PeekModScriptJs(PeekModCurrent(settings_));
+    if (peek_mod_script_js_ == js) return false;
+    peek_mod_script_js_ = js;
+    if (!peek_mod_token_.empty()) {
+        peek_webview_->RemoveScriptToExecuteOnDocumentCreated(peek_mod_token_.c_str());
+        peek_mod_token_.clear();
+    }
+    auto* cb = new PeekModScriptCb(this, -15, js);
+    peek_webview_->AddScriptToExecuteOnDocumentCreated(js.c_str(), cb);
+    cb->Release();
+    return true;
+}
+
+void App::OnPeekModScriptAdded(int tab_id, const std::wstring& js, LPCWSTR id) {
+    if (!id) return;
+    if (tab_id == -15) {
+        if (peek_webview_ && peek_mod_script_js_ == js) { peek_mod_token_ = id; OnPeekCardScriptsReady(); }
+        else if (peek_webview_) peek_webview_->RemoveScriptToExecuteOnDocumentCreated(id);
+        return;
+    }
+    Tab* t = FindTab(tab_id);
+    if (!t) return;
+    if (t->webview && t->peek_mod_script_js == js) t->t_peekmod = id;
+    else if (t->webview) t->webview->RemoveScriptToExecuteOnDocumentCreated(id);
+}
+
+void App::SyncPeekMod() {
+    std::wstring mod = PeekModCurrent(settings_);
+    for (auto& tp : tabs_) {
+        Tab* t = tp.get();
+        if (!t->webview) continue;
+        if (t->peek_mod_applied == mod) continue;
+        t->peek_mod_applied = mod;
+        RefreshPeekModScript(t);
+        t->webview->ExecuteScript(PeekModApplyJs(mod).c_str(), nullptr);
+    }
+    if (peek_webview_) {
+        RefreshPeekPreviewModScript();
+        peek_webview_->ExecuteScript(PeekModApplyJs(mod).c_str(), nullptr);
+    }
+}
+
 void App::FocusFind() {
     Tab* t = ActiveTab();
     if (!t || !t->webview || t->is_newtab) return;
@@ -19260,7 +21846,7 @@ void App::OnScriptResult(int id, const std::wstring& kind, HRESULT hr, LPCWSTR r
         if (t) t->suspend_check_inflight = false;
         if (FAILED(hr)) { if (t) t->hidden_since = 0; return; }
         if (!t || !t->webview || t->visible || minimized_ || t->id == active_id_ ||
-            (split_other_id_ > 0 && t->id == split_other_id_) || t->suspended) return;
+            SplitHasTab(t->id) || t->suspended) return;
         bool is_string = false;
         std::string val = ParseScriptString(result, &is_string);
         if (val == "1" || t->playing_audio || !settings_.memory_saver || t->is_settings || t->is_extensions || IsSiteKeptActive(t->url)) {
@@ -19672,7 +22258,7 @@ void App::OnDownloadStarting(int id, ICoreWebView2DownloadStartingEventArgs* arg
         wcsncpy_s(chosen, _countof(chosen), file.c_str(), _TRUNCATE);
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = hwnd_;
+        { Tab* dt = FindTab(id); ofn.hwndOwner = (dt && dt->is_little && little_hwnd_) ? little_hwnd_ : hwnd_; }
         ofn.lpstrInitialDir = init_dir.c_str();
         ofn.lpstrFile = chosen;
         ofn.nMaxFile = (DWORD)_countof(chosen);
@@ -19880,6 +22466,8 @@ void App::StartEnvironment() {
     // LB_WV2_ARGS / LB_WV2_DEBUG_PORT are optional test hooks.
     std::wstring args = L"--no-first-run --no-default-browser-check --disable-background-networking "
                         L"--disable-sync --disable-breakpad "
+                        L"--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding "
+                        L"--autoplay-policy=no-user-gesture-required "
                         L"--disable-domain-reliability --disable-client-side-phishing-detection --metrics-recording-only --no-pings "
                         L"--disable-component-extensions-with-background-pages "
                         L"--disable-features=msEdgeTranslate,Translate,msWebOOUI,msPdfOOUI,msSmartScreenProtection,"
@@ -19953,8 +22541,9 @@ void App::CreateUiController() {
     cb->Release();
     (void)hr;
 }
-void App::CreateTabController(int id) {
+void App::CreateTabController(int id, HWND parent) {
     if (!env_) return;
+    HWND target = parent ? parent : hwnd_;
     auto* cb = new ControllerCb(this, id);
     Tab* t = FindTab(id);
     if (t && !t->container.empty()) {
@@ -19973,7 +22562,7 @@ void App::CreateTabController(int id) {
                         o3->put_DefaultBackgroundColor(ControllerBg(0));
                         o3->Release();
                     }
-                    hr = env10->CreateCoreWebView2ControllerWithOptions(hwnd_, opts, cb);
+                    hr = env10->CreateCoreWebView2ControllerWithOptions(target, opts, cb);
                 }
                 opts->Release();
                 env10->Release();
@@ -19990,7 +22579,7 @@ void App::CreateTabController(int id) {
         ScheduleState();
         return;
     }
-    HRESULT hr = CreateControllerWithBg(env_, hwnd_, nullptr, ControllerBg(0), cb);
+    HRESULT hr = CreateControllerWithBg(env_, target, nullptr, ControllerBg(0), cb);
     cb->Release();
     (void)hr;
 }
@@ -19998,7 +22587,8 @@ void App::CreateTabController(int id) {
 void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
     if (shutting_down_) return;
     if (FAILED(hr) || !env) {
-        MessageBoxW(hwnd_, L"Could not start the Microsoft Edge WebView2 engine. Please install the WebView2 Runtime.", L"Blake", MB_OK | MB_ICONERROR);
+        // Little-only host has an invisible owner: never block on a message box, just exit quietly.
+        if (!little_only_) MessageBoxW(hwnd_, L"Could not start the Microsoft Edge WebView2 engine. Please install the WebView2 Runtime.", L"Blake", MB_OK | MB_ICONERROR);
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         return;
     }
@@ -20116,6 +22706,23 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
             if (shields_ready_) shields_.refresh_lists();
         }
     }
+    if (little_only_ && !main_shell_started_) { StartLittleHostFromEnv_(); return; }
+    StartMainShellFromEnv_();
+}
+
+void App::StartMainShellFromEnv_() {
+    if (main_shell_started_) return;
+    main_shell_started_ = true;
+    if (little_active_ && little_hwnd_ && env_) {
+        EnsureLittleBarController_();
+        if (!little_page_ && IsHttpUrlText(little_current_url_)) CreateLittlePageController_(little_current_url_);
+    }
+    if (!ui_registered_ && !incognito_) {
+        ui_registered_ = true;
+        UiWindowRegister();
+        LaunchBgWatcher(ResolveAppDataDir());
+    }
+    if (!cloud_inited_) InitCloud();
     CreateUiController();
     if (settings_.layout == L"vertical") { EnsureSidebarController(); EnsureWinCtlController(); }
     UpdateFramelessTimer();
@@ -20183,6 +22790,8 @@ void App::OnEnvCreated(HRESULT hr, ICoreWebView2Environment* env) {
     } else {
         NewTab(CurrentNewTabUrl());
     }
+    // Bring back a split that was open when the window closed (continue-where-you-left-off only).
+    if (settings_.startup_mode == L"continue" && !incognito_ && workspace_id_.empty()) SplitTryRestore();
 
     // Start background list refresh thread for periodic updates (every 6 hours).
     // Initial sync download was done above in shields_init, so the engine already
@@ -20228,6 +22837,8 @@ void App::OnUiController(HRESULT hr, ICoreWebView2Controller* c) {
     auto* cb = new MessageCb(this, 0);
     ui_webview_->add_WebMessageReceived(cb, &ui_msg_tok_);
     cb->Release();
+    // Keyboard-sound signal: reports that a key was pressed, never which key.
+    { auto* h = new ScriptAddedCb(); ui_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     Layout();
     ui_webview_->Navigate(chrome_url_.c_str());
     RefreshBrowserExtensions();
@@ -20243,7 +22854,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     t->controller = c;
     c->AddRef();
     SetPalControllerBg(c, 0);
-    ApplyControllerScale(c, hwnd_);
+    ApplyControllerScale(c, (t->is_little && little_hwnd_) ? little_hwnd_ : hwnd_);
     if (FAILED(c->get_CoreWebView2(&t->webview)) || !t->webview) {
         c->Close();
         c->Release();
@@ -20252,10 +22863,10 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     }
     ICoreWebView2Settings* st = nullptr;
     if (SUCCEEDED(t->webview->get_Settings(&st)) && st) {
-        st->put_AreDefaultContextMenusEnabled(TRUE);
+        st->put_AreDefaultContextMenusEnabled(t->is_little ? FALSE : TRUE);
         st->put_IsStatusBarEnabled(FALSE);
-        st->put_IsZoomControlEnabled(TRUE);
-        st->put_AreDevToolsEnabled(TRUE);
+        st->put_IsZoomControlEnabled(t->is_little ? FALSE : TRUE);
+        st->put_AreDevToolsEnabled(t->is_little ? FALSE : TRUE);
         st->put_IsBuiltInErrorPageEnabled(TRUE);
         {
             ICoreWebView2Settings6* s6 = nullptr;
@@ -20266,7 +22877,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         }
         // The Settings page records keyboard shortcuts (Settings > System): WebView2 must not eat
         // its own browser accelerators (Ctrl+F, F5, Ctrl+P, F12, ...) while the user presses keys.
-        if (t->is_settings) {
+        if (t->is_settings || t->is_little) {
             ICoreWebView2Settings3* st3 = nullptr;
             if (SUCCEEDED(st->QueryInterface(wv_iid<ICoreWebView2Settings3>(), reinterpret_cast<void**>(&st3))) && st3) {
                 st3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
@@ -20283,7 +22894,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new SourceCb(this, id); wv->add_SourceChanged(h, &t->t_src); h->Release(); }
     { auto* h = new NewWinCb(this, id); wv->add_NewWindowRequested(h, &t->t_newwin); h->Release(); }
     { auto* h = new WindowCloseCb(this, id); wv->add_WindowCloseRequested(h, &t->t_close); h->Release(); }
-    {
+    if (!t->is_little) {
         // Containers: add "Open link in new container" to the page's link context menu (only while enabled).
         ICoreWebView2_11* wv11 = nullptr;
         if (SUCCEEDED(wv->QueryInterface(wv_iid<ICoreWebView2_11>(), reinterpret_cast<void**>(&wv11))) && wv11) {
@@ -20314,8 +22925,19 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kDevicePickJs, h); h->Release(); }
     // Codec policy: on YouTube, steer playback to hardware-decoded VP9/H.264 when AV1 is software-only.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kCodecPolicyJs, h); h->Release(); }
+    // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame (main window only).
+    if (!t->is_little) {
+        { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
+        { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
+        // Peek modifier prelude (window.__lbPeekMod) for this tab's detector.
+        RefreshPeekModScript(t);
+    }
+    // Page recolor engine: driven by the host through window.__lbRecolorSet(...).
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kRecolorJs, h); h->Release(); }
     { auto* h = new AccelCb(this, id); c->add_AcceleratorKeyPressed(h, &t->t_key); h->Release(); }
     { auto* h = new FullScreenCb(this, id); wv->add_ContainsFullScreenElementChanged(h, &t->t_fs); h->Release(); }
+    // Clicking into a pane's page makes that pane the focused one.
+    { auto* h = new PaneFocusCb(this, id); c->add_GotFocus(h, &t->t_panefocus); h->Release(); }
     // Per-site permission choices (Settings > Site settings): explicit Allow/Block answers the request.
     { auto* h = new PermCb(this, id); wv->add_PermissionRequested(h, &t->t_perm); h->Release(); }
     {
@@ -20362,7 +22984,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         add_script(ad);
     }
     add_script(injected::kPageToolsJs);
-    add_script(injected::kCwsButtonJs);
+    if (!t->is_little) add_script(injected::kCwsButtonJs);
     InstallTabExtensions(t);
 
     // Internal file:// pages (New Tab, Settings, Extensions) share Chromium's file://
@@ -20375,11 +22997,26 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     // when it really is the active page.
     t->controller->put_IsVisible(FALSE);
     t->visible = false;
-    ui_raise_pending_ = true; // the new page WebView must not cover the full-window chrome layer
-    Layout();
+    if (!t->is_little) ui_raise_pending_ = true; // the new page WebView must not cover the full-window chrome layer
+    if (t->is_little) {
+        t->visible = true;
+        t->has_bounds = false;
+        LayoutLittle();
+        RaiseLittleBar_();
+        UpdateLittleBar_(true);
+        PushLittleTheme();
+        PushLittleSaved_(true);
+    } else {
+        Layout();
+    }
     std::wstring target = t->pending_url.empty() ? CurrentNewTabUrl() : t->pending_url;
     t->pending_url.clear();
     wv->Navigate(target.c_str());
+    if (t->is_little) {
+        if (t->controller) t->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        ScheduleState();
+        return;
+    }
     if (id == active_id_ && !overlay_open_) FocusActiveContent();
     ScheduleState();
 }
@@ -20418,7 +23055,6 @@ void App::NewTab(const std::wstring& initial, int before_id, const std::wstring&
     TouchMruTab(id);
     if (env_) CreateTabController(id);
     Layout();
-    ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
     if (ws_track) {
         ws_tab_urls_[id] = start_url;
@@ -20448,6 +23084,8 @@ void App::ReorderTab(int id, int before_id) {
 }
 
 void App::CloseTab(int id, bool remember) {
+    if (little_tab_ && id == little_tab_) return; // Little's page tab is not a main-window tab
+    if (peek_state_ != PeekClosed && peek_owner_tab_ == id) ClosePeek(false);
     if (side_mask_active_) EndSideMask(false);
     HideShieldsPanel();
     size_t idx = tabs_.size();
@@ -20455,6 +23093,8 @@ void App::CloseTab(int id, bool remember) {
         if (tabs_[i]->id == id) { idx = i; break; }
     }
     if (idx == tabs_.size()) return;
+    // Command bar recents: a closed tab must not linger in the session-only tab history.
+    cmdbar_tab_recent_.erase(std::remove(cmdbar_tab_recent_.begin(), cmdbar_tab_recent_.end(), id), cmdbar_tab_recent_.end());
     if (searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
     Tab* t = tabs_[idx].get();
     // Workspace windows: remember this page was open here, so a sync never re-opens a tab that
@@ -20530,7 +23170,8 @@ void App::CloseTab(int id, bool remember) {
         if (ws_tabs_ready_) WorkspaceSyncTabs();
     }
     RemoveMruTab(id);
-    if (split_other_id_ == id) split_other_id_ = 0;
+    const bool closed_was_pane = SplitOn() && split_layout_.HasTab(id);
+    SplitRemovePane(id);   // a closed pane gives its space to the neighbour
     if (shortcut_capture_tab_ == id) shortcut_capture_tab_ = 0;
     DropPermsForTab(id);
 
@@ -20562,7 +23203,10 @@ void App::CloseTab(int id, bool remember) {
         TouchMruTab(active_id_);
         Layout();
         FocusActiveContent();
-        ScheduleSidebarBackdropRefresh(30);
+    } else if (SplitOn() || closed_was_pane) {
+        // A closed pane gives its space to the neighbour even when that ends the split.
+        Layout();
+        FocusActiveContent();
     }
     // Only one tab left: there is no "all tabs" to confirm any more.
     if (close_hwnd_ && IsWindowVisible(close_hwnd_) && tabs_.size() <= 1) {
@@ -20631,26 +23275,30 @@ void App::SwitchTab(int id) {
     if (side_mask_active_) EndSideMask(false);
     if (searchbar_open_) CloseFloatingSearch(false);
     HideShieldsPanel();
-    if (split_other_id_ == id) {
-        split_other_id_ = active_id_;
-        active_id_ = id;
-    } else {
-        active_id_ = id;
+    if (SplitOn()) {
+        if (split_layout_.HasTab(id)) {
+            // Already a pane: focusing it is all that changes.
+            split_focus_ = id;
+        } else {
+            // A tab from outside the split takes over the focused pane's slot.
+            int old = split_layout_.HasTab(split_focus_) ? split_focus_ : split_layout_.FirstTab();
+            if (old) split_layout_.ReplaceTab(old, id);
+            split_focus_ = id;
+        }
     }
+    active_id_ = id;
     TouchMruTab(id);
     Layout();
     if (!overlay_open_) FocusActiveContent();
     // Read the ACTUAL native ZoomFactor from the new tab's controller so the
     // toolbar and menu reflect the real zoom (Chrome-like tab switching).
     if (Tab* t = ActiveTab()) {
-        if (t->controller) {
+        if (t->controller && (t->is_newtab || t->is_settings || t->is_extensions)) {
+            t->controller->put_ZoomFactor(1.0);
+        } else if (t->controller) {
             zoom_mgr_.SyncFromNative(t->controller);
         }
     }
-    // Switching tabs from the open sidebar leaves the panel hovering over the page: the snapshot of
-    // the previous page is dropped at once (see PositionSidebarPopup) and the newly active page is
-    // captured right away, so the glass shows the new page as quickly as the capture allows.
-    ScheduleSidebarBackdropRefresh(30);
     ScheduleState();
 }
 
@@ -20750,13 +23398,13 @@ void App::Layout() {
     // there is no page resize/repaint race on hover.
     bool overlay_top = TopBarOverlay();
     // With the rounded frame on, the chrome layer spans the whole window: toolbar at the top, plus a
-    // clipped backdrop (one window-sized wallpaper picture, or the theme gradient) around the rounded
+    // clipped backdrop (one window-sized wallpaper picture, or the solid theme background) around the rounded
     // page. It stays present while the auto-hide toolbar is hidden (only the toolbar is hidden inside
     // the page), so revealing the bar does not show/resize a WebView surface. Only once its native
     // child window is known (so the page can be cut out of its input region) do we switch to the
     // full-window layer; until then it stays a plain top strip.
     if (!ui_child_ && ui_controller_) FindUiChildHwnd();
-    bool ui_full = ui_child_ != nullptr && settings_.rounded_frame && !fullscreen_ && (top > 0 || overlay_top || settings_.layout == L"vertical");
+    bool ui_full = ui_child_ != nullptr && (settings_.rounded_frame || SplitOn()) && !fullscreen_ && (top > 0 || overlay_top || settings_.layout == L"vertical" || SplitOn());
     if (ui_controller_) {
         if (!minimized_ && (chrome_h_ > 0 || ui_full)) {
             RECT ur{0, 0, w, ui_full ? h : top};
@@ -20814,7 +23462,6 @@ void App::Layout() {
     PositionSidebarPopup();
     PositionWinCtlPopup();
     PushWallMetrics();
-    ApplyUiHoleRegion(w, h);
     {
         // Tell the chrome page where the rounded hole is whenever it moved (resize, sidebar toggle,
         // frame setting). Only an actual change posts a state message; nothing runs while idle.
@@ -20825,27 +23472,70 @@ void App::Layout() {
         }
     }
     if (toast_visible_ && toast_hwnd_) PositionToastPopup();
-    if (split_other_id_ > 0 && (split_other_id_ == active_id_ || !FindTab(split_other_id_))) {
-        split_other_id_ = 0;
-    }
-    bool do_split = (split_other_id_ > 0);
-    int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
-    int avail_w = std::max(4, (int)(cr.right - cr.left));
-    int left_w = std::max(MulDiv(160, dpi, 96), (int)((avail_w - gap) * split_ratio_));
-    if (left_w > avail_w - gap - MulDiv(160, dpi, 96)) left_w = std::max(1, (avail_w - gap) / 2);
-    RECT cr_left{cr.left, cr.top, cr.left + left_w, cr.bottom};
-    RECT cr_right{cr.left + left_w + gap, cr.top, cr.right, cr.bottom};
+    // --- Split View geometry -------------------------------------------------------------
+    // The layout tree decides where each pane sits; Layout() only reads it. Each pane cell keeps a
+    // handle strip on top and an address strip at the bottom, both drawn by the chrome layer, and
+    // the page WebView fills the rectangle in between (the hole).
+    if (split_layout_.Empty() && FindTab(active_id_)) split_layout_.SetSingle(active_id_);
+    SplitEnsure();
+    bool do_split = SplitOn();
+    // Fullscreen Split View fills the screen edge to edge: no outer/inner gaps and no reserved
+    // handle/address strips (the chrome layer that draws them is hidden in fullscreen).
+    int gap = fullscreen_ ? 0 : (rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96));
+    int min_pane = MulDiv(160, dpi, 96);
+    int pane_hh = fullscreen_ ? 0 : MulDiv(26, dpi, 96);   // handle strip above each pane
+    int pane_fh = fullscreen_ ? 0 : MulDiv(22, dpi, 96);   // address strip below each pane
+    panes_.clear();
+    split_dividers_.clear();
+    split_hole_rcs_.clear();
+    split_reflowed_ = false;
+    // Fullscreen: a revealed top bar overlays the panes (it never pushes them down / resizes them).
+    const int chrome_top = fullscreen_ ? (int)cr.top : std::max((int)cr.top, (int)chrome_h_);
     if (do_split) {
-        split_div_rc_ = {cr_left.right, cr.top, cr_right.left, cr.bottom};
-    } else {
-        split_div_rc_ = {0, 0, 0, 0};
+        std::vector<int> ptabs;
+        std::vector<lbsplit::Rect> prects;
+        bool reflowed = false;
+        split_layout_.Compute(lbsplit::Rect{(int)cr.left, (int)cr.top, (int)cr.right, (int)cr.bottom}, gap, min_pane,
+                              ptabs, prects, split_dividers_, &reflowed);
+        split_reflowed_ = reflowed;
+        for (size_t i = 0; i < ptabs.size() && i < prects.size(); ++i) {
+            PaneGeom g;
+            g.tab = ptabs[i];
+            g.cell = prects[i];
+            // Page rectangle = cell minus the handle strip above and the address strip below.
+            int ht = g.cell.t + pane_hh, hb = g.cell.b - pane_fh;
+            if (hb - ht < MulDiv(48, dpi, 96)) { ht = g.cell.t + pane_hh / 2; hb = g.cell.b - pane_fh / 2; }
+            if (hb - ht < 8) { ht = g.cell.t; hb = g.cell.b; }
+            if (ht < chrome_top) ht = chrome_top;   // never cut into the toolbar strip
+            if (hb <= ht) hb = ht + 1;
+            g.hole = lbsplit::Rect{g.cell.l, ht, g.cell.r, hb};
+            panes_.push_back(g);
+            RECT hr{g.cell.l, ht, g.cell.r, hb};
+            split_hole_rcs_.push_back(hr);
+        }
     }
+    ApplyUiHoleRegion(w, h);
+    SplitSaveState();   // only writes when the split tree actually changed
+    auto paneTarget = [&](int tid, RECT& out) -> bool {
+        if (do_split) {
+            for (const auto& g : panes_) {
+                if (g.tab == tid) {
+                    out = RECT{g.hole.l, g.hole.t, g.hole.r, g.hole.b};
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (tid == active_id_) { out = cr; return true; }
+        return false;
+    };
+    // Peek link preview: capture the owner pane's page rect (split pane hole, or the page area
+    // when the owner is the active tab and no split is on). PositionPeek only repositions windows.
+    peek_owner_rc_valid_ = PeekOwnerRect(peek_owner_tab_, peek_owner_rc_);
     for (auto& t : tabs_) {
         if (!t->controller) continue;
-        bool is_primary = (t->id == active_id_);
-        bool is_secondary = do_split && (t->id == split_other_id_);
-        if (is_primary || is_secondary) {
-            RECT target_rc = is_primary ? (do_split ? cr_left : cr) : cr_right;
+        RECT target_rc{};
+        if (paneTarget(t->id, target_rc)) {
             if (!t->has_bounds || !EqualRect(&target_rc, &t->last_bounds)) {
                 t->controller->put_Bounds(target_rc);
                 t->last_bounds = target_rc;
@@ -20902,6 +23592,13 @@ void App::Layout() {
         Tab* at = ActiveTab();
         if (at && at->controller && at->visible && !overlay_open_) {
             at->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+    if (peek_state_ != PeekClosed) {
+        if (!peek_owner_rc_valid_) {
+            ClosePeek(false);
+        } else if (peek_ready_ && !minimized_) {
+            PositionPeek();
         }
     }
 }
@@ -20965,14 +23662,14 @@ void App::OnTabSuspended(int id, HRESULT hr, BOOL result) {
     if (FAILED(hr) || !result) {
         t->suspended = false;
         t->hidden_since = 0;
-        if (minimized_ || (t->id != active_id_ && t->id != split_other_id_ && !t->visible)) {
+        if (minimized_ || (t->id != active_id_ && !SplitHasTab(t->id) && !t->visible)) {
             SetWebViewMemoryLow(t->webview, true);
         }
         ScheduleState();
         return;
     }
     // If the tab became active while suspension was in flight, wake it immediately.
-    if (!minimized_ && (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_))) {
+    if (!minimized_ && (t->id == active_id_ || SplitHasTab(t->id))) {
         ResumeWebView(t->webview);
         t->suspended = false;
         if (t->controller && !t->visible) t->controller->put_IsVisible(TRUE);
@@ -20997,7 +23694,7 @@ void App::OnMemDelayTimer() {
     bool pending = false;
     for (auto& t : tabs_) {
         if (t->hidden_since == 0 || t->suspended) continue;
-        bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+        bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
         if (t->visible || is_active) { t->hidden_since = 0; continue; }
         SuspendTab(t.get(), false);
         if (t->hidden_since != 0 && !t->suspended) pending = true;
@@ -21030,7 +23727,7 @@ void App::OnIdleMemTimer() {
     SetWebViewMemoryLow(sidebar_webview_, low);
     for (auto& t : tabs_) {
         if (!t->webview || t->suspended) continue;
-        bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+        bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
         if (low) {
             SetWebViewMemoryLow(t->webview, true);
         } else if (is_active && !minimized_) {
@@ -21043,6 +23740,7 @@ void App::SetMinimizedState(bool min) {
     if (minimized_ == min) return;
     minimized_ = min;
     if (min) {
+        ClosePeek(false);
         HidePermPrompt();
         HideMenu();
         if (ui_controller_ && last_ui_vis_) { ui_controller_->put_IsVisible(FALSE); last_ui_vis_ = false; }
@@ -21083,11 +23781,47 @@ void App::SetMinimizedState(bool min) {
         SetWebViewMemoryLow(ui_webview_, false);
         SetWebViewMemoryLow(sidebar_webview_, false);
         for (auto& t : tabs_) {
-            bool is_active = (t->id == active_id_ || (split_other_id_ > 0 && t->id == split_other_id_));
+            bool is_active = (t->id == active_id_ || SplitHasTab(t->id));
             if (is_active && t->webview) SetWebViewMemoryLow(t->webview, false);
         }
+        // Restoring from minimize: the page/chrome WebViews were hidden while minimized and could
+        // come back with a stale blank surface until something else forced a relayout. Give every
+        // layer fresh bounds/visibility, repaint the window and refresh the page composition.
+        has_last_ui_rc_ = false;
+        for (auto& t : tabs_) t->has_bounds = false;
         Layout();
+        for (auto& t : tabs_) {
+            if (t->controller && t->visible) t->controller->NotifyParentWindowPositionChanged();
+        }
+        if (hwnd_) {
+            InvalidateRect(hwnd_, nullptr, TRUE);
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+        }
     }
+}
+
+// Called right after the window comes back from minimize: re-activate it and hand keyboard focus
+// back to the active page (or the open Peek card) so every shortcut works immediately, without
+// the user having to click inside the page first.
+void App::HandoffFocusAfterRestore() {
+    if (overlay_open_) return;
+    if (peek_state_ != PeekClosed) {
+        if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        return;
+    }
+    FocusActiveContent();
+}
+
+void App::RestoreFocusAfterMinimize() {
+    if (!hwnd_ || minimized_ || IsIconic(hwnd_) || shutting_down_) return;
+    restore_focus_pending_ = true;
+    restore_focus_tries_ = 0;
+    SetForegroundWindow(hwnd_);
+    BringWindowToTop(hwnd_);
+    HandoffFocusAfterRestore();
+    // WebView2 can refuse programmatic focus while the window is still settling after a restore.
+    // Retry through a short timer so shortcuts work without clicking inside the page first.
+    SetTimer(hwnd_, kTimerRestoreFocus, 90, nullptr);
 }
 
 void App::FocusActiveContent() {
@@ -21191,7 +23925,16 @@ std::wstring App::BuildStateJson() {
                      L",\"sidebarRail\":" + std::wstring(DesiredSidebarRail() ? L"true" : L"false") +
                      L",\"sidebarDocked\":" + std::wstring(IsSidebarDocked() ? L"true" : L"false") +
                      L",\"topHidden\":" + std::wstring(chrome_h_ == 0 ? L"true" : L"false") +
-                     L",\"splitOtherId\":" + std::to_wstring(split_other_id_) +
+                     L",\"splitOtherId\":" + std::to_wstring(SplitOtherId()) +
+                     L",\"splitOn\":" + std::wstring(SplitOn() ? L"true" : L"false") +
+                     L",\"splitPaneCount\":" + std::to_wstring(split_layout_.PaneCount()) +
+                     L",\"splitPreset\":" + std::to_wstring(split_layout_.Preset()) +
+                     L",\"splitReflowed\":" + std::wstring(split_reflowed_ ? L"true" : L"false") +
+                     L",\"panes\":" + PanesJson() +
+                     L",\"dividers\":" + DividersJson() +
+                     L",\"peekOpen\":" + std::wstring(peek_state_ != PeekClosed ? L"true" : L"false") +
+                     L",\"peekPane\":" + std::to_wstring(peek_owner_tab_) +
+                     L",\"peekState\":\"" + (peek_state_ == PeekLoading ? L"loading" : (peek_state_ == PeekOpen ? L"open" : (peek_state_ == PeekFailed ? L"failed" : L"closed"))) + L"\"" +
                      L",\"groups\":" + GroupsJson() +
                      L",\"settings\":" + SettingsJson() + L",\"cloud\":" + CloudJson() + L",\"bookmarks\":[";
     for (size_t i = 0; i < bookmarks_.size(); ++i) {
@@ -21280,6 +24023,9 @@ void App::SendStateNow() {
     if (menu_visible_ && menu_webview_ && menu_ready_) menu_webview_->PostWebMessageAsJson(j.c_str());
     if (submenu_visible_ && submenu_webview_ && submenu_ready_) submenu_webview_->PostWebMessageAsJson(j.c_str());
     if (panel_visible_ && panel_webview_) PushPanelState(true);
+    // Command bar open: refresh its lists live (tab closed, title/url changed, split toggled, ...).
+    // PushCmdBarState dedupes against the last JSON sent, so this is cheap when nothing relevant changed.
+    if (cmdbar_open_ && cmdbar_ready_ && cmdbar_webview_) PushCmdBarState();
 }
 
 void App::ScheduleTrim() {
@@ -21299,7 +24045,7 @@ void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) 
     Tab* t = FindTab(id);
     if (!t || !args) return;
     if (searchbar_open_ && searchbar_tab_ == id) { searchbar_open_ = false; searchbar_tab_ = 0; }
-    HideShieldsPanel();
+    if (!t->is_little) HideShieldsPanel(); // main-window panel: Little navigations leave the main window alone
     LPWSTR uri = nullptr;
     args->get_Uri(&uri);
     std::wstring url = uri ? uri : L"";
@@ -21429,7 +24175,7 @@ void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) 
     if (legacy_block_ok && blocker_.enabled() && blocker_.IsBlocked(url)) {
         args->put_Cancel(TRUE);
         blocked_++;
-        ScheduleState();
+        if (!t->is_little) ScheduleState();
         return;
     }
     t->is_extensions = IsExtensionsUrl(url);
@@ -21452,6 +24198,7 @@ void App::OnNavStarting(int id, ICoreWebView2NavigationStartingEventArgs* args) 
     if (t->controller) {
         ApplyTabZoom(t);
     }
+    if (t->is_little) { UpdateLittleBar_(true); return; } // no main-window layout / state
     Layout();
     ScheduleState();
 }
@@ -21464,6 +24211,17 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         }
         return;
     }
+    if (id == -15) { OnPeekNavDone(args, sender); return; }
+    if (id == -16) {
+        // The Peek bar page just (re)loaded: its message listener is ready only now.
+        last_peek_bar_json_.clear();
+        last_peek_theme_json_.clear();
+        PushPeekTheme();
+        PushPeekBarState();
+        return;
+    }
+    if (id == -14) { OnCmdBarNavDone(); return; }
+    if (id == -17) { OnLittleBarNavDone(); return; }
     Tab* t = FindTab(id);
     if (!t || !args) return;
     BOOL ok = FALSE;
@@ -21508,18 +24266,23 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         }
         (void)est;
         if (ok && !t->is_newtab && !t->is_settings && !t->is_extensions) {
-            RecordHistory(t);
+            if (!t->is_little) RecordHistory(t); // Little browsing stays out of main history
             // Apply the single global zoom value universally on every page load.
             ApplyTabZoom(t);
             ApplyFontSizeToTab(t);
         }
         // Workspace windows: the load finished, so the tab's real title is known now. Refresh the
         // saved tab set (title and page URL) to match what is open.
-        if (!workspace_id_.empty() && t->container.empty() && !nav_url.empty()) {
+        if (!t->is_little && !workspace_id_.empty() && t->container.empty() && !nav_url.empty()) {
             const bool page = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
             if (page) ws_tab_urls_[t->id] = t->url; else ws_tab_urls_.erase(t->id);
             if (ws_tabs_ready_) WorkspaceSyncTabs();
         }
+        // A fresh document starts unrecolored: let the page recolor engine apply the current theme.
+        t->recolor_applied.clear();
+        SyncPageRecolorTab(t);
+        t->peek_mod_applied.clear();
+        SyncPeekMod();
         if (t->muted || IsSiteMuted(t->url)) {
             t->muted = true;
             sender->ExecuteScript(L"document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;});", nullptr);
@@ -21561,18 +24324,23 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
             }
         }
     }
+    if (t->is_little) {
+        if (!t->url.empty() && IsHttpUrlText(t->url)) little_current_url_ = t->url;
+        LayoutLittle();
+        UpdateLittleBar_(true);
+        PushLittleSaved_(true);
+        return;
+    }
     if (t->is_newtab) SendNewTabState(t);
     if (t->is_settings) SendSettingsPageState(t);
     if (t->is_extensions) SendExtensionsPageState(t);
     Layout();
-    // A page that just finished loading under an open hover-sidebar panel changes the picture
-    // behind the glass: re-capture it from the page WebView shortly.
-    if (t->id == active_id_) ScheduleSidebarBackdropRefresh(160);
     ScheduleState();
     ScheduleTrim();
 }
 
 void App::OnTitle(int id, ICoreWebView2* sender) {
+    if (id == -15) { OnPeekTitle(sender); return; }
     Tab* t = FindTab(id);
     if (!t || !sender) return;
     if (t->is_newtab) { t->title = L"New Tab"; ScheduleState(); return; }
@@ -21586,16 +24354,18 @@ void App::OnTitle(int id, ICoreWebView2* sender) {
     } else {
         FreeString(title);
     }
+    if (t->is_little) { UpdateLittleBar_(true); return; }
     RecordHistory(t);
     if (!workspace_id_.empty() && t->container.empty() && ws_tabs_ready_) WorkspaceSyncTabs();
     ScheduleState();
 }
 
 void App::OnHistory(int id, ICoreWebView2* sender) {
+    if (id == -15) { PushPeekBarState(); return; }
     Tab* t = FindTab(id);
     if (!t || !sender) return;
     UpdateNavState(t, sender);
-    ScheduleState();
+    if (!t->is_little) ScheduleState();
 }
 
 void App::OnSource(int id, ICoreWebView2* sender) {
@@ -21629,13 +24399,19 @@ void App::OnSource(int id, ICoreWebView2* sender) {
             t->is_newtab = false;
             t->url = url;
             if (t->title.empty()) t->title = HostLabel(url);
-            RecordHistory(t);
-            ScheduleState();
+            if (t->is_little) {
+                // Little browsing stays out of main history and never schedules main-window state.
+                little_current_url_ = url;
+                UpdateLittleBar_(true);
+            } else {
+                RecordHistory(t);
+                ScheduleState();
+            }
         }
         // Workspace windows: the tab now shows a different page (or an internal page), so update
         // the saved tab set to match. Internal pages (New Tab / Settings / Extensions) keep no
         // entry while they are shown.
-        if (!workspace_id_.empty() && t->container.empty()) {
+        if (!t->is_little && !workspace_id_.empty() && t->container.empty()) {
             const bool page = !t->is_newtab && !t->is_settings && !t->is_extensions && IsHttpUrlText(t->url);
             auto prev = ws_tab_urls_.find(t->id);
             const bool had = prev != ws_tab_urls_.end();
@@ -21658,6 +24434,13 @@ void App::OnNewWindow(int id, ICoreWebView2NewWindowRequestedEventArgs* args) {
     // Permission dialog backup answer channel: the overlay's window.open(lbperm.invalid) is answered
     // here and dropped (Handled is already set, no window is created).
     if (TryPermAnswerUrl(id, url)) return;
+    if (id == kLittleBarCtlId) return;
+    { Tab* lnt = FindTab(id); if (lnt && lnt->is_little) { if (IsHttpUrlText(url)) OnLittleLink(url); return; } }
+    if (id == -15) {
+        // Links clicked inside the Peek preview navigate the preview in place (unless http(s)).
+        if (IsHttpUrlText(url)) PeekNavigate(url);
+        return;
+    }
     if (id == -4) HideExtPopup();
     if (url.empty() || StartsWithI(url, L"about:")) return;
     // Per-site settings: "Pop-ups and redirects" blocked for the opener's host.
@@ -22061,12 +24844,17 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     else if (id == -10) OnPermMessage(msg);
     else if (id == -11) OnCloseConfirmMessage(msg);
     else if (id == -12) OnRestoreMessage(msg);
+    else if (id == -15) OnPeekMessage(msg);
+    else if (id == -16) OnPeekBarMessage(msg);
+    else if (id == -14) OnCmdBarMessage(msg);
+    else if (id == -17) OnLittleBarMessage(msg);
     else OnTabMessage(id, msg);
 }
 
 void App::OnSidebarMessage(const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     if (msg.empty()) return;
+    if (msg == L"keyping") { OnKeyPing(); return; }
     size_t sp = msg.find(L' ');
     std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
     std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
@@ -22243,6 +25031,29 @@ void App::ExecuteMenuAction(const std::wstring& cmd, const std::wstring& arg) {
     else if (cmd == L"tabsplit") { HideMenu(); ToggleSplitView(_wtoi(arg.c_str())); }
     else if (cmd == L"tabsplitoff") { HideMenu(); SeparateSplitView(); }
     else if (cmd == L"swapsplit") { HideMenu(); SwapSplitPanes(); }
+    else if (cmd == L"panepreset") { HideMenu(); SplitApplyPreset(_wtoi(arg.c_str())); }
+    else if (cmd == L"closepane") {
+        HideMenu();
+        int id = _wtoi(arg.c_str());
+        if (id > 0 && FindTab(id) && split_layout_.HasTab(id) && SplitOn()) {
+            SplitRemovePane(id);
+            Layout();
+            ScheduleState();
+            if (!overlay_open_) FocusActiveContent();
+        }
+    }
+    else if (cmd == L"panesolo") {
+        HideMenu();
+        int id = _wtoi(arg.c_str());
+        if (id > 0 && FindTab(id)) {
+            if (split_layout_.HasTab(id)) { split_layout_.SetSingle(id); split_focus_ = id; }
+            active_id_ = id;
+            TouchMruTab(id);
+            Layout();
+            ScheduleState();
+            if (!overlay_open_) FocusActiveContent();
+        }
+    }
     else if (cmd == L"savepage") { HideMenu(); SaveActivePage(); }
     else if (cmd == L"appexit") { HideMenu(); if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0); }
     else if (cmd == L"toggleframeless") {
@@ -22330,7 +25141,7 @@ void App::OnSubmenuMessage(const std::wstring& raw) {
         } else if (tabctx_mode_ && tabctx_id_ > 0) {
             std::wstring state_json = BuildStateJson();
             submenu_webview_->PostWebMessageAsJson(state_json.c_str());
-            std::wstring j = L"{\"type\":\"showsub\",\"key\":\"tabctx\",\"tabId\":" + std::to_wstring(tabctx_id_) + L"}";
+            std::wstring j = L"{\"type\":\"showsub\",\"key\":\"" + (tabctx_key_.empty() ? std::wstring(L"tabctx") : tabctx_key_) + L"\",\"tabId\":" + std::to_wstring(tabctx_id_) + L"}";
             submenu_webview_->PostWebMessageAsJson(j.c_str());
         } else if (menu_visible_ && !active_sub_key_.empty()) {
             ShowSubmenuPopup(active_sub_key_, active_sub_row_y_);
@@ -22440,6 +25251,7 @@ void App::OnUiMessage(const std::wstring& raw) {
     size_t sp = msg.find(L' ');
     std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
     std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
+    if (cmd == L"keyping") { OnKeyPing(); return; }
 
     if (cmd == L"ready") {
         ui_ready_ = true;
@@ -22629,13 +25441,15 @@ void App::OnUiMessage(const std::wstring& raw) {
     } else if (cmd == L"tabcontain") {
         ExecuteMenuAction(cmd, arg);
     } else if (cmd == L"tabdragstart") {
-        // <screenX> <screenY> <tabWidthCss> <title...>: show the floating tab pill while dragging a tab.
+        // <screenX> <screenY> <tabWidthCss> <tabId> <title...>: show the floating tab pill while
+        // dragging a tab; the tab id lets a drop on a pane split the page there.
         const wchar_t* p = arg.c_str();
         wchar_t* end = nullptr;
         int sx = (int)wcstol(p, &end, 10);
-        int sy = 0, tw = 180;
+        int sy = 0, tw = 180, tid = 0;
         if (end && *end) sy = (int)wcstol(end, &end, 10);
         if (end && *end) tw = (int)wcstol(end, &end, 10);
+        if (end && *end) tid = (int)wcstol(end, &end, 10);
         std::wstring title = (end && *end) ? std::wstring(end) : std::wstring(L"Tab");
         while (!title.empty() && title.front() == L' ') title.erase(title.begin());
         if (title.empty()) title = L"Tab";
@@ -22643,6 +25457,10 @@ void App::OnUiMessage(const std::wstring& raw) {
         tab_drag_owner_ = drag_msg_from_sidebar_ ? 2 : 1;
         drag_btn_up_ticks_ = 0;
         tab_drag_last_msg_tick_ = GetTickCount64();
+        split_drag_tab_ = (drag_msg_from_sidebar_ ? tid : tid);
+        split_drag_from_pane_ = false;
+        split_drop_consumed_ = false;
+        SplitHideDropPreview();
         if (hwnd_) SetTimer(hwnd_, kTimerTabDrag, 120, nullptr);
         ShowTabGhost(sx, sy, tw, title);
     } else if (cmd == L"tabdragmove") {
@@ -22650,12 +25468,30 @@ void App::OnUiMessage(const std::wstring& raw) {
         swscanf(arg.c_str(), L"%d %d", &sx, &sy);
         tab_drag_last_msg_tick_ = GetTickCount64();
         MoveTabGhost(sx, sy);
+        SplitUpdateDropPreview(sx, sy);   // pane drop target under the pointer, if any
     } else if (cmd == L"tabdragend") {
         tab_drag_active_ = false;
         tab_drag_owner_ = 0;
         drag_btn_up_ticks_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
         HideTabGhost();
+        // Released over a pane: the tab joins the split there (or moves/swaps as a pane).
+        int dtab = split_drag_tab_, dtgt = split_drop_target_, dedge = split_drop_edge_;
+        bool from_pane = split_drag_from_pane_;
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        if (dtab > 0 && dtgt > 0 && dedge >= 0) SplitDropTabOnPane(dtab, dtgt, dedge, from_pane);
+    } else if (cmd == L"tabdragcancel") {
+        // Escape or a cancelled pointer: drop the drag without detaching, reordering or splitting.
+        tab_drag_active_ = false;
+        tab_drag_owner_ = 0;
+        drag_btn_up_ticks_ = 0;
+        if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
+        HideTabGhost();
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        split_drag_from_pane_ = false;
+        split_drop_consumed_ = true;   // swallow the detach/drop message a cancelled pointer may still send
     } else if (cmd == L"tabdetach") {
         // A tab was released outside this window's tab list: into another Blake window's tabs, or its own new window.
         // (Pill/hold cleared here too, in case the page never sent tabdragend.)
@@ -22664,7 +25500,11 @@ void App::OnUiMessage(const std::wstring& raw) {
         drag_btn_up_ticks_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
         HideTabGhost();
-        OnTabDetached(_wtoi(arg.c_str()));
+        SplitHideDropPreview();
+        bool consumed = split_drop_consumed_;
+        split_drop_consumed_ = false;
+        split_drag_tab_ = 0;
+        if (!consumed) OnTabDetached(_wtoi(arg.c_str()));
     } else if (cmd == L"tabdropinside") {
         // Released over this window's own tab list: <tabId> <beforeTabId> - move it beside that tab (0 = end).
         tab_drag_active_ = false;
@@ -22672,9 +25512,80 @@ void App::OnUiMessage(const std::wstring& raw) {
         drag_btn_up_ticks_ = 0;
         if (hwnd_) KillTimer(hwnd_, kTimerTabDrag);
         HideTabGhost();
-        int tid = 0, before = 0;
-        swscanf(arg.c_str(), L"%d %d", &tid, &before);
-        if (tid > 0) ReorderTab(tid, before);
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        if (split_drop_consumed_) {
+            split_drop_consumed_ = false;   // the tab already became a pane or moved as one
+        } else {
+            int tid = 0, before = 0;
+            swscanf(arg.c_str(), L"%d %d", &tid, &before);
+            if (tid > 0) ReorderTab(tid, before);
+        }
+    } else if (cmd == L"panefocus") {
+        int id = _wtoi(arg.c_str());
+        if (id > 0 && FindTab(id) && split_layout_.HasTab(id)) SplitFocusPane(id, true);
+    } else if (cmd == L"splitdivstart") {
+        // <nodeIndex> <horizontal 1|0>: the gap between two panes is being dragged (chrome-layer divider handle).
+        int node = -1, hz = 0;
+        swscanf(arg.c_str(), L"%d %d", &node, &hz);
+        split_div_node_ = -1;
+        split_div_drag_ = false;
+        for (const auto& d : split_dividers_) {
+            if (d.node == node && (d.horizontal ? 1 : 0) == (hz ? 1 : 0)) { split_div_node_ = node; split_div_horiz_ = d.horizontal; split_div_drag_ = true; break; }
+        }
+    } else if (cmd == L"splitdivmove") {
+        int sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d", &sx, &sy);
+        SplitDividerDragTo(sx, sy);
+    } else if (cmd == L"splitdivend") {
+        split_div_drag_ = false;
+        split_div_node_ = -1;
+    } else if (cmd == L"panedragstart") {
+        // <tabId> <screenX> <screenY>: the pane handle is being dragged (move the pane, or drag it out).
+        int id = 0, sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d %d", &id, &sx, &sy);
+        if (id > 0 && FindTab(id) && SplitOn() && split_layout_.HasTab(id)) {
+            split_drag_tab_ = id;
+            split_drag_from_pane_ = true;
+            split_drop_consumed_ = false;
+            SplitUpdateDropPreview(sx, sy);
+        }
+    } else if (cmd == L"panedragmove") {
+        int sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d", &sx, &sy);
+        if (split_drag_from_pane_) SplitUpdateDropPreview(sx, sy);
+    } else if (cmd == L"panedragend") {
+        int dtab = split_drag_tab_, dtgt = split_drop_target_, dedge = split_drop_edge_;
+        bool from_pane = split_drag_from_pane_;
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        split_drag_from_pane_ = false;
+        if (from_pane && dtab > 0) {
+            if (dtgt > 0 && dedge >= 0) {
+                SplitDropTabOnPane(dtab, dtgt, dedge, true);
+            } else if (SplitOn() && split_layout_.HasTab(dtab) && split_layout_.PaneCount() > 2) {
+                // Dragged out of the pane area and the split has more panes: the pane leaves the split.
+                SplitRemovePane(dtab);
+                Layout();
+                ScheduleState();
+                if (!overlay_open_) FocusActiveContent();
+            } else if (SplitOn() && split_layout_.PaneCount() == 2 && split_layout_.HasTab(dtab)) {
+                // Two panes: dragging one out ends the split and leaves the other page full size.
+                SplitRemovePane(dtab);
+                Layout();
+                ScheduleState();
+                if (!overlay_open_) FocusActiveContent();
+            }
+        }
+    } else if (cmd == L"panedragcancel") {
+        SplitHideDropPreview();
+        split_drag_tab_ = 0;
+        split_drag_from_pane_ = false;
+    } else if (cmd == L"panemenu") {
+        // <tabId> <screenX> <screenY>: the address label's menu in the pane footer.
+        int id = 0, sx = 0, sy = 0;
+        swscanf(arg.c_str(), L"%d %d %d", &id, &sx, &sy);
+        if (id > 0 && FindTab(id) && SplitOn() && split_layout_.HasTab(id)) ShowPaneMenu(id, sx, sy);
     } else if (cmd == L"droppos") {
         // The tab page answered the drop probe: "<1|0> <beforeTabId>".
         OnTabDropReply(arg);
@@ -22687,8 +25598,22 @@ void App::OnUiMessage(const std::wstring& raw) {
         PostStatus(en ? L"Shields up" : L"Shields down");
     } else if (cmd == L"zoom") {
         SetZoom(_wtoi(arg.c_str()));
-    } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove") {
+    } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
         if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
+    } else if (cmd == L"pickkeysound") {
+        wchar_t file[MAX_PATH * 2];
+        file[0] = 0;
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"WAV audio (*.wav)\0*.wav\0";
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH * 2;
+        ofn.lpstrTitle = L"Choose a key sound";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        if (GetOpenFileNameW(&ofn)) {
+            if (SetSetting(L"key_sounds_custom", file, true)) AfterSettingsChanged();
+        }
     } else if (cmd == L"setting") {
         size_t sp2 = arg.find(L' ');
         if (sp2 != std::wstring::npos) {
@@ -22728,6 +25653,9 @@ void App::OnUiMessage(const std::wstring& raw) {
         }
     } else if (cmd == L"togglesidebar") {
         ToggleVerticalSidebar();
+    } else if (cmd == L"opencommandbar") {
+        // Chrome / sidebar shortcut page (Ctrl+K or a rebind) asks for the command bar.
+        if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar();
     } else if (cmd == L"tabsplit") {
         ToggleSplitView(active_id_);
     } else if (cmd == L"togglebookmark") {
@@ -22797,6 +25725,25 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     Tab* t = FindTab(id);
     if (!t || msg.empty()) return;
+    // --- Key-pressed signal from the injected keyping script (never says which key) ---
+    if (msg == L"keyping") { OnKeyPing(); return; }
+    // --- Peek link preview (lbi::kPeekJs): "peekopen <url> <x> <y>" ---
+    // Must run before the internal-page gate below: regular pages are the ones that send it.
+    if (StartsWithI(msg, L"peekopen ")) {
+        // Parse from the end (last token = y, second-last = x, the rest = url).
+        size_t sp2 = msg.rfind(L' ');
+        size_t sp1 = (sp2 != std::wstring::npos && sp2 > 0) ? msg.rfind(L' ', sp2 - 1) : std::wstring::npos;
+        if (sp1 == std::wstring::npos || sp1 <= 9) return;
+        std::wstring purl = Trim(msg.substr(9, sp1 - 9));
+        if (!IsHttpUrlText(purl)) return;
+        ULONGLONG now = GetTickCount64();
+        if (peek_last_open_tick_ != 0 && now - peek_last_open_tick_ < 250) return;
+        peek_last_open_tick_ = now;
+        int px = _wtoi(msg.substr(sp1 + 1, sp2 - sp1 - 1).c_str());
+        int py = _wtoi(msg.substr(sp2 + 1).c_str());
+        OpenPeek(t->id, purl, px, py);
+        return;
+    }
     // --- Permission dialog overlay answer: lbperm|<token>|<decision>|<camera idx>|<mic idx> ---
     // Only the token generated by the host for the dialog currently shown on this tab is accepted.
     if (StartsWithI(msg, L"lbperm|")) {
@@ -22927,19 +25874,16 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     }
     if (StartsWithI(msg, L"newtabready")) {
         if (t->internal_pending) { t->internal_pending = false; Layout(); }
-        if (t->id == active_id_) ScheduleSidebarBackdropRefresh(90);
         if (t->is_newtab) SendNewTabState(t);
         return;
     }
     if (StartsWithI(msg, L"settingsready")) {
         if (t->internal_pending) { t->internal_pending = false; Layout(); }
-        if (t->id == active_id_) ScheduleSidebarBackdropRefresh(90);
         if (t->is_settings) SendSettingsPageState(t);
         return;
     }
     if (StartsWithI(msg, L"extready")) {
         if (t->internal_pending) { t->internal_pending = false; Layout(); }
-        if (t->id == active_id_) ScheduleSidebarBackdropRefresh(90);
         if (t->is_extensions) {
             SendExtensionsPageState(t);
             RefreshBrowserExtensions();
@@ -23023,7 +25967,7 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
         size_t sp = msg.find(L' ');
         std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
         std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
-        if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove") {
+        if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
             if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
         } else if (cmd == L"sccapture") {
             // Keyboard-shortcut recording in Settings > System: "sccapture 1" starts, "sccapture 0" ends.
@@ -23288,6 +26232,134 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     }
 }
 
+// Runs one rebindable shortcut action. Returns false when the action does not apply right now and
+// the key should fall through to the page (same contract as before).
+bool App::RunShortcutAction(const std::wstring& act) {
+    if (act == L"newtab") { NewTab(); FocusActiveContent(); }
+    else if (act == L"newwindow") LaunchWindow(false);
+    else if (act == L"incognito") LaunchWindow(true);
+    else if (act == L"reopenclosed") ReopenClosed();
+    else if (act == L"closetab") { if (ActiveTab()) CloseTab(active_id_); }
+    else if (act == L"copyurl") { if (settings_.quick_copy) CopyActiveUrl(); else return false; }
+    else if (act == L"fullscreen") ToggleFullscreen();
+    else if (act == L"devtools") OpenDevTools();
+    else if (act == L"deletedata") OpenDeleteDataModal();
+    else if (act == L"reload") Reload();
+    else if (act == L"back") GoBack();
+    else if (act == L"forward") GoForward();
+    else if (act == L"focusaddr") FocusAddressUi();
+    else if (act == L"cmdbar") { if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar(); }
+    else if (act == L"bookmark") ToggleBookmark();
+    else if (act == L"history") OpenMenuSub(L"history");
+    else if (act == L"downloads") ToggleDownloadsPopup();
+    else if (act == L"bookmarks") OpenMenuSub(L"bookmarks");
+    else if (act == L"find") FocusFind();
+    else if (act == L"print") PrintPage();
+    else if (act == L"viewsource") RequestViewSource(ActiveTab());
+    else if (act == L"bookmarkall") BookmarkAllTabs();
+    else if (act == L"opensettings") OpenSettingsTab(L"bookmarks");
+    else if (act == L"sidebar") {
+        if (settings_.layout == L"vertical" && settings_.ctrl_s_sidebar) ToggleVerticalSidebar();
+        else return false;
+    } else if (act == L"searchbar") {
+        // Vertical layout only: the floating search bar. Other layouts leave the key to the page,
+        // so Ctrl+Space keeps working for web apps and IME input switching there.
+        if (settings_.layout == L"vertical") ToggleFloatingSearch();
+        else return false;
+    } else if (act == L"peek") {
+        if (SetSetting(L"peek_enabled", settings_.peek_enabled ? L"0" : L"1", true)) AfterSettingsChanged();
+    } else if (act == L"little_blake") {
+        if (SetSetting(L"little_blake", settings_.little_blake ? L"0" : L"1", true)) AfterSettingsChanged();
+    } else return false;
+    return true;
+}
+
+// ---- Global hotkeys (shortcuts while the window is inactive or minimized) -----------------------
+// While another window is in front, every rebindable action is registered with RegisterHotKey so
+// the shortcut still runs without clicking Blake first. On activation they are unregistered again
+// so normal in-window key handling owns them (no double firing, no system-wide interception).
+static UINT ShortcutModsFromCombo(const std::wstring& combo, UINT* vkOut) {
+    UINT mods = 0, vk = 0;
+    size_t p = 0;
+    while (p <= combo.size()) {
+        size_t q = combo.find(L'+', p);
+        std::wstring part = Trim(combo.substr(p, q == std::wstring::npos ? std::wstring::npos : q - p));
+        std::wstring low = lb::ToLowerAscii(part);
+        if (low == L"ctrl" || low == L"control") mods |= MOD_CONTROL;
+        else if (low == L"alt") mods |= MOD_ALT;
+        else if (low == L"shift") mods |= MOD_SHIFT;
+        else if (!low.empty()) {
+            if (low.size() == 1) {
+                wchar_t c = low[0];
+                if (c >= L'a' && c <= L'z') vk = (UINT)(c - L'a' + 'A');
+                else if (c >= L'0' && c <= L'9') vk = (UINT)c;
+            } else if (low[0] == L'f') {
+                int n = _wtoi(low.c_str() + 1);
+                if (n >= 1 && n <= 12) vk = (UINT)(VK_F1 + n - 1);
+            } else if (low == L"left") vk = VK_LEFT;
+            else if (low == L"right") vk = VK_RIGHT;
+            else if (low == L"up") vk = VK_UP;
+            else if (low == L"down") vk = VK_DOWN;
+            else if (low == L"space") vk = VK_SPACE;
+            else if (low == L"tab") vk = VK_TAB;
+            else if (low == L"enter") vk = VK_RETURN;
+            else if (low == L"esc" || low == L"escape") vk = VK_ESCAPE;
+            else if (low == L"backspace") vk = VK_BACK;
+            else if (low == L"insert") vk = VK_INSERT;
+            else if (low == L"del" || low == L"delete") vk = VK_DELETE;
+            else if (low == L"home") vk = VK_HOME;
+            else if (low == L"end") vk = VK_END;
+            else if (low == L"pageup") vk = VK_PRIOR;
+            else if (low == L"pagedown") vk = VK_NEXT;
+            else if (low == L"plus") vk = VK_OEM_PLUS;
+            else if (low == L"minus") vk = VK_OEM_MINUS;
+            else if (low == L"comma") vk = VK_OEM_COMMA;
+            else if (low == L"period") vk = VK_OEM_PERIOD;
+            else if (low == L"slash") vk = VK_OEM_2;
+        }
+        if (q == std::wstring::npos) break;
+        p = q + 1;
+    }
+    if (vkOut) *vkOut = vk;
+    return mods;
+}
+
+void App::RefreshGlobalHotkeys(bool enable) {
+    if (!hwnd_ || shutting_down_ || little_only_) return;
+    if (enable == hotkeys_registered_) return;
+    hotkeys_registered_ = enable;
+    hotkey_used_mask_ = 0;
+    int n = (int)(sizeof(kShortcutDefaults) / sizeof(kShortcutDefaults[0]));
+    if (!enable) {
+        for (int i = 0; i < n && i < 64; ++i) UnregisterHotKey(hwnd_, kHotkeyIdBase + i);
+        return;
+    }
+    auto ov = ParseShortcutOverrides(settings_.shortcuts);
+    for (int i = 0; i < n && i < 64; ++i) {
+        std::wstring eff = kShortcutDefaults[i][1];
+        for (const auto& b : ov) if (b.first == kShortcutDefaults[i][0]) { eff = b.second; break; }
+        UINT vk = 0;
+        UINT mods = ShortcutModsFromCombo(eff, &vk);
+        if (!vk) continue;
+        // Plain typing keys can never be global hotkeys (a bare letter would be stolen everywhere).
+        if (mods == 0 && !(vk >= VK_F1 && vk <= VK_F12)) continue;
+        if (RegisterHotKey(hwnd_, kHotkeyIdBase + i, mods | MOD_NOREPEAT, vk)) hotkey_used_mask_ |= (1ULL << i);
+    }
+}
+
+bool App::HandleGlobalHotkey(int id) {
+    int i = id - kHotkeyIdBase;
+    int n = (int)(sizeof(kShortcutDefaults) / sizeof(kShortcutDefaults[0]));
+    if (i < 0 || i >= n || i >= 64 || !(hotkey_used_mask_ & (1ULL << i))) return false;
+    std::wstring act = kShortcutDefaults[i][0];
+    RefreshGlobalHotkeys(false);
+    if (minimized_ || IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    else ShowWindow(hwnd_, SW_SHOW);
+    SetForegroundWindow(hwnd_);
+    BringWindowToTop(hwnd_);
+    RunShortcutAction(act);
+    return true;
+}
 void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     if (!args) return;
     COREWEBVIEW2_KEY_EVENT_KIND kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
@@ -23295,8 +26367,43 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) return;
     UINT vk = 0;
     args->get_VirtualKey(&vk);
+    if (id == -17) return;
+    { Tab* lat = FindTab(id); if (lat && lat->is_little) return; }
     if (id == -4) {
         if (vk == VK_ESCAPE) { HideExtPopup(); args->put_Handled(TRUE); }
+        return;
+    }
+    if (id == -14) {
+        // Command bar (-14): Escape closes it and returns focus to the page. The Ctrl+K binding
+        // toggles it closed again; every other key is left to the page (typing, arrows, F5, ...).
+        std::wstring act = ShortcutActionFor(settings_.shortcuts, vk, (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                                             (GetKeyState(VK_MENU) & 0x8000) != 0, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        if (vk == VK_ESCAPE && act.empty()) {
+            if (cmdbar_open_) HideCmdBar(true);
+            args->put_Handled(TRUE);
+        } else if (act == L"cmdbar") {
+            if (cmdbar_open_) HideCmdBar(true); else OpenCmdBar();
+            args->put_Handled(TRUE);
+        }
+        return;
+    }
+    if (id == -15 || id == -16) {
+        // Peek card (-15) and bar (-16): Escape closes the preview; Back (Alt+Left / mouse back /
+        // browser back key) navigates inside the preview, or closes it when there is no history.
+        if (peek_anim_active_ && peek_anim_closing_) {
+            if (vk == VK_ESCAPE) args->put_Handled(TRUE);
+            return;
+        }
+        if (vk == VK_ESCAPE) {
+            ClosePeekAnimated(true);
+            args->put_Handled(TRUE);
+        } else if (id == -15 && (vk == VK_BROWSER_BACK || ((GetKeyState(VK_MENU) & 0x8000) != 0 && vk == VK_LEFT))) {
+            BOOL can = FALSE;
+            if (peek_webview_) peek_webview_->get_CanGoBack(&can);
+            if (can && peek_webview_) peek_webview_->GoBack();
+            else if (!peek_direct_nav_) ClosePeekAnimated(true);
+            args->put_Handled(TRUE);
+        }
         return;
     }
     // Any accelerator that opens a popup anchors it at the default spot (not at a stale sidebar button).
@@ -23308,42 +26415,18 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    // Escape in the page while a Peek preview is open closes the preview first.
+    if (id > 0 && peek_state_ != PeekClosed && vk == VK_ESCAPE) {
+        ClosePeekAnimated(true);
+        args->put_Handled(TRUE);
+        return;
+    }
     bool handled = true;
     // 1) Rebindable actions (Settings > System > Keyboard shortcuts): user overrides first, then
     //    the defaults. The chrome page uses the same table for keys pressed while it has focus.
     std::wstring act = ShortcutActionFor(settings_.shortcuts, vk, ctrl, alt, shift);
     if (!act.empty()) {
-        if (act == L"newtab") { NewTab(); FocusActiveContent(); }
-        else if (act == L"newwindow") LaunchWindow(false);
-        else if (act == L"incognito") LaunchWindow(true);
-        else if (act == L"reopenclosed") ReopenClosed();
-        else if (act == L"closetab") { if (ActiveTab()) CloseTab(active_id_); }
-        else if (act == L"copyurl") { if (settings_.quick_copy) CopyActiveUrl(); else handled = false; }
-        else if (act == L"fullscreen") ToggleFullscreen();
-        else if (act == L"devtools") OpenDevTools();
-        else if (act == L"deletedata") OpenDeleteDataModal();
-        else if (act == L"reload") Reload();
-        else if (act == L"back") GoBack();
-        else if (act == L"forward") GoForward();
-        else if (act == L"focusaddr") FocusAddressUi();
-        else if (act == L"bookmark") ToggleBookmark();
-        else if (act == L"history") OpenMenuSub(L"history");
-        else if (act == L"downloads") ToggleDownloadsPopup();
-        else if (act == L"bookmarks") OpenMenuSub(L"bookmarks");
-        else if (act == L"find") FocusFind();
-        else if (act == L"print") PrintPage();
-        else if (act == L"viewsource") RequestViewSource(ActiveTab());
-        else if (act == L"bookmarkall") BookmarkAllTabs();
-        else if (act == L"opensettings") OpenSettingsTab(L"bookmarks");
-        else if (act == L"sidebar") {
-            if (settings_.layout == L"vertical" && settings_.ctrl_s_sidebar) ToggleVerticalSidebar();
-            else handled = false;
-        } else if (act == L"searchbar") {
-            // Vertical layout only: the floating search bar. Other layouts leave the key to the page,
-            // so Ctrl+Space keeps working for web apps and IME input switching there.
-            if (settings_.layout == L"vertical") ToggleFloatingSearch();
-            else handled = false;
-        } else handled = false;
+        if (!RunShortcutAction(act)) handled = false;
     }
     // 2) Fixed keys: never rebindable, so tab cycling, zoom and stop always work.
     else if (ctrl && !alt && vk == VK_TAB) CycleTab(shift ? -1 : 1);
@@ -23392,14 +26475,20 @@ static bool DeleteDirRecursive(const std::wstring& dir) {
 void App::Shutdown() {
     if (shutting_down_) return;
     cloud_clearing_on_exit_ = true;
-    if (incognito_) {
-        ClearBrowsingDataMask(15, true);
-    } else if (settings_.delete_on_exit) {
-        ClearBrowsingDataMask(settings_.delete_exit_mask, true);
+    if (!little_only_) {
+        if (incognito_) {
+            ClearBrowsingDataMask(15, true);
+        } else if (settings_.delete_on_exit) {
+            ClearBrowsingDataMask(settings_.delete_exit_mask, true);
+        }
+        if (workspace_id_.empty()) SaveSession();
+        else WorkspaceSyncTabs();
     }
-    if (workspace_id_.empty()) SaveSession();
-    else WorkspaceSyncTabs();
     shutting_down_ = true;
+    RefreshGlobalHotkeys(false);
+    CloseLittleForShutdown_();
+    music_.Stop();
+    key_sounds_.Shutdown();
     // Hide the owned popup windows first: WebView teardown below can take a moment, and the popups
     // must vanish together with their own browser window, not linger on screen during Shutdown.
     HideSidebarPopupNow();
@@ -23422,8 +26511,10 @@ void App::Shutdown() {
         KillTimer(hwnd_, kTimerSiteUsage);
         KillTimer(hwnd_, kTimerTabDrag);
         KillTimer(hwnd_, kTimerCloud);
-        KillTimer(hwnd_, kTimerSidebarBackdrop);
         cloud_timer_armed_ = false;
+        KillTimer(hwnd_, kTimerMusic);
+        KillTimer(hwnd_, kTimerPeekReveal);
+        KillTimer(hwnd_, kTimerLittleReady);
         KillTimer(hwnd_, 2);
     }
     if (toast_hwnd_) { DestroyWindow(toast_hwnd_); toast_hwnd_ = nullptr; }
@@ -23435,6 +26526,30 @@ void App::Shutdown() {
     if (extview_webview_) { extview_webview_->Release(); extview_webview_ = nullptr; }
     if (extview_controller_) { extview_controller_->Release(); extview_controller_ = nullptr; }
     if (extview_hwnd_) { DestroyWindow(extview_hwnd_); extview_hwnd_ = nullptr; }
+    ClosePeek(false);
+    if (peek_bar_controller_) { peek_bar_controller_->Close(); }
+    if (peek_bar_webview_) { peek_bar_webview_->Release(); peek_bar_webview_ = nullptr; }
+    if (peek_bar_controller_) { peek_bar_controller_->Release(); peek_bar_controller_ = nullptr; }
+    if (peek_controller_) { peek_controller_->Close(); }
+    if (peek_webview_) { peek_webview_->Release(); peek_webview_ = nullptr; }
+    if (peek_controller_) { peek_controller_->Release(); peek_controller_ = nullptr; }
+    if (peek_bar_hwnd_) { DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+    if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
+    if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
+    peek_created_ = false;
+    peek_ready_ = false;
+    peek_bar_created_ = false;
+    peek_bar_ready_ = false;
+    // Command bar popup: hide and release its WebView2 controller/handles (shutting_down_ is set, so
+    // no focus hand-back and no HideCmdBar/SendState side effects).
+    cmdbar_open_ = false;
+    cmdbar_want_open_ = false;
+    if (cmdbar_controller_) { cmdbar_controller_->Close(); }
+    if (cmdbar_webview_) { cmdbar_webview_->Release(); cmdbar_webview_ = nullptr; }
+    if (cmdbar_controller_) { cmdbar_controller_->Release(); cmdbar_controller_ = nullptr; }
+    if (cmdbar_hwnd_) { DestroyWindow(cmdbar_hwnd_); cmdbar_hwnd_ = nullptr; }
+    cmdbar_created_ = false;
+    cmdbar_ready_ = false;
     if (sidebar_controller_) { sidebar_controller_->Close(); }
     if (sidebar_webview_) { sidebar_webview_->Release(); sidebar_webview_ = nullptr; }
     if (sidebar_controller_) { sidebar_controller_->Release(); sidebar_controller_ = nullptr; }
@@ -23538,6 +26653,730 @@ void App::Shutdown() {
     if (bg_brush_) { DeleteObject(bg_brush_); bg_brush_ = nullptr; }
 }
 
+void App::CloseLittleForShutdown_() {
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (little_bar_controller_) little_bar_controller_->Close();
+    if (little_bar_webview_) { little_bar_webview_->Release(); little_bar_webview_ = nullptr; }
+    if (little_bar_controller_) { little_bar_controller_->Release(); little_bar_controller_ = nullptr; }
+    little_bar_hwnd_ = nullptr;
+    little_bar_created_ = false;
+    little_bar_ready_ = false;
+    little_bar_reloaded_ = false;
+    little_tok_msg_ = {};
+    little_tok_nav_ = {};
+    if (little_page_) {
+        if (little_page_->controller) little_page_->controller->Close();
+        if (little_page_->controller) { little_page_->controller->Release(); little_page_->controller = nullptr; }
+        if (little_page_->webview) { little_page_->webview->Release(); little_page_->webview = nullptr; }
+        little_page_.reset();
+    }
+    little_tab_ = 0;
+    HWND lh = little_hwnd_;
+    little_hwnd_ = nullptr;
+    if (lh) DestroyWindow(lh);
+    little_active_ = false;
+    little_queue_.clear();
+    little_saved_open_ = false;
+    little_created_ = false;
+}
+
+void App::DestroyLittleWindow_(bool exit_if_only) {
+    // The rect is persisted by LittleWndProc on WM_EXITSIZEMOVE / WM_DESTROY (once per change).
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (little_bar_controller_) little_bar_controller_->Close();
+    if (little_bar_webview_) { little_bar_webview_->Release(); little_bar_webview_ = nullptr; }
+    if (little_bar_controller_) { little_bar_controller_->Release(); little_bar_controller_ = nullptr; }
+    little_bar_hwnd_ = nullptr;
+    little_bar_created_ = false;
+    little_bar_ready_ = false;
+    little_bar_reloaded_ = false;
+    little_tok_msg_ = {};
+    little_tok_nav_ = {};
+    if (little_page_) {
+        if (little_page_->controller) little_page_->controller->Close();
+        if (little_page_->controller) { little_page_->controller->Release(); little_page_->controller = nullptr; }
+        if (little_page_->webview) { little_page_->webview->Release(); little_page_->webview = nullptr; }
+        little_page_.reset();
+    }
+    little_tab_ = 0;
+    HWND lh = little_hwnd_;
+    little_hwnd_ = nullptr;
+    if (lh) DestroyWindow(lh);
+    little_active_ = false;
+    little_created_ = false;
+    little_queue_.clear();
+    little_current_url_.clear();
+    little_saved_open_ = false;
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    if (exit_if_only && little_only_) {
+        Shutdown();
+        if (hwnd_) DestroyWindow(hwnd_);
+    }
+}
+
+void App::RevealMainWindow_() {
+    if (!hwnd_) return;
+    if (!main_shell_started_) {
+        little_only_ = false;
+        pending_show_ = true;
+        start_transparent_ = true;
+        show_cmd_ = SW_SHOWNORMAL;
+        SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
+        SetTimer(hwnd_, kTimerReveal, 3000, nullptr);
+        // Only start the shell once the WebView2 environment exists; OnEnvCreated starts it otherwise.
+        if (env_) StartMainShellFromEnv_();
+        SetForegroundWindow(hwnd_);
+        return;
+    }
+    little_only_ = false;
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    else ShowWindow(hwnd_, SW_SHOW); // SW_SHOW keeps a maximized window maximized
+    SetForegroundWindow(hwnd_);
+}
+
+void App::PlaceLittleWindow_() {
+    if (!little_hwnd_) return;
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = GetSystemMetrics(SM_CXSCREEN); wa.bottom = GetSystemMetrics(SM_CYSCREEN); }
+    int x = 0, y = 0, w = 0, h = 0;
+    if (settings_.little_w > 0 && settings_.little_h > 0) {
+        RECT saved{ settings_.little_x, settings_.little_y, settings_.little_x + settings_.little_w, settings_.little_y + settings_.little_h };
+        HMONITOR mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+        RECT work = wa;
+        if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+        UINT dpi = 96;
+        typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT*, UINT*);
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        bool shcore_loaded = false;
+        if (!shcore) { shcore = LoadLibraryW(L"shcore.dll"); shcore_loaded = (shcore != nullptr); }
+        if (shcore) {
+            auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+            if (fn) { UINT dx = 96, dy = 96; if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx) dpi = dx; }
+            if (shcore_loaded) FreeLibrary(shcore);
+        }
+        int minW = MulDiv(320, (int)dpi, 96), minH = MulDiv(200, (int)dpi, 96);
+        int workW = (int)(work.right - work.left), workH = (int)(work.bottom - work.top);
+        w = settings_.little_w; h = settings_.little_h;
+        if (w < minW) w = minW;
+        if (h < minH) h = minH;
+        if (workW > 0 && w > workW) w = workW;
+        if (workH > 0 && h > workH) h = workH;
+        x = settings_.little_x; y = settings_.little_y;
+        if (x + w > work.right) x = (int)work.right - w;
+        if (y + h > work.bottom) y = (int)work.bottom - h;
+        if (x < work.left) x = (int)work.left;
+        if (y < work.top) y = (int)work.top;
+    } else {
+        UINT dpi = GetDpiForWindow(little_hwnd_);
+        if (!dpi) dpi = GetDpiForSystem();
+        if (!dpi) dpi = 96;
+        w = MulDiv(520, (int)dpi, 96);
+        h = MulDiv(380, (int)dpi, 96);
+        int margin = MulDiv(24, (int)dpi, 96);
+        int workW = (int)(wa.right - wa.left), workH = (int)(wa.bottom - wa.top);
+        if (w > workW) w = workW;
+        if (h > workH) h = workH;
+        x = (int)wa.right - margin - w;
+        y = (int)wa.bottom - margin - h;
+        if (x < wa.left) x = (int)wa.left;
+        if (y < wa.top) y = (int)wa.top;
+    }
+    SetWindowPos(little_hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void App::PersistLittleRect_() {
+    if (!little_hwnd_ || !settings_loaded_) return;
+    RECT r{};
+    if (!GetWindowRect(little_hwnd_, &r)) return;
+    int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
+    if (w <= 0 || h <= 0) return;
+    SetSetting(L"little_x", std::to_wstring((int)r.left), false);
+    SetSetting(L"little_y", std::to_wstring((int)r.top), false);
+    SetSetting(L"little_w", std::to_wstring(w), false);
+    SetSetting(L"little_h", std::to_wstring(h), false);
+    SaveSettings();
+}
+
+void App::EnsureLittleWindow_() {
+    if (little_hwnd_) return;
+    little_bar_css_h_ = kLittleBarCssBase;
+    little_bar_ready_ = false;
+    little_bar_reloaded_ = false;
+    little_bar_created_ = false;
+    little_bar_hwnd_ = nullptr;
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    // Unowned on purpose: an owned popup is auto-hidden by Windows while its owner (the main
+    // window) is minimized. Lifecycle is managed explicitly by DestroyLittleWindow_/Shutdown.
+    little_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kLittleClass, L"Little Blake",
+                                   WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                   100, 100, 640, 480, nullptr, nullptr, hinst_, this);
+    if (!little_hwnd_) return;
+    little_created_ = true;
+    PlaceLittleWindow_();
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(little_hwnd_, 20, &dark, sizeof(dark));
+    int corner = 2;
+    DwmSetWindowAttribute(little_hwnd_, 33, &corner, sizeof(corner));
+}
+
+void App::EnsureLittleBarController_() {
+    if (!little_hwnd_ || !env_ || little_bar_created_) return;
+    little_bar_created_ = true;
+    little_children_before_bar_.clear();
+    for (HWND ch = GetWindow(little_hwnd_, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) little_children_before_bar_.push_back(ch);
+    auto* cb = new ControllerCb(this, kLittleBarCtlId);
+    HRESULT hr = CreateControllerWithBg(env_, little_hwnd_, nullptr, ControllerBg(2), cb);
+    cb->Release();
+    (void)hr;
+}
+
+void App::OnLittleBarController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) { c->Close(); c->Release(); } return; }
+    if (FAILED(hr) || !c || !little_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        little_bar_created_ = false;
+        little_bar_ready_ = false;
+        return;
+    }
+    // Stale completion: the Little window this controller was requested for is gone (closed and
+    // possibly recreated). Drop the newcomer without touching the current window's state.
+    HWND parent = nullptr;
+    if (FAILED(c->get_ParentWindow(&parent)) || parent != little_hwnd_) {
+        c->Close();
+        c->Release();
+        return;
+    }
+    little_bar_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, little_hwnd_);
+    for (HWND ch = GetWindow(little_hwnd_, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+        if (std::find(little_children_before_bar_.begin(), little_children_before_bar_.end(), ch) != little_children_before_bar_.end()) continue;
+        wchar_t cls[64] = {};
+        if (GetClassNameW(ch, cls, 64) && wcsstr(cls, L"Chrome_WidgetWin")) { little_bar_hwnd_ = ch; break; }
+    }
+    if (FAILED(c->get_CoreWebView2(&little_bar_webview_)) || !little_bar_webview_) {
+        c->Close(); c->Release(); little_bar_controller_ = nullptr;
+        little_bar_created_ = false; little_bar_ready_ = false;
+        return;
+    }
+    little_bar_reloaded_ = false;
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(little_bar_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->put_IsZoomControlEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, little_bar_webview_);
+    { auto* h = new MessageCb(this, kLittleBarCtlId); little_bar_webview_->add_WebMessageReceived(h, &little_tok_msg_); h->Release(); }
+    { auto* h = new NavDoneCb(this, kLittleBarCtlId); little_bar_webview_->add_NavigationCompleted(h, &little_tok_nav_); h->Release(); }
+    { auto* h = new AccelCb(this, kLittleBarCtlId); c->add_AcceleratorKeyPressed(h, nullptr); h->Release(); }
+    LayoutLittle();
+    RaiseLittleBar_();
+    little_bar_webview_->Navigate(little_bar_url_.c_str());
+    if (hwnd_) SetTimer(hwnd_, kTimerLittleReady, 3000, nullptr);
+}
+
+void App::OnLittleBarNavDone() {
+    if (shutting_down_) return;
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (!little_bar_ready_) {
+        // Navigation can complete before the bar page's first message reaches us. Pushing now would
+        // be lost (the page is not listening yet) and the later "littlebarsize" would be ignored as
+        // already ready, leaving the bar stuck on "Loading...". Wait for that first message instead
+        // (the page always sends one as soon as its script runs), with the timer as a fallback.
+        if (hwnd_) SetTimer(hwnd_, kTimerLittleReady, 1500, nullptr);
+        return;
+    }
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    PushLittleTheme();
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+    LayoutLittle();
+}
+
+void App::OnLittleReadyTimer_() {
+    if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+    if (shutting_down_ || little_bar_ready_ || !little_bar_webview_) return;
+    if (!little_bar_reloaded_) {
+        // The bar page never sent its first message. Reopening Little in the same process can leave
+        // the new bar document with a dead WebMessage channel (the script runs, but nothing reaches
+        // the host and host pushes are never seen). Reloading the bar once gives it a fresh document
+        // and channel; "littlebarsize" from the reloaded page then completes the handshake.
+        little_bar_reloaded_ = true;
+        last_little_bar_json_.clear();
+        last_little_theme_json_.clear();
+        last_little_saved_json_.clear();
+        little_bar_webview_->Reload();
+        if (hwnd_) SetTimer(hwnd_, kTimerLittleReady, 2500, nullptr);
+        return;
+    }
+    little_bar_ready_ = true;
+    last_little_bar_json_.clear();
+    last_little_theme_json_.clear();
+    last_little_saved_json_.clear();
+    PushLittleTheme();
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+    LayoutLittle();
+}
+
+void App::OnLittleBarMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"littleshow") {
+        little_saved_open_ = !little_saved_open_;
+        PushLittleSaved_(true);
+        return;
+    }
+    if (msg == L"littlesave") {
+        SaveLittleCurrent_();
+        little_saved_open_ = true;
+        PushLittleSaved_(true);
+        return;
+    }
+    if (msg == L"littleopen") { OnLittleOpenSpace_(); return; }
+    if (msg == L"littleclose") { CloseLittle_(); return; }
+    if (msg == L"littledrag") {
+        if (little_hwnd_) {
+            ReleaseCapture();
+            SendMessageW(little_hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+        return;
+    }
+    size_t sp = msg.find(L' ');
+    std::wstring cmd = sp == std::wstring::npos ? msg : msg.substr(0, sp);
+    std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
+    if (cmd == L"littlebarsize") {
+        if (!arg.empty()) SetLittleBarHeight_(_wtoi(arg.c_str()));
+        return;
+    }
+    if (cmd == L"littlesavedopen" || cmd == L"littlesavedremove") {
+        if (arg.empty() || arg.size() > 6) return;
+        for (wchar_t ch : arg) if (ch < L'0' || ch > L'9') return;
+        int idx = _wtoi(arg.c_str());
+        if (cmd == L"littlesavedopen") OpenLittleSaved_(idx);
+        else RemoveLittleSaved_(idx);
+        return;
+    }
+}
+
+void App::SetLittleBarHeight_(int css_h) {
+    if (css_h < kLittleBarCssBase) css_h = kLittleBarCssBase;
+    if (css_h > kLittleBarCssMax) css_h = kLittleBarCssMax;
+    little_bar_css_h_ = css_h;
+    if (!little_bar_ready_) {
+        little_bar_ready_ = true;
+        if (hwnd_) KillTimer(hwnd_, kTimerLittleReady);
+        last_little_bar_json_.clear();
+        last_little_theme_json_.clear();
+        last_little_saved_json_.clear();
+        PushLittleTheme();
+        UpdateLittleBar_(true);
+        PushLittleSaved_(true);
+    }
+    LayoutLittle();
+}
+
+void App::LayoutLittle() {
+    if (!little_hwnd_) return;
+    UINT dpi = GetDpiForWindow(little_hwnd_);
+    if (!dpi) dpi = 96;
+    RECT rc{};
+    GetClientRect(little_hwnd_, &rc);
+    int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    int barH = MulDiv(std::max(kLittleBarCssBase, std::min(kLittleBarCssMax, little_bar_css_h_)), (int)dpi, 96);
+    if (barH > h) barH = h;
+    if (little_bar_controller_) {
+        RECT br{ 0, 0, w, barH };
+        little_bar_controller_->put_Bounds(br);
+        little_bar_controller_->put_IsVisible(TRUE);
+    }
+    if (little_page_ && little_page_->controller) {
+        RECT pr{ 0, barH, w, h };
+        if (!little_page_->visible || !little_page_->has_bounds || !EqualRect(&little_page_->last_bounds, &pr)) {
+            little_page_->controller->put_Bounds(pr);
+            little_page_->last_bounds = pr;
+            little_page_->has_bounds = true;
+        }
+        little_page_->controller->put_IsVisible(TRUE);
+        little_page_->visible = true;
+    }
+    RaiseLittleBar_();
+}
+
+void App::RaiseLittleBar_() {
+    if (little_bar_hwnd_ && IsWindow(little_bar_hwnd_)) {
+        SetWindowPos(little_bar_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+void App::PushLittleTheme() {
+    if (!little_bar_webview_ || !little_bar_ready_) return;
+    UiPalette p = CurrentPalette();
+    std::wstring j = L"{\"type\":\"theme\",\"bg\":\"" + UiHex(p.bg1) + L"\",\"bg2\":\"" + UiHex(p.bg2) +
+                    L"\",\"surface\":\"" + UiHex(p.cardBase) + L"\",\"surface2\":\"" + UiHex(p.hover) +
+                    L"\",\"text\":\"" + UiHex(p.text) + L"\",\"muted\":\"" + UiHex(p.muted) +
+                    L"\",\"border\":\"" + UiHex(p.line) + L"\",\"accent\":\"" + UiHex(p.accent) +
+                    L"\",\"accentText\":\"" + UiHex(p.ink) + L"\",\"hl\":\"" + UiHex(p.accentHi) + L"\"}";
+    if (j == last_little_theme_json_) return;
+    last_little_theme_json_ = j;
+    little_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::UpdateLittleBar_(bool force) {
+    if (!little_bar_webview_ || !little_bar_ready_) return;
+    std::wstring title = little_page_ ? little_page_->title : std::wstring();
+    if (title.empty()) title = HostLabel(little_current_url_);
+    bool loading = little_page_ ? little_page_->loading : true;
+    std::wstring j = L"{\"type\":\"bar\",\"url\":\"" + JsonEscape(little_current_url_) + L"\",\"title\":\"" + JsonEscape(title) +
+                     L"\",\"loading\":" + (loading ? L"true" : L"false") + L",\"queue\":" + std::to_wstring(little_queue_.size()) + L"}";
+    if (!force && j == last_little_bar_json_) return;
+    last_little_bar_json_ = j;
+    little_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+std::wstring App::LittleSavedJson_() const {
+    std::vector<LittleSavedItem> items;
+    {
+        LittleSavedLock lock;
+        items = ReadLittleSavedFile(little_saved_path_);
+    }
+    std::wstring j = L"{\"type\":\"saved\",\"open\":";
+    j += little_saved_open_ ? L"true" : L"false";
+    j += L",\"items\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) j += L",";
+        j += L"{\"url\":\"" + JsonEscape(items[i].url) + L"\",\"title\":\"" + JsonEscape(items[i].title) +
+             L"\",\"date\":\"" + JsonEscape(items[i].date) + L"\"}";
+    }
+    j += L"]}";
+    return j;
+}
+
+void App::PushLittleSaved_(bool force) {
+    if (!little_bar_webview_ || !little_bar_ready_) return;
+    std::wstring j = LittleSavedJson_();
+    if (!force && j == last_little_saved_json_) return;
+    last_little_saved_json_ = j;
+    little_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::SaveLittleCurrent_() {
+    std::wstring url = little_current_url_;
+    if (url.empty() && little_page_) url = little_page_->url;
+    url = Trim(url);
+    if (url.empty() || !IsHttpUrlText(url) || url.size() > kLittleUrlMax) return;
+    std::wstring title = little_page_ ? little_page_->title : std::wstring();
+    title = Trim(title);
+    if (title.empty()) title = HostLabel(url);
+    if (title.size() > 1024) title.resize(1024);
+    LittleSavedItem it;
+    it.url = url;
+    it.title = title;
+    it.date = LittleToday();
+    LittleSavedLock lock;
+    std::vector<LittleSavedItem> items = ReadLittleSavedFile(little_saved_path_);
+    std::wstring key = WsUrlKey(url);
+    items.erase(std::remove_if(items.begin(), items.end(), [&](const LittleSavedItem& x) { return WsUrlKey(x.url) == key; }), items.end());
+    items.insert(items.begin(), it);
+    if (items.size() > 500) items.resize(500);
+    WriteLittleSavedFile(little_saved_path_, items);
+}
+
+void App::OpenLittleSaved_(int idx) {
+    if (idx < 0) return;
+    LittleSavedItem it;
+    {
+        LittleSavedLock lock;
+        auto items = ReadLittleSavedFile(little_saved_path_);
+        if (idx >= (int)items.size()) return;
+        it = items[idx];
+    }
+    if (!IsHttpUrlText(it.url)) return;
+    little_saved_open_ = false;
+    little_current_url_ = it.url;
+    if (little_page_) {
+        little_page_->url = it.url;
+        little_page_->title = it.title.empty() ? HostLabel(it.url) : it.title;
+        little_page_->loading = true;
+        if (little_page_->webview) little_page_->webview->Navigate(it.url.c_str());
+    } else if (env_ && little_hwnd_) {
+        CreateLittlePageController_(it.url);
+    }
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+}
+
+void App::RemoveLittleSaved_(int idx) {
+    if (idx < 0) return;
+    LittleSavedLock lock;
+    auto items = ReadLittleSavedFile(little_saved_path_);
+    if (idx >= (int)items.size()) return;
+    items.erase(items.begin() + idx);
+    WriteLittleSavedFile(little_saved_path_, items);
+    last_little_saved_json_.clear();
+    PushLittleSaved_(true);
+}
+
+void App::CreateLittlePageController_(const std::wstring& url) {
+    if (!env_ || !little_hwnd_ || !IsHttpUrlText(url)) return;
+    if (little_page_) return;
+    auto t = std::make_unique<Tab>();
+    t->id = next_id_++;
+    t->is_little = true;
+    t->is_newtab = false;
+    t->is_settings = false;
+    t->is_extensions = false;
+    t->url = url;
+    t->pending_url = url;
+    t->loading = true;
+    t->title = HostLabel(url);
+    int id = t->id;
+    little_tab_ = id;
+    little_page_ = std::move(t);
+    CreateTabController(id, little_hwnd_);
+}
+
+void App::LoadLittleCurrent_() {
+    if (!IsHttpUrlText(little_current_url_) || little_current_url_.size() > kLittleUrlMax) return;
+    little_saved_open_ = false;
+    if (little_page_ && little_page_->webview) {
+        little_page_->url = little_current_url_;
+        little_page_->title = HostLabel(little_current_url_);
+        little_page_->loading = true;
+        little_page_->webview->Navigate(little_current_url_.c_str());
+    } else if (!little_page_ && env_ && little_hwnd_) {
+        CreateLittlePageController_(little_current_url_);
+    }
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+}
+
+void App::PromoteNextLittle_() {
+    if (little_queue_.empty()) return;
+    std::wstring url = little_queue_.front();
+    little_queue_.pop_front();
+    little_current_url_ = url;
+    little_saved_open_ = false;
+    if (little_page_ && little_page_->webview) {
+        little_page_->url = url;
+        little_page_->title = HostLabel(url);
+        little_page_->loading = true;
+        little_page_->webview->Navigate(url.c_str());
+    } else if (!little_page_ && env_ && little_hwnd_) {
+        CreateLittlePageController_(url);
+    }
+    UpdateLittleBar_(true);
+    PushLittleSaved_(true);
+}
+
+void App::CloseLittle_() {
+    if (!little_queue_.empty()) {
+        PromoteNextLittle_();
+        return;
+    }
+    DestroyLittleWindow_(true);
+}
+
+void App::StartLittleHostFromEnv_() {
+    if (shutting_down_) return;
+    if (!little_hwnd_) EnsureLittleWindow_();
+    EnsureLittleBarController_();
+    if (!little_page_ && IsHttpUrlText(little_current_url_)) CreateLittlePageController_(little_current_url_);
+}
+
+void App::OnLittleLink(const std::wstring& raw) {
+    std::wstring url;
+    url.reserve(raw.size());
+    for (wchar_t ch : raw) if (ch != L'\0') url.push_back(ch);
+    url = Trim(url);
+    if (url.empty() || !IsHttpUrlText(url) || url.size() > kLittleUrlMax) return;
+    if (!little_enabled_) {
+        RevealMainWindow_();
+        OpenExternal(url);
+        return;
+    }
+    if (little_active_ && little_hwnd_) {
+        std::wstring key = WsUrlKey(url);
+        bool dup = (WsUrlKey(little_current_url_) == key);
+        if (!dup) for (const auto& q : little_queue_) if (WsUrlKey(q) == key) { dup = true; break; }
+        if (!dup) {
+            while (little_queue_.size() >= kLittleQueueCap) little_queue_.pop_front();
+            little_queue_.push_back(url);
+            last_little_bar_json_.clear();
+            UpdateLittleBar_(true);
+        }
+        if (IsIconic(little_hwnd_)) ShowWindow(little_hwnd_, SW_RESTORE);
+        else ShowWindow(little_hwnd_, SW_SHOWNORMAL);
+        SetWindowPos(little_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(little_hwnd_);
+        return;
+    }
+    little_active_ = true;
+    little_current_url_ = url;
+    little_saved_open_ = false;
+    little_queue_.clear();
+    EnsureLittleWindow_();
+    if (!little_hwnd_) {
+        // Could not create the window: reset state so the next link retries cleanly.
+        little_active_ = false;
+        little_current_url_.clear();
+        return;
+    }
+    if (env_ && little_hwnd_) {
+        EnsureLittleBarController_();
+        if (!little_page_) CreateLittlePageController_(url);
+    }
+    if (little_hwnd_) {
+        ShowWindow(little_hwnd_, SW_SHOWNORMAL);
+        SetWindowPos(little_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(little_hwnd_);
+    }
+}
+
+void App::OnLittleOpenSpace_() {
+    std::unique_ptr<Tab> lt;
+    if (!little_page_ || !little_page_->controller || !little_page_->webview) return;
+    if (!main_shell_started_) {
+        RevealMainWindow_();
+        if (!main_shell_started_) return;
+    }
+    ICoreWebView2Controller* c = little_page_->controller;
+    if (!hwnd_) return;
+    HRESULT pr = c->put_ParentWindow(hwnd_);
+    if (FAILED(pr)) return;
+    lt = std::move(little_page_);
+    little_tab_ = 0;
+    int id = lt->id;
+    lt->is_little = false;
+    lt->pending_url.clear();
+    lt->visible = false;
+    lt->has_bounds = false;
+    lt->suspended = false;
+    lt->internal_pending = false;
+    tabs_.push_back(std::move(lt));
+    active_id_ = id;
+    TouchMruTab(id);
+    split_layout_.SetSingle(id);
+    ApplyControllerScale(c, hwnd_);
+    ui_raise_pending_ = true;
+    Layout();
+    c->NotifyParentWindowPositionChanged();
+    Layout();
+    FocusActiveContent();
+    ScheduleState();
+    if (!little_queue_.empty()) {
+        PromoteNextLittle_();
+        if (little_hwnd_) {
+            if (IsIconic(little_hwnd_)) ShowWindow(little_hwnd_, SW_RESTORE);
+            else ShowWindow(little_hwnd_, SW_SHOW);
+            SetForegroundWindow(little_hwnd_);
+        }
+    } else {
+        DestroyLittleWindow_(false);
+    }
+}
+
+LRESULT CALLBACK LittleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        app = cs ? reinterpret_cast<App*>(cs->lpCreateParams) : nullptr;
+        if (app) {
+            app->little_hwnd_ = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (!app) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wp) return 0;
+            break;
+        case WM_NCACTIVATE:
+            return TRUE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_NCHITTEST: {
+            if (IsZoomed(hwnd)) return HTCLIENT;
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (!dpi) dpi = 96;
+            int b = MulDiv(6, (int)dpi, 96);
+            bool left = x < wr.left + b, right = x >= wr.right - b;
+            bool top = y < wr.top + b, bottom = y >= wr.bottom - b;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+            return HTCLIENT;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            if (mmi) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                if (!dpi) dpi = 96;
+                mmi->ptMinTrackSize.x = MulDiv(320, (int)dpi, 96);
+                mmi->ptMinTrackSize.y = MulDiv(200, (int)dpi, 96);
+            }
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            RECT* pr = reinterpret_cast<RECT*>(lp);
+            if (pr) SetWindowPos(hwnd, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            ApplyControllerScale(app->little_bar_controller_, hwnd);
+            ApplyControllerScale(app->little_page_ ? app->little_page_->controller : nullptr, hwnd);
+            app->LayoutLittle();
+            return 0;
+        }
+        case WM_SIZE:
+            app->LayoutLittle();
+            return 0;
+        case WM_MOVE:
+            if (app->little_page_ && app->little_page_->controller) app->little_page_->controller->NotifyParentWindowPositionChanged();
+            return 0;
+        case WM_EXITSIZEMOVE:
+            app->PersistLittleRect_();
+            return 0;
+        case WM_CLOSE:
+            app->CloseLittle_();
+            return 0;
+        case WM_DESTROY:
+            // DestroyLittleWindow_ clears little_hwnd_ before DestroyWindow, so fall back to this HWND
+            // for the one-and-only rect persist done here.
+            if (!app->little_hwnd_) app->little_hwnd_ = hwnd;
+            app->PersistLittleRect_();
+            if (app->little_hwnd_ == hwnd) {
+                app->little_hwnd_ = nullptr;
+                app->little_bar_hwnd_ = nullptr;
+            }
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 // ---------------------------------------------------------------------------
 // Win32 window
 // ---------------------------------------------------------------------------
@@ -23593,7 +27432,7 @@ LRESULT CALLBACK SidebarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
             // Backing colour while the webview paints its first frame: follow the active theme
-            // (was a fixed warm dark colour, which showed through frosted glass in other themes).
+            // (was a fixed warm dark colour, which looked wrong in other themes).
             const UiPalette pal = app ? app->CurrentPalette() : UiPalette{};
             HBRUSH sb_br = CreateSolidBrush(RGB((BYTE)UiClampI(pal.bg1.r, 0, 255), (BYTE)UiClampI(pal.bg1.g, 0, 255), (BYTE)UiClampI(pal.bg1.b, 0, 255)));
             if (sb_br) { FillRect(dc, &rc, sb_br); DeleteObject(sb_br); }
@@ -23749,6 +27588,91 @@ LRESULT CALLBACK PermWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Peek link preview popups: card, bar and the pane-sized dim overlay. All use kPeekClass; the role
+// is told apart by comparing hwnd against the App's peek window handles. Never uses kMenuClass
+// (MenuWndProc would hide it as a stray menu popup).
+LRESULT CALLBACK PeekWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            // The dim overlay is a layered black sheet: paint it explicitly (no erase background).
+            if (app && hwnd == app->peek_dim_hwnd_) {
+                PAINTSTRUCT ps{};
+                HDC dc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+                if (app->peek_backdrop_ok_ && w > 0 && h > 0 &&
+                    app->peek_backdrop_bgra_.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4) {
+                    // Opaque blurred + tinted capture of the page behind Peek (the frosted backdrop).
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = w;
+                    bi.bmiHeader.biHeight = -h;     // top-down rows
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    SetDIBitsToDevice(dc, 0, 0, (DWORD)w, (DWORD)h, 0, 0, 0, (UINT)h,
+                                      app->peek_backdrop_bgra_.data(), &bi, DIB_RGB_COLORS);
+                } else {
+                    // Fallback when the blurred backdrop capture failed: translucent black sheet.
+                    HBRUSH br = CreateSolidBrush(RGB(0, 0, 0));
+                    if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (app) app->ClosePeekAnimated(true);
+            return 0;
+        case WM_DPICHANGED:
+            if (app && app->peek_state_ != App::PeekClosed) app->PositionPeek();
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+            // Clicking the dimmed page area closes the preview and swallows the click.
+            if (app && hwnd == app->peek_dim_hwnd_) {
+                app->ClosePeekAnimated(true);
+                return 0;
+            }
+            break;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Command bar popup (Ctrl+K). Its own class: never looks like kMenuClass or kPeekClass, so neither
+// the menu nor the peek lifecycle ever mistakes it for one of their windows.
+LRESULT CALLBACK CmdBarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_ACTIVATE:
+            // Clicking anywhere outside the bar (the page, the toolbar, another app) deactivates it:
+            // close it without stealing focus back, the click already went where the user aimed.
+            if (LOWORD(wp) == WA_INACTIVE && app && app->cmdbar_open_ && hwnd == app->cmdbar_hwnd_) {
+                app->HideCmdBar(false);
+            }
+            return 0;
+        case WM_CLOSE:
+            if (app) app->HideCmdBar(false);
+            return 0;
+        case WM_DPICHANGED:
+            if (app) app->PositionCmdBar();
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+
 // Invisible child over the page area while a permission prompt is open: swallows mouse input so the
 // page under the dialog cannot be clicked or scrolled. It never covers the top bar or vertical sidebar.
 LRESULT CALLBACK PermBlockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -23857,6 +27781,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app->ReloadWindowChromeFromDisk();
         return 0;
     }
+    if (msg == WM_APP_THEME_PAL) {
+        app->OnThemePaletteJob((unsigned)wp, reinterpret_cast<void*>(lp));
+        return 0;
+    }
     switch (msg) {
         case WM_CREATE:
             return app->OnCreate() ? 0 : -1;
@@ -23916,9 +27844,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (r) SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             app->ApplyDpiScaleAll();
             app->Layout();
+            if (app->peek_state_ != App::PeekClosed) app->PositionPeek();
+            if (app->cmdbar_open_) app->PositionCmdBar();
             if (app->panel_visible_) app->PositionShieldsPanel();
             return 0;
         }
+        case WM_HOTKEY:
+            if (app && app->HandleGlobalHotkey((int)wp)) return 0;
+            break;
         case WM_ACTIVATE: {
             HWND other = reinterpret_cast<HWND>(lp);
             bool activating = LOWORD(wp) != WA_INACTIVE;
@@ -23929,9 +27862,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // (shield panel, menu, child WebView) keeps the shell popups alive; anything else means
             // another app or another window is in front, so these popups must not float over it.
             bool ours = other && (other == app->hwnd_ || WindowOwnedByOrSelf(other, app->hwnd_));
+            // Browser shortcuts stay alive while another app is in front (global hotkeys); once the
+            // window is active again the normal keyboard path takes over.
+            if (activating) {
+                app->RefreshGlobalHotkeys(false);
+                if (app->restore_focus_pending_) app->HandoffFocusAfterRestore();
+            } else if (!ours) app->RefreshGlobalHotkeys(true);
             if (!activating && !ours) {
                 app->HideSidebarPopupNow();
                 app->HideWinCtlPopupNow();
+                // The sidebar WebView was hidden while another window was in front. Its next show
+                // must not flash an opaque blank slab: start transparent and wait for a fresh page
+                // paint (sidebarpainted from the "enter" handshake) before going opaque.
+                if (app->sidebar_hwnd_) {
+                    app->sidebar_painted_ = false;
+                    app->sidebar_alpha_hidden_ = true;
+                    app->sidebar_alpha_since_ = 0;
+                    SetLayeredWindowAttributes(app->sidebar_hwnd_, 0, 0, LWA_ALPHA);
+                }
             } else if (app->sidebar_hwnd_) {
                 // Activation / deactivation reorders top-level windows: re-show if needed and
                 // re-anchor the popup directly above this, its own owner window.
@@ -23976,6 +27924,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->wctl_hwnd_) app->PositionWinCtlPopup();
             if (app->toast_hwnd_ && app->toast_visible_) app->PositionToastPopup();
             if (app->perm_hwnd_ && IsWindowVisible(app->perm_hwnd_)) app->PositionPermPrompt();
+            if (app->peek_state_ != App::PeekClosed) app->PositionPeek();
+            if (app->cmdbar_open_) app->PositionCmdBar();
             return 0;
         case WM_SHOWWINDOW:
             if (!wp) {
@@ -23991,18 +27941,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->menu_visible_) app->HideMenu();
             if (wp == SIZE_MINIMIZED) {
                 app->SetMinimizedState(true);
+                app->RefreshGlobalHotkeys(true);
                 // Also handles the case where minimized_ was already true (early return above):
                 // the popups must never stay visible over the taskbar/desktop.
                 app->HideSidebarPopupNow();
                 app->HideWinCtlPopupNow();
+                app->HideCmdBar(false);
                 EmptyWorkingSet(GetCurrentProcess());
                 return 0;
             }
             if (app->minimized_) {
                 app->SetMinimizedState(false);
+                app->RestoreFocusAfterMinimize();
             } else {
                 app->Layout();
             }
+            if (app->cmdbar_open_) app->PositionCmdBar();
             app->ScheduleState();
             return 0;
         case WM_SETTINGCHANGE: {
@@ -24039,51 +27993,68 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         }
         case WM_SETCURSOR: {
-            if (app->split_other_id_ > 0 && LOWORD(lp) == HTCLIENT) {
+            // Split View dividers: resize cursor over the gap between two panes.
+            if (LOWORD(lp) == HTCLIENT && !app->split_dividers_.empty()) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
-                if (PtInRect(&app->split_div_rc_, pt)) {
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                    return TRUE;
+                UINT dpi = GetDpiForWindow(hwnd);
+                int grab = MulDiv(4, dpi ? (int)dpi : 96, 96);
+                for (const auto& d : app->split_dividers_) {
+                    RECT hit{d.rc.l, d.rc.t, d.rc.r, d.rc.b};
+                    InflateRect(&hit, grab, grab);
+                    if (PtInRect(&hit, pt)) {
+                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZENS : IDC_SIZEWE));
+                        return TRUE;
+                    }
                 }
             }
             break;
         }
         case WM_LBUTTONDOWN: {
-            if (app->split_other_id_ > 0) {
+            if (!app->split_dividers_.empty()) {
                 POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
-                if (PtInRect(&app->split_div_rc_, pt)) {
-                    app->split_dragging_ = true;
-                    SetCapture(hwnd);
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                    return 0;
+                UINT dpi = GetDpiForWindow(hwnd);
+                int grab = MulDiv(4, dpi ? (int)dpi : 96, 96);
+                for (const auto& d : app->split_dividers_) {
+                    RECT hit{d.rc.l, d.rc.t, d.rc.r, d.rc.b};
+                    InflateRect(&hit, grab, grab);
+                    if (PtInRect(&hit, pt)) {
+                        app->split_div_node_ = d.node;
+                        app->split_div_horiz_ = d.horizontal;
+                        app->split_div_drag_ = true;
+                        SetCapture(hwnd);
+                        SetCursor(LoadCursorW(nullptr, d.horizontal ? IDC_SIZENS : IDC_SIZEWE));
+                        return 0;
+                    }
                 }
             }
             break;
         }
         case WM_MOUSEMOVE: {
-            if (app->split_dragging_ && app->split_other_id_ > 0) {
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
+            if (app->split_div_drag_ && app->split_div_node_ >= 0) {
+                POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
                 UINT dpi = GetDpiForWindow(hwnd);
                 if (!dpi) dpi = 96;
-                int pad = (app->settings_.rounded_frame && !app->fullscreen_) ? MulDiv(6, dpi, 96) : 0;
-                int cl = pad;
-                int cr_r = (int)rc.right - pad;
-                int avail = std::max(10, cr_r - cl);
-                int mx = (short)LOWORD(lp);
-                float ratio = (float)(mx - cl) / (float)avail;
-                app->split_ratio_ = std::max(0.22f, std::min(0.78f, ratio));
-                app->Layout();
-                InvalidateRect(hwnd, nullptr, FALSE);
+                bool rf = app->settings_.rounded_frame && !app->fullscreen_;
+                int gap = rf ? MulDiv(8, dpi, 96) : MulDiv(4, dpi, 96);
+                int min_pane = MulDiv(160, dpi, 96);
+                const RECT& cr = app->last_content_rc_;
+                lbsplit::Rect content{cr.left, cr.top, cr.right, cr.bottom};
+                // DragDivider clamps to the minimum pane size; Layout() then moves the pages.
+                if (app->split_layout_.DragDivider(app->split_div_node_, app->split_div_horiz_ ? pt.y : pt.x,
+                                                   content, gap, min_pane)) {
+                    app->Layout();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
                 return 0;
             }
             break;
         }
         case WM_LBUTTONUP: {
-            if (app->split_dragging_) {
-                app->split_dragging_ = false;
+            if (app->split_div_drag_) {
+                app->split_div_drag_ = false;
+                app->split_div_node_ = -1;
                 ReleaseCapture();
                 return 0;
             }
@@ -24113,6 +28084,81 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kTimerPeekHist) {
+                KillTimer(hwnd, kTimerPeekHist);
+                if (app) {
+                    app->peek_hist_reset_pending_ = false;
+                    app->PushPeekBarState();
+                }
+                return 0;
+            }
+            if (wp == kTimerRestoreFocus) {
+                KillTimer(hwnd, kTimerRestoreFocus);
+                if (!app || !app->restore_focus_pending_) return 0;
+                if (!app->minimized_ && !IsIconic(hwnd) && !app->shutting_down_) {
+                    if (GetForegroundWindow() == hwnd) app->HandoffFocusAfterRestore();
+                    if (++app->restore_focus_tries_ < 4) {
+                        SetTimer(hwnd, kTimerRestoreFocus, app->restore_focus_tries_ == 1 ? 140 : 320, nullptr);
+                        return 0;
+                    }
+                }
+                app->restore_focus_pending_ = false;
+                app->restore_focus_tries_ = 0;
+                return 0;
+            }
+            if (wp == kTimerPeekReveal) {
+                KillTimer(hwnd, kTimerPeekReveal);
+                if (app && app->peek_state_ != App::PeekClosed && app->peek_ready_ && !(app->peek_anim_active_ && app->peek_anim_closing_)) {
+                    app->peek_anim_active_ = true;
+                    app->peek_anim_closing_ = false;
+                    app->peek_anim_step_ = 0;
+                    app->peek_anim_frames_ = 12;
+                    app->peek_has_geom_ = false;
+                    app->PositionPeek();
+                    app->ShowPeekWindows();
+                    if (app->peek_controller_) app->peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    // Pixel dissolve-in: start fully covered by the mosaic, then let it break away.
+                    if (app->peek_pix_hwnd_) {
+                        RECT pr = app->peek_pix_rc_;
+                        if (pr.right > pr.left && pr.bottom > pr.top) {
+                            SetWindowPos(app->peek_pix_hwnd_, HWND_TOP, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top,
+                                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            app->PaintPeekDissolve(0, app->peek_anim_frames_, false);
+                        }
+                    }
+                    SetTimer(hwnd, kTimerPeekAnim, 16, nullptr);
+                }
+                return 0;
+            }
+            if (wp == kTimerPeekAnim) {
+                if (!app || app->peek_state_ == App::PeekClosed) {
+                    KillTimer(hwnd, kTimerPeekAnim);
+                    if (app) {
+                        app->peek_anim_active_ = false;
+                        app->peek_anim_closing_ = false;
+                        if (app->peek_pix_hwnd_) ShowWindow(app->peek_pix_hwnd_, SW_HIDE);
+                    }
+                    return 0;
+                }
+                app->peek_anim_step_++;
+                if (app->peek_anim_step_ >= app->peek_anim_frames_) {
+                    KillTimer(hwnd, kTimerPeekAnim);
+                    if (app->peek_anim_closing_) {
+                        bool rf = app->peek_close_restore_focus_;
+                        app->peek_anim_closing_ = false;
+                        app->peek_anim_active_ = false;
+                        if (app->peek_pix_hwnd_) ShowWindow(app->peek_pix_hwnd_, SW_HIDE);
+                        app->ClosePeek(rf);
+                    } else {
+                        app->peek_anim_active_ = false;
+                        if (app->peek_pix_hwnd_) ShowWindow(app->peek_pix_hwnd_, SW_HIDE);
+                        if (app->peek_controller_) app->peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                    return 0;
+                }
+                app->PaintPeekDissolve(app->peek_anim_step_, app->peek_anim_frames_, app->peek_anim_closing_);
+                return 0;
+            }
             if (wp == kTimerReveal) {
                 // Fallback: never leave the window invisible if the UI paint message was lost.
                 KillTimer(hwnd, kTimerReveal);
@@ -24228,6 +28274,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->OnIdleMemTimer();
                 return 0;
             }
+            if (wp == kTimerMusic) {
+                app->OnMusicWatchTimer();
+                return 0;
+            }
+            if (wp == kTimerLittleReady) {
+                app->OnLittleReadyTimer_();
+                return 0;
+            }
             if (wp == kTimerContainerCleanup) {
                 app->OnContainerCleanupTimer();
                 return 0;
@@ -24236,11 +28290,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd, kTimerCloud);
                 app->cloud_timer_armed_ = false;
                 app->OnCloudTimer();
-                return 0;
-            }
-            if (wp == kTimerSidebarBackdrop) {
-                KillTimer(hwnd, kTimerSidebarBackdrop);
-                app->CaptureSidebarBackdropFromPage();
                 return 0;
             }
             if (wp == kTimerSidebarRail) {
@@ -24309,7 +28358,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 size_t chars = cds->cbData / sizeof(wchar_t);
                 std::wstring raw(reinterpret_cast<const wchar_t*>(cds->lpData), chars);
                 while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
-                app->OpenExternal(raw);
+                if (app->little_only_ && !app->main_shell_started_) app->RevealMainWindow_();
+                if (!raw.empty()) app->OpenExternal(raw);
+                return TRUE;
+            }
+            if (cds && cds->dwData == kLittleLinkMagic && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                size_t chars = cds->cbData / sizeof(wchar_t);
+                std::wstring raw(reinterpret_cast<const wchar_t*>(cds->lpData), chars);
+                while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
+                app->OnLittleLink(raw);
                 return TRUE;
             }
             if (cds && cds->dwData == kTabDropOfferMagic && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
@@ -24385,11 +28442,116 @@ std::wstring ExtractFirstArgument() {
 
 } // namespace
 
+bool ReadLittleEnabledFromDisk(const std::wstring& dir) {
+    std::string raw;
+    if (!lb::ReadFileUtf8(dir + L"\\settings.txt", &raw)) return true;
+    std::wstring text = lb::Utf8ToWide(raw);
+    bool enabled = true;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos));
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        if (lb::ToLowerAscii(Trim(line.substr(0, eq))) != L"little_blake") continue;
+        std::wstring v = lb::ToLowerAscii(Trim(line.substr(eq + 1)));
+        if (v == L"0" || v == L"false" || v == L"off" || v == L"no") enabled = false;
+        else if (v == L"1" || v == L"true" || v == L"on" || v == L"yes") enabled = true;
+    }
+    return enabled;
+}
+
+std::wstring LittleIsolatedMutexName() {
+    std::wstring d = lb::ToLowerAscii(ResolveAppDataDir());
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t ch : d) { h ^= (unsigned short)ch; h *= 1099511628211ULL; }
+    wchar_t buf[96] = {};
+    swprintf(buf, 96, L"Local\\Blake.LittleIsolated_%016llX", h);
+    return buf;
+}
+
+struct RelaySearch { HWND found = nullptr; };
+BOOL CALLBACK RelayEnumProc(HWND h, LPARAM lp) {
+    wchar_t cls[64] = {};
+    if (!GetClassNameW(h, cls, 64) || wcscmp(cls, kMainClass) != 0) return TRUE;
+    wchar_t title[512] = {};
+    GetWindowTextW(h, title, 512);
+    std::wstring t(title);
+    if (t.rfind(kWsWindowTitlePrefix, 0) == 0) return TRUE;
+    if (t == L"Blake (Incognito)") return TRUE;
+    reinterpret_cast<RelaySearch*>(lp)->found = h;
+    return FALSE;
+}
+
+HWND FindRelayWindow() {
+    HWND exact = FindWindowW(kMainClass, L"Blake");
+    if (exact) return exact;
+    RelaySearch s;
+    EnumWindows(RelayEnumProc, reinterpret_cast<LPARAM>(&s));
+    return s.found;
+}
+
+bool ForwardLittleToExisting(HWND target, const std::wstring& url) {
+    if (!target) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(target, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    COPYDATASTRUCT cds{};
+    cds.dwData = kLittleLinkMagic;
+    cds.cbData = (DWORD)((url.size() + 1) * sizeof(wchar_t));
+    cds.lpData = const_cast<wchar_t*>(url.c_str());
+    DWORD_PTR res = 0;
+    LRESULT ok = SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 5000, &res);
+    return ok != 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::wstring arg = ExtractFirstArgument();
     std::wstring cmdline = GetCommandLineW();
+    std::wstring little_url;
+    bool little_flag = false;
+    {
+        int largc = 0;
+        LPWSTR* largv = CommandLineToArgvW(cmdline.c_str(), &largc);
+        if (largv) {
+            for (int i = 1; i < largc; ++i) {
+                std::wstring tok = largv[i] ? largv[i] : L"";
+                if (tok == L"--little") {
+                    little_flag = true;
+                    little_url = (i + 1 < largc && largv[i + 1]) ? std::wstring(largv[i + 1]) : std::wstring();
+                    if (i + 1 < largc) ++i;
+                } else if (tok.rfind(L"--little=", 0) == 0) {
+                    little_flag = true;
+                    little_url = tok.substr(9);
+                }
+            }
+            LocalFree(largv);
+        }
+    }
+    if (little_flag) {
+        std::wstring cleaned;
+        for (wchar_t ch : little_url) if (ch != L'\0') cleaned.push_back(ch);
+        little_url = Trim(cleaned);
+        if (little_url.empty() || !IsHttpUrlText(little_url) || little_url.size() > kLittleUrlMax) {
+            if (SUCCEEDED(co)) CoUninitialize();
+            return 0;
+        }
+        if (!ReadLittleEnabledFromDisk(ResolveAppDataDir())) {
+            little_flag = false;
+            arg = little_url;
+        }
+    }
+    bool little_host = little_flag;
+    bool little_isolated = false;
+    if (little_host) {
+        // Strict parse: only "1" or "true" enables the isolated Little host ("0"/anything else does not).
+        wchar_t iso[16] = {};
+        DWORD iso_n = GetEnvironmentVariableW(L"LB_LITTLE_ISOLATED", iso, 16);
+        little_isolated = (iso_n > 0 && iso_n < 16 && (wcscmp(iso, L"1") == 0 || _wcsicmp(iso, L"true") == 0));
+    }
     if (cmdline.find(L"--bg-watch") != std::wstring::npos) {
         // Detached per-window watcher: waits for its window process to end (close, crash or kill)
         // and then, as the last window, syncs to the cloud or wipes guest data.
@@ -24411,14 +28573,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (SUCCEEDED(co)) CoUninitialize();
         return 0;
     }
-    bool incognito = cmdline.find(L"--incognito") != std::wstring::npos;
+    bool incognito = !little_host && cmdline.find(L"--incognito") != std::wstring::npos;
     // --workspace=<id> opens a workspace's dedicated window (always its own process/window).
-    std::wstring ws_id = ExtractWorkspaceArg(cmdline);
+    std::wstring ws_id = little_host ? std::wstring() : ExtractWorkspaceArg(cmdline);
     bool new_window = incognito || cmdline.find(L"--new-window") != std::wstring::npos || !ws_id.empty();
     bool dev_mode = new_window || GetEnvironmentVariableW(L"LB_DEV", nullptr, 0) > 0;
-    HANDLE mutex = dev_mode ? nullptr : CreateMutexW(nullptr, FALSE, kMutexName);
+    std::wstring mutex_name = kMutexName;
+    if (little_isolated) mutex_name = LittleIsolatedMutexName();
+    bool use_mutex = little_host ? true : !dev_mode;
+    HANDLE mutex = use_mutex ? CreateMutexW(nullptr, FALSE, mutex_name.c_str()) : nullptr;
     bool already = (mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
-    if (already) {
+    if (little_host) {
+        if (already) {
+            if (!little_isolated) {
+                HWND target = nullptr;
+                for (int i = 0; i < 100 && !target; ++i) {
+                    target = FindRelayWindow();
+                    if (!target) Sleep(50);
+                }
+                if (target) ForwardLittleToExisting(target, little_url);
+            }
+            if (mutex) CloseHandle(mutex);
+            if (SUCCEEDED(co)) CoUninitialize();
+            return 0;
+        }
+        if (!little_isolated) {
+            HWND target = FindRelayWindow();
+            if (target) {
+                ForwardLittleToExisting(target, little_url);
+                if (mutex) CloseHandle(mutex);
+                if (SUCCEEDED(co)) CoUninitialize();
+                return 0;
+            }
+        }
+    } else if (already) {
         HWND target = nullptr;
         for (int i = 0; i < 30 && !target; ++i) {
             target = FindWindowW(kMainClass, nullptr);
@@ -24432,10 +28620,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     // Keep Blake listed in Settings > Apps > Default apps: registers the per-user browser entries on
     // first run and refreshes them when they already point at this executable. Skipped in dev/test
     // runs (LB_DEV / LB_DATA_DIR / --incognito / --new-window), which must not touch the real registry.
-    if (!dev_mode && GetEnvironmentVariableW(L"LB_DATA_DIR", nullptr, 0) == 0) {
+    if (!little_host && !dev_mode && GetEnvironmentVariableW(L"LB_DATA_DIR", nullptr, 0) == 0) {
         wchar_t self_path[MAX_PATH] = {};
         DWORD self_len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
-        if (self_len > 0 && self_len < MAX_PATH) lbreg::EnsureRegistered(std::wstring(self_path, self_len));
+        if (self_len > 0 && self_len < MAX_PATH) {
+            std::wstring self_exe(self_path, self_len);
+            lbreg::EnsureRegistered(self_exe);
+            if (ReadLittleEnabledFromDisk(ResolveAppDataDir())) lbreg::EnsureLittleRegistered(self_exe);
+        }
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
@@ -24504,6 +28696,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     gwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     gwc.lpszClassName = kTabGhostClass;
     RegisterClassExW(&gwc);
+    WNDCLASSEXW spwc{};
+    spwc.cbSize = sizeof(spwc);
+    spwc.lpfnWndProc = DefWindowProcW;
+    spwc.hInstance = hInst;
+    spwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    spwc.lpszClassName = kSplitPreviewClass;
+    RegisterClassExW(&spwc);
     WNDCLASSEXW twc{};
     twc.cbSize = sizeof(twc);
     twc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
@@ -24556,6 +28755,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     rswc.hbrBackground = CreateSolidBrush(RGB(32, 32, 36));
     rswc.lpszClassName = kRestoreClass;
     RegisterClassExW(&rswc);
+    WNDCLASSEXW pkwc{};
+    pkwc.cbSize = sizeof(pkwc);
+    pkwc.style = CS_HREDRAW | CS_VREDRAW;
+    pkwc.lpfnWndProc = PeekWndProc;
+    pkwc.hInstance = hInst;
+    pkwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    pkwc.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
+    pkwc.lpszClassName = kPeekClass;
+    RegisterClassExW(&pkwc);
+    WNDCLASSEXW cbwc{};
+    cbwc.cbSize = sizeof(cbwc);
+    cbwc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
+    cbwc.lpfnWndProc = CmdBarWndProc;
+    cbwc.hInstance = hInst;
+    cbwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cbwc.hbrBackground = CreateSolidBrush(RGB(32, 32, 36));
+    cbwc.lpszClassName = kCmdBarClass;
+    RegisterClassExW(&cbwc);
+    WNDCLASSEXW lwc{};
+    lwc.cbSize = sizeof(lwc);
+    lwc.style = CS_HREDRAW | CS_VREDRAW;
+    lwc.lpfnWndProc = LittleWndProc;
+    lwc.hInstance = hInst;
+    lwc.hIcon = icon;
+    lwc.hIconSm = icon;
+    lwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    lwc.hbrBackground = CreateSolidBrush(RGB(18, 13, 10));
+    lwc.lpszClassName = kLittleClass;
+    RegisterClassExW(&lwc);
     HDC screen = GetDC(nullptr);
     int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
     if (screen) ReleaseDC(nullptr, screen);
@@ -24593,7 +28821,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (ws_name.empty()) ws_name = L"Workspace";
         ws_title = std::wstring(kWsWindowTitlePrefix) + ws_name;
     }
-    App* app = new App(hInst, arg);
+    App* app = new App(hInst, little_host ? L"" : arg);
+    app->little_only_ = little_host;
     app->incognito_ = incognito;
     app->workspace_id_ = ws_id;
     app->workspace_name_ = ws_name;
@@ -24610,19 +28839,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         if (SUCCEEDED(co)) CoUninitialize();
         return 1;
     }
-    if (!incognito) {
-        UiWindowRegister();
-        LaunchBgWatcher(ResolveAppDataDir());
+    // Let an elevated Blake still receive links forwarded (WM_COPYDATA) by a non-elevated launch.
+    // Covers both the normal window and the hidden Little-only host (same window).
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    if (little_host) {
+        // Little-only host: the main window stays hidden; only the Little window is shown. The main
+        // shell (UI controller, startup tabs, registration) starts later if the user picks Open in space.
+        app->OnLittleLink(little_url);
+    } else {
+        // The window is shown right away at its off-screen parking spot: WebView2 (chrome layer, sidebar,
+        // pages) renders and composites real frames as if the window were on screen, while the user sees
+        // nothing yet. The chrome page reports when it has really painted its first state ("uipainted",
+        // sent after real animation frames) and the sidebar does the same ("sidebarpainted"); once the
+        // visible parts are painted, RevealWindow moves the window to its intended rect, and the very
+        // first on-screen frame is the finished UI. kTimerReveal is only a safety net.
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetTimer(hwnd, kTimerReveal, 3000, nullptr);
     }
-    // The window is shown right away at its off-screen parking spot: WebView2 (chrome layer, sidebar,
-    // pages) renders and composites real frames as if the window were on screen, while the user sees
-    // nothing yet. The chrome page reports when it has really painted its first state ("uipainted",
-    // sent after real animation frames) and the sidebar does the same ("sidebarpainted"); once the
-    // visible parts are painted, RevealWindow moves the window to its intended rect, and the very
-    // first on-screen frame is the finished UI. kTimerReveal is only a safety net.
-    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-    ShowWindow(hwnd, SW_SHOWNORMAL);
-    SetTimer(hwnd, kTimerReveal, 3000, nullptr);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
@@ -24641,6 +28875,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
         ws_gone = true;
         for (const auto& w : ws_now) if (w.id == app->workspace_id_) { ws_gone = false; break; }
     }
+    bool ui_registered = app->ui_registered_;
     delete app;
     if (!inc_udf.empty()) {
         for (int attempt = 0; attempt < 6; ++attempt) {
@@ -24657,7 +28892,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     // The window's detached watcher (see LaunchBgWatcher) does the final cloud sync or guest
     // wipe once this process is gone, so it also covers crashes and force-kills where this
     // graceful path never runs.
-    if (!incognito) UiWindowUnregisterIsLast();
+    if (ui_registered) UiWindowUnregisterIsLast();
     if (mutex) CloseHandle(mutex);
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;

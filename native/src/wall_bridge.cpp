@@ -7,7 +7,6 @@
 
 namespace {
 
-const wchar_t* const kBuiltins[] = {L"builtin:aurora", L"builtin:violet", L"builtin:ember", L"builtin:jade", L"builtin:rose"};
 const long long kMinInterval = 5, kMaxInterval = 86400;
 
 std::vector<std::wstring> SplitTokens(const std::wstring& list) {
@@ -32,8 +31,10 @@ std::wstring JoinTokens(const std::vector<std::wstring>& v) {
 
 std::vector<std::wstring> LibraryTokens(const std::wstring& library) {
     std::vector<std::wstring> out;
-    for (const wchar_t* id : kBuiltins) out.push_back(id);
-    for (const auto& t : SplitTokens(library)) if (std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+    for (const auto& t : SplitTokens(library)) {
+        if (t.rfind(L"builtin:", 0) == 0) continue;
+        if (std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+    }
     return out;
 }
 

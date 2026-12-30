@@ -60,8 +60,11 @@ $clientSub = 'Software\Clients\StartMenuInternet\Blake'
 $clientCmdSub = 'Software\Clients\StartMenuInternet\Blake\shell\open\command'
 $htmlCmdSub = 'Software\Classes\BlakeHTML\shell\open\command'
 $pdfCmdSub = 'Software\Classes\BlakePDF\shell\open\command'
+$littleClientSub = 'Software\Clients\StartMenuInternet\BlakeLittle'
+$littleClientCmdSub = 'Software\Clients\StartMenuInternet\BlakeLittle\shell\open\command'
+$littleHtmlCmdSub = 'Software\Classes\BlakeLittleHTML\shell\open\command'
 $regAppsSub = 'Software\RegisteredApplications'
-$subKeys = @($uninstallSub, $clientSub, 'Software\Classes\BlakeHTML', 'Software\Classes\BlakePDF')
+$subKeys = @($uninstallSub, $clientSub, 'Software\Classes\BlakeHTML', 'Software\Classes\BlakePDF', $littleClientSub, 'Software\Classes\BlakeLittleHTML')
 
 function Test-HkcuKey([string]$Sub) {
     $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Sub)
@@ -155,6 +158,8 @@ $shortcutLabels = @('Desktop', 'Start Menu')
 $regAppsRootExisted = $false
 $regAppsExisted = $false
 $regAppsValue = $null
+$regAppsLittleExisted = $false
+$regAppsLittleValue = $null
 $restoreNeeded = $false
 
 try {
@@ -172,6 +177,8 @@ try {
     $regAppsRootExisted = Test-HkcuKey $regAppsSub
     $regAppsValue = Get-HkcuValue $regAppsSub 'Blake'
     $regAppsExisted = ($null -ne $regAppsValue)
+    $regAppsLittleValue = Get-HkcuValue $regAppsSub 'Blake Little'
+    $regAppsLittleExisted = ($null -ne $regAppsLittleValue)
     for ($si = 0; $si -lt $shortcutPaths.Count; $si++) {
         $sp = $shortcutPaths[$si]
         $existed = Test-Path -LiteralPath $sp
@@ -227,6 +234,12 @@ try {
     Check 'BlakeHTML open command points at sandbox Blake.exe' ($htmlCmd.IndexOf($sandboxExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) ("value '" + $htmlCmd + "'")
     $pdfCmd = Get-HkcuDefault $pdfCmdSub
     Check 'BlakePDF open command points at sandbox Blake.exe' ($pdfCmd.IndexOf($sandboxExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) ("value '" + $pdfCmd + "'")
+    $littleCmd = Get-HkcuDefault $littleClientCmdSub
+    Check 'Little Blake client command points at sandbox Blake.exe' ($littleCmd.IndexOf($sandboxExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) ("value '" + $littleCmd + "'")
+    $littleReg = [string](Get-HkcuValue $regAppsSub 'Blake Little')
+    Check 'RegisteredApplications Blake Little registered' ($littleReg -ieq ($littleClientSub + '\Capabilities')) ("value '" + $littleReg + "'")
+    $littleHtmlCmd = Get-HkcuDefault $littleHtmlCmdSub
+    Check 'BlakeLittleHTML open command runs sandbox Blake.exe with --little' (($littleHtmlCmd.IndexOf($sandboxExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($littleHtmlCmd -match '--little\s+"%1"')) ("value '" + $littleHtmlCmd + "'")
 
     $startPref = [string](Get-HkcuValue $uninstallSub 'ShortcutStart')
     $deskPref = [string](Get-HkcuValue $uninstallSub 'ShortcutDesktop')
@@ -353,6 +366,8 @@ finally {
                 if ($k) {
                     if ($regAppsExisted) { $k.SetValue('Blake', [string]$regAppsValue, [Microsoft.Win32.RegistryValueKind]::String) }
                     else { $k.DeleteValue('Blake', $false) }
+                    if ($regAppsLittleExisted) { $k.SetValue('Blake Little', [string]$regAppsLittleValue, [Microsoft.Win32.RegistryValueKind]::String) }
+                    else { $k.DeleteValue('Blake Little', $false) }
                     $k.Close()
                 }
             }

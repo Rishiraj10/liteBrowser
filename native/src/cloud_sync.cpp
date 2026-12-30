@@ -1525,6 +1525,7 @@ bool IsSyncedSettingKey(const std::string& key) {
     if (k.size() > 20 && k.compare(0, 3, "ws.") == 0 && k[19] == '.' && IsHexId16(k.substr(3, 16))) k = k.substr(20);
     if (k.rfind("wallpaper_", 0) == 0) return false; // wallpapers are files on this device
     if (k == "dl_dir") return false;                 // local folder path
+    if (k == "key_sounds_custom") return false;      // local file path
     if (k == "pinned_exts") return false;            // refers to extensions installed on this device
     return true;
 }

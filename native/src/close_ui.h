@@ -6,9 +6,9 @@ static const char* kCloseConfirmHtml = R"LBUI(<!doctype html>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{background:transparent;height:100%;overflow:hidden;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;-webkit-user-select:none;user-select:none}
-.ov{position:fixed;inset:0;display:grid;place-items:center;overflow:hidden;background:radial-gradient(120% 90% at 50% 40%,rgba(16,17,24,.58),rgba(8,9,13,.66))}
+.ov{position:fixed;inset:0;display:grid;place-items:center;overflow:hidden;background:rgba(10,11,16,.62)}
 .bg{position:absolute;left:-32px;top:-32px;width:calc(100% + 64px);height:calc(100% + 64px);object-fit:cover;filter:blur(18px) saturate(1.12) brightness(.74);transform:scale(1.03);pointer-events:none;display:none}
-.tint{position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,rgba(9,10,15,.34),rgba(9,10,15,.46))}
+.tint{position:absolute;inset:0;pointer-events:none;background:rgba(9,10,15,.40)}
 .card{position:relative;width:408px;max-width:calc(100vw - 48px);display:flex;flex-direction:column;background:#202024;color:#f1f1f4;border-radius:14px;padding:20px 24px 16px;border:1px solid rgba(255,255,255,.09);box-shadow:0 22px 60px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.35)}
 .ttl{font-size:17px;line-height:1.3;font-weight:600;color:#f4f4f6;letter-spacing:.1px}
 .msg{margin-top:11px;font-size:14px;line-height:1.4;color:#d9d9e1}
