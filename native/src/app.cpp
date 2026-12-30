@@ -9479,8 +9479,11 @@ void App::OnTabDropReply(const std::wstring& arg) {
     bool accepted = false;
     if (ok && hwnd_ && from != hwnd_ && IsWindow(from) && !shutting_down_) {
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_); // activate before the new tab lands so layout/sidebar see the active window
         NewTab(url, before > 0 ? before : 0);
-        SetForegroundWindow(hwnd_);
+        // Re-evaluate the sidebar popup after the drop: it must be positioned and shown for the
+        // freshly activated window instead of staying hidden/blank until the next edge tick.
+        if (sidebar_hwnd_) { sidebar_z_dirty_ = true; PositionSidebarPopup(); }
         accepted = true;
     }
     if (!IsWindow(from)) return;
@@ -26997,6 +27000,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!activating && !ours) {
                 app->HideSidebarPopupNow();
                 app->HideWinCtlPopupNow();
+                // The sidebar WebView was hidden while another window was in front. Its next show
+                // must not flash an opaque blank slab: start transparent and wait for a fresh page
+                // paint (sidebarpainted from the "enter" handshake) before going opaque.
+                if (app->sidebar_hwnd_) {
+                    app->sidebar_painted_ = false;
+                    app->sidebar_alpha_hidden_ = true;
+                    app->sidebar_alpha_since_ = 0;
+                    SetLayeredWindowAttributes(app->sidebar_hwnd_, 0, 0, LWA_ALPHA);
+                }
             } else if (app->sidebar_hwnd_) {
                 // Activation / deactivation reorders top-level windows: re-show if needed and
                 // re-anchor the popup directly above this, its own owner window.

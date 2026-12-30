@@ -10134,10 +10134,17 @@ function playSideEnter(){
   b.classList.remove('enter');void b.offsetWidth;b.classList.add('enter');
   clearTimeout(sideEnterTimer);sideEnterTimer=setTimeout(()=>b.classList.remove('enter'),380);
 }
+// Ask the host to hold the popup transparent until this page has presented a fresh frame.
+function sidebarAnnouncePaint(){
+  if(!window.requestAnimationFrame)return;
+  requestAnimationFrame(function(){requestAnimationFrame(function(){setTimeout(function(){
+    send('sidebarpainted '+innerWidth+' '+innerHeight+' '+devicePixelRatio+' '+document.visibilityState+' '+Math.round(performance.now()));
+  },0);});});
+}
 
 if(window.chrome&&chrome.webview){chrome.webview.addEventListener('message',ev=>{const m=ev.data;if(!m)return;
   if(m.type==='state'){applyState(m);lbSideSyncWall();sidebarGotState=true;sidebarAfterPaint();}
-  else if(m.type==='enter'){playSideEnter();}
+  else if(m.type==='enter'){playSideEnter();sidebarAnnouncePaint();}
   else if(m.type==='railshown'){railOverride=!!m.rail;applyBody();railQueueAck(true);}
   else if(m.type==='focusaddr'){openSearch();}
   else if(m.type==='dropprobe'){
