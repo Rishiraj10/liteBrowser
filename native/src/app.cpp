@@ -55,6 +55,7 @@
 #include "theme_palette.h"
 #include "recolor_script.h"
 #include "peek_script.h"
+#include "peek_ui.h"
 #include "keyping_script.h"
 
 namespace {
@@ -77,6 +78,7 @@ const wchar_t kSplitPreviewClass[] = L"LiteBrowser.SplitPreview.v1";
 const wchar_t kToastClass[] = L"LiteBrowser.Toast.v1";
 const wchar_t kCloseConfirmClass[] = L"LiteBrowser.CloseConfirm.v1";
 const wchar_t kRestoreClass[] = L"LiteBrowser.RestorePrompt.v1";
+const wchar_t kPeekClass[] = L"LiteBrowser.Peek.v1";   // Peek link preview: card, bar and dim overlay (PeekWndProc)
 const wchar_t kMutexName[] = L"Local\\LiteBrowser.SingleInstance.v2";
 const UINT WM_APP_STATE = WM_APP + 1;
 const UINT WM_APP_EXT_DONE = WM_APP + 2;
@@ -109,6 +111,7 @@ const int kTimerSidebarAnim = 25;              // drives the docked sidebar popu
 const int kTimerEdgeFast = 26;                 // fast edge polling while an auto-expand hover collapse waits for the rail paint ack
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
 const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
+const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
 const UINT kSideMaskSettleMs = 36;             // settle time after the resized page reports its paint before the mask is lifted
 const UINT kSideMaskFallbackMs = 160;          // fallback lift when the page never reports a paint (internal pages)
 const int kSidebarAnimMs = 170;                // full rail <-> expanded slide duration (shorter for partial distances)
@@ -4147,6 +4150,7 @@ struct AppSettings {
     std::wstring site_defaults;             // Site settings global defaults: "perm=ask|perm=block|..." (absent = built-in)
     bool show_toasts = false;
     bool swipe_nav = true;                   // touchpad swipe back/forward navigation in pages (Settings6)
+    std::wstring peek_mod = L"alt";          // Peek link preview modifier: alt | ctrl | shift
     bool containers = false;                 // "Enable containers": tabs can live in separate WebView2 profiles (isolated cookies/storage)
     std::wstring density = L"default";      // default | compact
     std::wstring shortcuts;                 // user key overrides: action=combo|action=combo (empty = defaults)
@@ -5061,6 +5065,9 @@ struct Tab {
     long long tab_blocked = 0;  // items blocked on this page (resets on navigation/reload)
     unsigned long long wall_m_gen = 0; // last window-box wallpaper-metrics generation pushed to this page
     std::wstring recolor_applied;      // last page-recolor script sent to this tab (skip identical resends)
+    std::wstring t_peekmod;            // Peek: document-created script id that sets window.__lbPeekMod
+    std::wstring peek_mod_script_js;   // body currently registered (or being registered) for the Peek modifier; empty = none
+    std::wstring peek_mod_applied;     // last Peek modifier pushed to the live document (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
 };
 
@@ -5679,6 +5686,33 @@ public:
     int extview_logical_w_ = 360;
     int extview_logical_h_ = 380;
     ULONGLONG last_extview_hide_tick_ = 0;
+
+    // Peek link preview: modifier+click on a link in a page (lbi::kPeekJs posts "peekopen <url> <x> <y>")
+    // opens a card WebView (id -15) over the owner pane, a dim overlay only over that pane's page rect
+    // and a small bar WebView (id -16) right above the card. One Peek at a time; the card lives in the
+    // owner tab's WebView2 profile/container.
+    enum PeekState { PeekClosed = 0, PeekLoading, PeekOpen, PeekFailed };
+    PeekState peek_state_ = PeekClosed;
+    int peek_owner_tab_ = 0;
+    std::wstring peek_url_, peek_title_, peek_last_error_, peek_container_;
+    HWND peek_hwnd_ = nullptr, peek_bar_hwnd_ = nullptr, peek_dim_hwnd_ = nullptr;
+    ICoreWebView2Controller* peek_controller_ = nullptr;
+    ICoreWebView2Controller* peek_bar_controller_ = nullptr;
+    ICoreWebView2* peek_webview_ = nullptr;
+    ICoreWebView2* peek_bar_webview_ = nullptr;
+    EventRegistrationToken peek_tok_msg_{}, peek_tok_key_{}, peek_tok_done_{}, peek_tok_title_{}, peek_tok_newwin_{}, peek_tok_close_{};
+    EventRegistrationToken peek_tok_bar_msg_{}, peek_tok_bar_key_{}, peek_tok_bar_done_{};
+    std::wstring peek_mod_token_;                 // document-created script id for the preview's __lbPeekMod prelude
+    std::wstring peek_mod_script_js_;             // body of the preview script above (or being registered); empty = none
+    bool peek_created_ = false, peek_ready_ = false, peek_bar_created_ = false, peek_bar_ready_ = false, peek_direct_nav_ = false;
+    RECT peek_owner_rc_{};                        // owner pane page rect in physical px (captured in Layout)
+    bool peek_owner_rc_valid_ = false;
+    int peek_w_css_ = 860, peek_h_css_ = 600;
+    ULONGLONG peek_last_open_tick_ = 0;
+    std::wstring last_peek_bar_json_, last_peek_theme_json_, peek_pending_nav_;
+    std::wstring peek_bar_path_, peek_bar_url_;
+    RECT peek_last_card_rc_{}, peek_last_bar_rc_{}, peek_last_dim_rc_{};   // last geometry applied by PositionPeek
+    bool peek_has_geom_ = false;
 
     // vertical tab sidebar (owned WS_POPUP floating over live page, lazy-created only in Vertical layout)
     HWND sidebar_hwnd_ = nullptr;
@@ -6302,6 +6336,29 @@ public:
     void PositionExtPopup();
     void MeasureExtPopupSize();
     void OnExtPopupController(HRESULT hr, ICoreWebView2Controller* c);
+    // Peek link preview (card -15, bar -16, dim overlay; see kPeekClass / PeekWndProc).
+    void OpenPeek(int ownerTab, const std::wstring& url, int x, int y);
+    void ClosePeek(bool restoreFocus, bool unloadContent = true);
+    void PeekExpand();
+    void PeekRetry();
+    void PeekNavigate(const std::wstring& url);
+    HRESULT CreatePeekCardController();
+    void ShowPeekWindows();
+    void OnPeekController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c);
+    void OnPeekMessage(const std::wstring& msg);
+    void OnPeekBarMessage(const std::wstring& msg);
+    void OnPeekNavDone(ICoreWebView2NavigationCompletedEventArgs* args, ICoreWebView2* sender);
+    void OnPeekTitle(ICoreWebView2* sender);
+    void PushPeekBarState();
+    void PushPeekTheme();
+    void PositionPeek();
+    bool PeekOwnerRect(int tabId, RECT& out) const;
+    void SyncPeekMod();
+    void RefreshPeekModScript(Tab* t);
+    bool RefreshPeekPreviewModScript();
+    void OnPeekModScriptAdded(int tab_id, const std::wstring& js, LPCWSTR id);
+    void OnPeekCardScriptsReady();
     bool IsChromeExtPinned(const std::wstring& id) const;
     void SetChromeExtPinned(const std::wstring& id, bool pin);
     void ToggleChromeExtPin(const std::wstring& id);
@@ -6781,6 +6838,8 @@ struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompleted
         else if (id == -10) app->OnPermController(hr, c);
         else if (id == -11) app->OnCloseController(hr, c);
         else if (id == -12) app->OnRestoreController(hr, c);
+        else if (id == -15) app->OnPeekController(hr, c);
+        else if (id == -16) app->OnPeekBarController(hr, c);
         else app->OnTabController(id, hr, c);
         return S_OK;
     }
@@ -6873,6 +6932,7 @@ struct WindowCloseCb : ComBase<ICoreWebView2WindowCloseRequestedEventHandler> {
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, IUnknown*) override {
         if (!app || app->shutting_down_) return S_OK;
         if (id == -4) app->HideExtPopup();
+        else if (id == -15) app->ClosePeek(true);
         else app->CloseTab(id);
         return S_OK;
     }
@@ -6962,6 +7022,17 @@ struct FpScriptCb : ComBase<ICoreWebView2AddScriptToExecuteOnDocumentCreatedComp
     FpScriptCb(App* a, int t, int g) : app(a), tab_id(t), gen(g) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, LPCWSTR id) override {
         if (SUCCEEDED(hr) && id && app && !app->shutting_down_) app->OnFpScriptAdded(tab_id, gen, id);
+        return S_OK;
+    }
+};
+// Script id returned for the Peek modifier prelude (window.__lbPeekMod). tab_id > 0: a tab; -15: the Peek preview.
+struct PeekModScriptCb : ComBase<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler> {
+    App* app;
+    int tab_id;
+    std::wstring js;
+    PeekModScriptCb(App* a, int t, const std::wstring& j) : app(a), tab_id(t), js(j) {}
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, LPCWSTR id) override {
+        if (SUCCEEDED(hr) && id && app && !app->shutting_down_) app->OnPeekModScriptAdded(tab_id, js, id);
         return S_OK;
     }
 };
@@ -11131,6 +11202,8 @@ bool App::OnCreate() {
     close_url_ = FileUrlFromPath(close_path_);
     restore_path_ = ui_dir_ + L"\\restore.html";
     restore_url_ = FileUrlFromPath(restore_path_);
+    peek_bar_path_ = ui_dir_ + L"\\peekbar.html";
+    peek_bar_url_ = FileUrlFromPath(peek_bar_path_);
     run_dir_ = data_dir_ + L"\\run";
     CreateDirectoryW(run_dir_.c_str(), nullptr);
     panel_path_ = data_dir_ + L"\\ui\\shields\\panel.html";
@@ -11213,6 +11286,7 @@ void App::WriteUiFiles() {
     WriteUtf8File(perm_path_, ui::kPermHtml);
     WriteUtf8File(close_path_, ui::kCloseConfirmHtml);
     WriteUtf8File(restore_path_, ui::kRestoreHtml);
+    WriteUtf8File(peek_bar_path_, ui::kPeekBarHtml);
     WriteUtf8File(panel_path_, kPanelHtml);
     WriteUtf8File(lists_path_, kListsHtml);
     WriteUtf8File(settings_page_path_, kSettingsHtml);
@@ -13628,6 +13702,13 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"density") {
         if (v == L"default" || v == L"compact") settings_.density = v;
         else ok = false;
+    } else if (k == L"peek_mod") {
+        if (v == L"alt" || v == L"ctrl" || v == L"shift") {
+            settings_.peek_mod = v;
+            SyncPeekMod();
+        } else {
+            ok = false;
+        }
     } else if (k == L"shortcuts") {
         // Full override list from settings.txt ("action=Ctrl+X|..."); entries are validated.
         std::wstring cleaned = CleanLineText(raw);
@@ -13835,6 +13916,7 @@ std::string App::SettingsFileText() const {
     wb("swipe_nav", settings_.swipe_nav);
     wb("containers", settings_.containers);
     ws("density", settings_.density);
+    ws("peek_mod", settings_.peek_mod);
     ws("shortcuts", settings_.shortcuts.empty() ? L"-" : settings_.shortcuts);
     wb("gpc", settings_.gpc);
     wb("dnt", settings_.dnt);
@@ -14381,6 +14463,7 @@ void App::ApplyThemePaletteChange() {
     PushAppearanceToPanel();
     ScheduleState();
     SyncPageRecolor();
+    PushPeekTheme();
 }
 
 void App::ApplySeeThrough() {
@@ -14699,6 +14782,8 @@ void App::AfterSettingsChanged() {
     ApplyWindowTheme();
     ApplySeeThrough();
     SyncPageRecolor();
+    SyncPeekMod();
+    PushPeekTheme();
     Layout();
     BroadcastNewTabState();
     BroadcastSettingsState();
@@ -15647,6 +15732,7 @@ std::wstring App::SettingsJson() const {
            L",\"keep_sites\":\"" + JsonEscape(settings_.keep_sites) +
            L"\",\"show_toasts\":" + jb(settings_.show_toasts) +
            L",\"swipe_nav\":" + jb(settings_.swipe_nav) +
+           L",\"peek_mod\":\"" + JsonEscape(settings_.peek_mod) + L"\"" +
         L",\"containers\":" + jb(settings_.containers) +
            L",\"density\":\"" + JsonEscape(settings_.density) +
            L"\",\"shortcuts\":\"" + JsonEscape(settings_.shortcuts) +
@@ -19484,6 +19570,692 @@ void App::OpenChromeExtPage(const std::wstring& id, const std::wstring& rel_path
     FocusActiveContent();
 }
 
+// ===========================================================================
+// Peek link preview: static helpers
+// ===========================================================================
+// Modifier token accepted by the Peek detector (lbi::kPeekJs / window.__lbPeekSetMod).
+static std::wstring PeekModValue(const std::wstring& raw) {
+    std::wstring m = lb::ToLowerAscii(Trim(raw));
+    if (m == L"ctrl" || m == L"shift" || m == L"alt") return m;
+    return L"alt";
+}
+// Document-creation prelude: sets window.__lbPeekMod before any page script runs.
+static std::wstring PeekModScriptJs(const std::wstring& mod) {
+    return L"window.__lbPeekMod='" + mod + L"';";
+}
+// Live-document update for pages that are already loaded.
+static std::wstring PeekModApplyJs(const std::wstring& mod) {
+    return L"try{if(window.__lbPeekSetMod)window.__lbPeekSetMod('" + mod + L"')}catch(e){}";
+}
+static std::wstring PeekHtmlEscape(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 16);
+    for (wchar_t ch : s) {
+        switch (ch) {
+            case L'&': out += L"&amp;"; break;
+            case L'<': out += L"&lt;"; break;
+            case L'>': out += L"&gt;"; break;
+            case L'"': out += L"&quot;"; break;
+            case L'\'': out += L"&#39;"; break;
+            default: out += ch; break;
+        }
+    }
+    return out;
+}
+static std::wstring PeekReplaceAll(std::wstring s, const std::wstring& from, const std::wstring& to) {
+    if (from.empty()) return s;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::wstring::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+// Human-readable reason for a failed preview navigation (WebView2 error status).
+static std::wstring PeekErrorText(COREWEBVIEW2_WEB_ERROR_STATUS est) {
+    switch (est) {
+        case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED:
+            return L"The site's address couldn't be found (DNS lookup failed).";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT:
+            return L"The site took too long to respond.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED:
+            return L"The connection was interrupted.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT:
+            return L"Couldn't connect to the site.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET:
+            return L"The connection was closed unexpectedly.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE:
+            return L"The server can't be reached right now.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE:
+            return L"The server sent an invalid or empty response.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT:
+            return L"The site's security certificate doesn't match its address.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED:
+            return L"The site's security certificate has expired.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID:
+            return L"The site's security certificate isn't valid.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
+            return L"The site's security certificate has been revoked.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS:
+            return L"The client certificate contains errors.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED:
+            return L"The site redirected too many times or to an invalid address.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED:
+            return L"The request was cancelled.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED:
+            return L"This page requires a username and password.";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED:
+            return L"This network requires proxy authentication.";
+        default:
+            return L"Something went wrong while loading this page.";
+    }
+}
+struct PeekColors {
+    UiRgb bg, bg2, surface, surface2, text, muted, border, accent, accentText, hl;
+};
+static PeekColors PeekColorsOf(const UiPalette& p) {
+    PeekColors k;
+    k.bg = p.bg1;
+    k.bg2 = UiMix(p.bg1, p.bg2, 0.60);
+    k.surface = p.cardBase;
+    k.surface2 = p.hover;
+    k.text = p.text;
+    k.muted = p.muted;
+    k.border = UiMix(p.line, p.cardBase, 0.40);
+    k.accent = p.accent;
+    k.accentText = p.ink;
+    k.hl = p.accentHi;
+    return k;
+}
+static std::wstring PeekThemeJson(const UiPalette& p) {
+    PeekColors k = PeekColorsOf(p);
+    return L"{\"type\":\"theme\",\"bg\":\"" + UiHex(k.bg) + L"\",\"bg2\":\"" + UiHex(k.bg2) +
+           L"\",\"surface\":\"" + UiHex(k.surface) + L"\",\"surface2\":\"" + UiHex(k.surface2) +
+           L"\",\"text\":\"" + UiHex(k.text) + L"\",\"muted\":\"" + UiHex(k.muted) +
+           L"\",\"border\":\"" + UiHex(k.border) + L"\",\"accent\":\"" + UiHex(k.accent) +
+           L"\",\"accentText\":\"" + UiHex(k.accentText) + L"\",\"hl\":\"" + UiHex(k.hl) + L"\"}";
+}
+static std::wstring PeekThemeCss(const UiPalette& p) {
+    PeekColors k = PeekColorsOf(p);
+    return L"--bg:" + UiHex(k.bg) + L";--bg2:" + UiHex(k.bg2) + L";--surface:" + UiHex(k.surface) +
+           L";--surface2:" + UiHex(k.surface2) + L";--text:" + UiHex(k.text) + L";--muted:" + UiHex(k.muted) +
+           L";--border:" + UiHex(k.border) + L";--accent:" + UiHex(k.accent) +
+           L";--accent-text:" + UiHex(k.accentText) + L";--hl:" + UiHex(k.hl) + L";";
+}
+static std::wstring PeekErrorPage(const UiPalette& p, const std::wstring& url, const std::wstring& err) {
+    std::wstring html = lb::Utf8ToWide(std::string(ui::kPeekErrorHtml));
+    html = PeekReplaceAll(html, L"{{THEME}}", PeekThemeCss(p));
+    html = PeekReplaceAll(html, L"{{URL}}", PeekHtmlEscape(url));
+    html = PeekReplaceAll(html, L"{{ERR}}", PeekHtmlEscape(err));
+    return html;
+}
+
+// ===========================================================================
+// Peek link preview: host methods
+// ===========================================================================
+bool App::PeekOwnerRect(int tabId, RECT& out) const {
+    if (tabId <= 0) return false;
+    if (SplitOn()) {
+        for (const auto& g : panes_) {
+            if (g.tab == tabId) {
+                out = RECT{g.hole.l, g.hole.t, g.hole.r, g.hole.b};
+                return out.right > out.left && out.bottom > out.top;
+            }
+        }
+        return false;
+    }
+    if (tabId == active_id_) {
+        out = last_content_rc_;
+        return out.right > out.left && out.bottom > out.top;
+    }
+    return false;
+}
+
+HRESULT App::CreatePeekCardController() {
+    if (!env_ || !peek_hwnd_) return E_FAIL;
+    auto* cb = new ControllerCb(this, -15);
+    if (!peek_container_.empty()) {
+        // Same WebView2 profile as the owner tab's container (cookies, storage, cache).
+        HRESULT hr = E_FAIL;
+        ICoreWebView2Environment10* env10 = nullptr;
+        if (SUCCEEDED(env_->QueryInterface(wv_iid<ICoreWebView2Environment10>(), reinterpret_cast<void**>(&env10))) && env10) {
+            ICoreWebView2ControllerOptions* opts = nullptr;
+            if (SUCCEEDED(env10->CreateCoreWebView2ControllerOptions(&opts)) && opts) {
+                hr = opts->put_ProfileName(peek_container_.c_str());
+                if (SUCCEEDED(hr)) {
+                    ICoreWebView2ControllerOptions3* o3 = nullptr;
+                    if (SUCCEEDED(opts->QueryInterface(wv_iid<ICoreWebView2ControllerOptions3>(), reinterpret_cast<void**>(&o3))) && o3) {
+                        o3->put_DefaultBackgroundColor(ControllerBg(2));
+                        o3->Release();
+                    }
+                    hr = env10->CreateCoreWebView2ControllerWithOptions(peek_hwnd_, opts, cb);
+                }
+                opts->Release();
+            }
+            env10->Release();
+        }
+        cb->Release();
+        return SUCCEEDED(hr) ? hr : E_FAIL;
+    }
+    HRESULT hr = CreateControllerWithBg(env_, peek_hwnd_, nullptr, ControllerBg(2), cb);
+    cb->Release();
+    return hr;
+}
+
+void App::OpenPeek(int ownerTab, const std::wstring& url, int x, int y) {
+    (void)x;
+    (void)y;
+    if (shutting_down_ || !env_ || !hwnd_) return;
+    Tab* o = FindTab(ownerTab);
+    if (!o || !o->webview) return;
+    if (!IsHttpUrlText(url)) return;
+    // Same link, same owner, already showing: toggle closed.
+    if (peek_state_ == PeekOpen && peek_owner_tab_ == ownerTab && peek_url_ == url) {
+        ClosePeek(true);
+        return;
+    }
+    if (peek_state_ != PeekClosed) ClosePeek(false, false);
+    peek_owner_tab_ = ownerTab;
+    peek_url_ = url;
+    peek_container_ = o->container;
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_direct_nav_ = false;
+    peek_pending_nav_.clear();
+    last_peek_bar_json_.clear();
+    last_peek_theme_json_.clear();
+    peek_state_ = PeekLoading;
+    if (!PeekOwnerRect(peek_owner_tab_, peek_owner_rc_)) {
+        peek_owner_tab_ = 0;
+        peek_url_.clear();
+        peek_container_.clear();
+        peek_state_ = PeekClosed;
+        return;
+    }
+    peek_owner_rc_valid_ = true;
+    if (!peek_bar_created_ && env_ && hwnd_) {
+        // Peek bar above the card: its own small WebView (id -16) rendering ui::kPeekBarHtml.
+        peek_bar_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kPeekClass, L"",
+                                         WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                         0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (peek_bar_hwnd_) {
+            SetWindowLongPtrW(peek_bar_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            ApplyPopupRoundCorners(peek_bar_hwnd_);
+            peek_bar_created_ = true;
+            peek_bar_ready_ = false;
+            auto* bcb = new ControllerCb(this, -16);
+            HRESULT bhr = CreateControllerWithBg(env_, peek_bar_hwnd_, nullptr, ControllerBg(1), bcb);
+            bcb->Release();
+            if (FAILED(bhr)) {
+                DestroyWindow(peek_bar_hwnd_);
+                peek_bar_hwnd_ = nullptr;
+                peek_bar_created_ = false;
+            }
+        }
+    }
+    if (!peek_created_) {
+        peek_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kPeekClass, L"",
+                                     WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                     0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (!peek_hwnd_) {
+            peek_owner_tab_ = 0;
+            peek_url_.clear();
+            peek_container_.clear();
+            peek_owner_rc_valid_ = false;
+            peek_state_ = PeekClosed;
+            return;
+        }
+        SetWindowLongPtrW(peek_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        ApplyPopupRoundCorners(peek_hwnd_);
+        peek_dim_hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, kPeekClass, L"", WS_POPUP,
+                                         0, 0, 10, 10, hwnd_, nullptr, hinst_, nullptr);
+        if (peek_dim_hwnd_) {
+            SetWindowLongPtrW(peek_dim_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            SetLayeredWindowAttributes(peek_dim_hwnd_, 0, 110, LWA_ALPHA);
+        }
+        peek_created_ = true;
+        peek_ready_ = false;
+        peek_pending_nav_ = url;
+        HRESULT hr = CreatePeekCardController();
+        if (FAILED(hr)) {
+            peek_pending_nav_.clear();
+            ClosePeek(false);
+            if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
+            if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
+            peek_created_ = false;
+        }
+        return;
+    }
+    if (!peek_ready_) {
+        peek_pending_nav_ = url;
+        return;
+    }
+    PositionPeek();
+    ShowPeekWindows();
+    peek_webview_->Navigate(url.c_str());
+    PushPeekBarState();
+    PushPeekTheme();
+    if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    if (hwnd_) SetTimer(hwnd_, kTimerPeekReveal, 120, nullptr);
+}
+
+void App::ClosePeek(bool restoreFocus, bool unloadContent) {
+    if (peek_state_ == PeekClosed) return;
+    if (hwnd_) KillTimer(hwnd_, kTimerPeekReveal);
+    if (peek_hwnd_) ShowWindow(peek_hwnd_, SW_HIDE);
+    if (peek_bar_hwnd_) ShowWindow(peek_bar_hwnd_, SW_HIDE);
+    if (peek_dim_hwnd_) ShowWindow(peek_dim_hwnd_, SW_HIDE);
+    // Unload the hidden preview page so media/scripts stop. Skipped when a new link is about to
+    // replace the document right away: two Navigate calls in one tick would abort each other and
+    // the completion of the aborted about:blank navigation would be reported as a failed load.
+    if (unloadContent && peek_webview_) peek_webview_->Navigate(L"about:blank");
+    peek_state_ = PeekClosed;
+    peek_owner_tab_ = 0;
+    peek_url_.clear();
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_container_.clear();
+    peek_direct_nav_ = false;
+    peek_pending_nav_.clear();
+    peek_owner_rc_valid_ = false;
+    peek_has_geom_ = false;
+    last_peek_bar_json_.clear();
+    last_peek_theme_json_.clear();
+    ScheduleState();
+    if (restoreFocus && !shutting_down_) FocusActiveContent();
+}
+
+void App::PeekExpand() {
+    if (peek_state_ == PeekClosed || peek_url_.empty()) return;
+    std::wstring u = peek_url_;
+    std::wstring c = peek_container_;
+    ClosePeek(false);
+    NewTab(u, -1, c);
+    FocusActiveContent();
+}
+
+void App::PeekRetry() {
+    if (peek_state_ != PeekFailed || !peek_webview_ || !IsHttpUrlText(peek_url_)) return;
+    peek_state_ = PeekLoading;
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_direct_nav_ = false;
+    PushPeekBarState();
+    peek_webview_->Navigate(peek_url_.c_str());
+    ScheduleState();
+}
+
+void App::PeekNavigate(const std::wstring& url) {
+    if (peek_state_ == PeekClosed || !peek_webview_ || !IsHttpUrlText(url)) return;
+    peek_direct_nav_ = true;
+    peek_url_ = url;
+    peek_title_.clear();
+    peek_last_error_.clear();
+    peek_state_ = PeekLoading;
+    PushPeekBarState();
+    peek_webview_->Navigate(url.c_str());
+    ScheduleState();
+}
+
+void App::OnPeekController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) { c->Close(); c->Release(); } return; }
+    auto teardown = [this]() {
+        ClosePeek(false);
+        if (peek_controller_) { peek_controller_->Close(); peek_controller_->Release(); peek_controller_ = nullptr; }
+        if (peek_webview_) { peek_webview_->Release(); peek_webview_ = nullptr; }
+        if (peek_bar_controller_) { peek_bar_controller_->Close(); peek_bar_controller_->Release(); peek_bar_controller_ = nullptr; }
+        if (peek_bar_webview_) { peek_bar_webview_->Release(); peek_bar_webview_ = nullptr; }
+        if (peek_bar_hwnd_) { DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+        if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
+        if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
+        peek_created_ = false;
+        peek_ready_ = false;
+        peek_bar_created_ = false;
+        peek_bar_ready_ = false;
+        peek_pending_nav_.clear();
+    };
+    if (FAILED(hr) || !c || !peek_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        teardown();
+        return;
+    }
+    peek_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 2);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&peek_webview_)) || !peek_webview_) {
+        c->Close();
+        peek_controller_->Release();
+        peek_controller_ = nullptr;
+        c->Release();
+        teardown();
+        return;
+    }
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(peek_webview_->get_Settings(&st)) && st) {
+        st->put_IsStatusBarEnabled(FALSE);
+        st->put_IsBuiltInErrorPageEnabled(FALSE);   // own themed error card instead
+        st->put_IsZoomControlEnabled(TRUE);
+        st->put_AreDefaultContextMenusEnabled(TRUE);
+        st->put_AreDevToolsEnabled(TRUE);
+        st->Release();
+    }
+    { auto* h = new MessageCb(this, -15); peek_webview_->add_WebMessageReceived(h, &peek_tok_msg_); h->Release(); }
+    { auto* h = new AccelCb(this, -15); c->add_AcceleratorKeyPressed(h, &peek_tok_key_); h->Release(); }
+    { auto* h = new NavDoneCb(this, -15); peek_webview_->add_NavigationCompleted(h, &peek_tok_done_); h->Release(); }
+    { auto* h = new TitleCb(this, -15); peek_webview_->add_DocumentTitleChanged(h, &peek_tok_title_); h->Release(); }
+    { auto* h = new NewWinCb(this, -15); peek_webview_->add_NewWindowRequested(h, &peek_tok_newwin_); h->Release(); }
+    { auto* h = new WindowCloseCb(this, -15); peek_webview_->add_WindowCloseRequested(h, &peek_tok_close_); h->Release(); }
+    // Document-creation scripts: Peek link detector, page recolor engine, keyping signal.
+    { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kRecolorJs, h); h->Release(); }
+    { auto* h = new ScriptAddedCb(); peek_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
+    peek_ready_ = true;
+    // Document-creation scripts register asynchronously: navigating before the last one is in
+    // place would load the first preview page without the link detector (Alt+click inside the
+    // preview would do nothing on that first page). Wait for the registration callback, or go
+    // straight ahead when the modifier script is already registered from an earlier Peek.
+    if (!RefreshPeekPreviewModScript()) OnPeekCardScriptsReady();
+}
+
+void App::OnPeekCardScriptsReady() {
+    if (!peek_webview_) return;
+    if (peek_state_ != PeekClosed && !peek_pending_nav_.empty()) {
+        std::wstring nav = peek_pending_nav_;
+        peek_pending_nav_.clear();
+        PositionPeek();
+        peek_webview_->Navigate(nav.c_str());
+        PushPeekTheme();
+        PushPeekBarState();
+        if (hwnd_) SetTimer(hwnd_, kTimerPeekReveal, 120, nullptr);
+    }
+    // The preview is modal over the dimmed page: keyboard focus (Escape, Back) belongs to the card
+    // from the start, without activating another top-level window. Closing returns focus to the page.
+    if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+void App::OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c) {
+    if (shutting_down_) { if (c) c->Release(); return; }
+    if (FAILED(hr) || !c || !peek_bar_hwnd_) {
+        if (c) { c->Close(); c->Release(); }
+        if (peek_bar_hwnd_) { ClosePeek(false); DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+        peek_bar_created_ = false;
+        peek_bar_ready_ = false;
+        return;
+    }
+    peek_bar_controller_ = c;
+    c->AddRef();
+    SetPalControllerBg(c, 1);
+    ApplyControllerScale(c, hwnd_);
+    if (FAILED(c->get_CoreWebView2(&peek_bar_webview_)) || !peek_bar_webview_) {
+        c->Close();
+        peek_bar_controller_->Release();
+        peek_bar_controller_ = nullptr;
+        c->Release();
+        ClosePeek(false);
+        DestroyWindow(peek_bar_hwnd_);
+        peek_bar_hwnd_ = nullptr;
+        peek_bar_created_ = false;
+        return;
+    }
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(peek_bar_webview_->get_Settings(&st)) && st) {
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->Release();
+    }
+    LockShellZoom(c, peek_bar_webview_);
+    { auto* h = new MessageCb(this, -16); peek_bar_webview_->add_WebMessageReceived(h, &peek_tok_bar_msg_); h->Release(); }
+    { auto* h = new AccelCb(this, -16); c->add_AcceleratorKeyPressed(h, &peek_tok_bar_key_); h->Release(); }
+    { auto* h = new NavDoneCb(this, -16); peek_bar_webview_->add_NavigationCompleted(h, &peek_tok_bar_done_); h->Release(); }
+    peek_bar_ready_ = true;
+    PositionPeek();
+    PushPeekTheme();
+    PushPeekBarState();
+    if (!peek_bar_url_.empty()) peek_bar_webview_->Navigate(peek_bar_url_.c_str());
+}
+
+void App::OnPeekNavDone(ICoreWebView2NavigationCompletedEventArgs* args, ICoreWebView2* sender) {
+    if (!args || peek_state_ == PeekClosed) return;
+    std::wstring src_url;
+    if (sender) {
+        LPWSTR src = nullptr;
+        if (SUCCEEDED(sender->get_Source(&src)) && src) src_url = src;
+        FreeString(src);
+    }
+    // Completions for internal navigations (the about:blank error card from NavigateToString)
+    // never overwrite the state of the real preview navigation.
+    if (!IsHttpUrlText(src_url)) return;
+    BOOL ok = FALSE;
+    args->get_IsSuccess(&ok);
+    COREWEBVIEW2_WEB_ERROR_STATUS est = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+    args->get_WebErrorStatus(&est);
+    if (ok) {
+        peek_state_ = PeekOpen;
+        peek_direct_nav_ = false;
+        peek_last_error_.clear();
+        peek_url_ = src_url;
+        // Fresh document: push the page recolor theme (same contract as SyncPageRecolorTab).
+        if (peek_webview_ && settings_.recolor_pages && ThemeActive() && !IsRecolorException(peek_url_)) {
+            const lbtheme::Palette& p = theme_pal_;
+            auto hx = [](COLORREF cc) { return lb::Utf8ToWide(lbtheme::HexOf(cc)); };
+            std::wstring js = L"(function(){try{if(window.__lbRecolorSet)window.__lbRecolorSet(true,{surface:\"" + hx(p.surface) +
+                              L"\",text:\"" + hx(p.text) + L"\",link:\"" + hx(p.accent) + L"\",accent:\"" + hx(p.highlight) + L"\"});}catch(e){}})()";
+            peek_webview_->ExecuteScript(js.c_str(), nullptr);
+        }
+        peek_title_.clear();
+        LPWSTR title = nullptr;
+        if (sender && SUCCEEDED(sender->get_DocumentTitle(&title)) && title) {
+            peek_title_ = Trim(title);
+        }
+        FreeString(title);
+        PushPeekBarState();
+        if (peek_controller_) peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    } else {
+        peek_state_ = PeekFailed;
+        peek_direct_nav_ = false;
+        peek_title_.clear();
+        peek_last_error_ = PeekErrorText(est);
+        PushPeekBarState();
+        if (peek_webview_) {
+            std::wstring html = PeekErrorPage(CurrentPalette(), peek_url_, peek_last_error_);
+            peek_webview_->NavigateToString(html.c_str());
+        }
+    }
+    ScheduleState();
+}
+
+void App::OnPeekTitle(ICoreWebView2* sender) {
+    if (!sender) return;
+    if (peek_state_ != PeekOpen && peek_state_ != PeekLoading) return;
+    LPWSTR title = nullptr;
+    std::wstring ts;
+    if (SUCCEEDED(sender->get_DocumentTitle(&title)) && title) ts = Trim(title);
+    FreeString(title);
+    if (ts == peek_title_) return;
+    peek_title_ = ts;
+    PushPeekBarState();
+}
+
+void App::OnPeekMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"peekretry") { PeekRetry(); return; }
+    if (StartsWithI(msg, L"peekopen ")) {
+        size_t sp2 = msg.rfind(L' ');
+        size_t sp1 = (sp2 != std::wstring::npos && sp2 > 0) ? msg.rfind(L' ', sp2 - 1) : std::wstring::npos;
+        if (sp1 == std::wstring::npos || sp1 <= 9) return;
+        std::wstring url = Trim(msg.substr(9, sp1 - 9));
+        if (IsHttpUrlText(url)) PeekNavigate(url);
+    }
+}
+
+void App::OnPeekBarMessage(const std::wstring& raw) {
+    std::wstring msg = Trim(raw);
+    if (msg.empty()) return;
+    if (msg == L"peekclose") ClosePeek(true);
+    else if (msg == L"peekexpand") PeekExpand();
+}
+
+void App::PushPeekBarState() {
+    if (!peek_bar_webview_ || !peek_bar_ready_ || peek_state_ == PeekClosed) return;
+    const wchar_t* st = peek_state_ == PeekLoading ? L"loading" : (peek_state_ == PeekOpen ? L"open" : L"failed");
+    std::wstring j = L"{\"type\":\"bar\",\"url\":\"" + JsonEscape(peek_url_) + L"\",\"title\":\"" + JsonEscape(peek_title_) +
+                     L"\",\"state\":\"" + st + L"\"}";
+    if (j == last_peek_bar_json_) return;
+    last_peek_bar_json_ = j;
+    peek_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::PushPeekTheme() {
+    if (!peek_bar_webview_ || !peek_bar_ready_ || peek_state_ == PeekClosed) return;
+    std::wstring j = PeekThemeJson(CurrentPalette());
+    if (j == last_peek_theme_json_) return;
+    last_peek_theme_json_ = j;
+    peek_bar_webview_->PostWebMessageAsJson(j.c_str());
+}
+
+void App::PositionPeek() {
+    if (!hwnd_ || peek_state_ == PeekClosed || !peek_owner_rc_valid_ || !peek_ready_ || minimized_) return;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    int margin = MulDiv(28, dpi, 96);
+    int gap = MulDiv(8, dpi, 96);
+    int barH = MulDiv(40, dpi, 96);
+    int paneW = (int)(peek_owner_rc_.right - peek_owner_rc_.left);
+    int paneH = (int)(peek_owner_rc_.bottom - peek_owner_rc_.top);
+    if (paneW < 80 || paneH < 80) return;
+    int minW = MulDiv(320, dpi, 96), minH = MulDiv(220, dpi, 96);
+    int cardW = std::min(MulDiv(peek_w_css_, dpi, 96), std::max(minW, paneW - 2 * margin));
+    int cardH = std::min(MulDiv(peek_h_css_, dpi, 96), std::max(minH, paneH - 2 * margin - barH - gap));
+    if (cardW > paneW) cardW = paneW;
+    if (cardH > paneH) cardH = paneH;
+    int totalH = barH + gap + cardH;
+    RECT grp;
+    grp.left = peek_owner_rc_.left + (paneW - cardW) / 2;
+    grp.top = peek_owner_rc_.top + (paneH - totalH) / 2;
+    grp.right = grp.left + cardW;
+    grp.bottom = grp.top + totalH;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromRect(&peek_owner_rc_, MONITOR_DEFAULTTONEAREST);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        RECT wa = mi.rcWork;
+        int dx = 0, dy = 0;
+        if (grp.left < wa.left) dx = (int)(wa.left - grp.left);
+        else if (grp.right > wa.right) dx = (int)(wa.right - grp.right);
+        if (grp.top < wa.top) dy = (int)(wa.top - grp.top);
+        else if (grp.bottom > wa.bottom) dy = (int)(wa.bottom - grp.bottom);
+        if (dx || dy) OffsetRect(&grp, dx, dy);
+    }
+    RECT bar_rc{grp.left, grp.top, grp.right, grp.top + barH};
+    RECT card_rc{grp.left, grp.top + barH + gap, grp.right, grp.bottom};
+    RECT dim_rc = peek_owner_rc_;
+    if (peek_has_geom_ && EqualRect(&card_rc, &peek_last_card_rc_) && EqualRect(&bar_rc, &peek_last_bar_rc_) &&
+        EqualRect(&dim_rc, &peek_last_dim_rc_)) return;
+    if (peek_dim_hwnd_) {
+        SetWindowPos(peek_dim_hwnd_, HWND_TOP, dim_rc.left, dim_rc.top, dim_rc.right - dim_rc.left, dim_rc.bottom - dim_rc.top, SWP_NOACTIVATE);
+    }
+    if (peek_hwnd_) {
+        int cw = (int)(card_rc.right - card_rc.left), ch = (int)(card_rc.bottom - card_rc.top);
+        SetWindowPos(peek_hwnd_, HWND_TOP, card_rc.left, card_rc.top, cw, ch, SWP_NOACTIVATE);
+        int rad = MulDiv(14, dpi, 96);
+        HRGN rgn = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, rad, rad);
+        if (rgn && !SetWindowRgn(peek_hwnd_, rgn, FALSE)) DeleteObject(rgn);
+    }
+    if (peek_bar_hwnd_ && peek_bar_ready_) {
+        int bw = (int)(bar_rc.right - bar_rc.left), bh = (int)(bar_rc.bottom - bar_rc.top);
+        SetWindowPos(peek_bar_hwnd_, HWND_TOP, bar_rc.left, bar_rc.top, bw, bh, SWP_NOACTIVATE);
+        int brad = MulDiv(10, dpi, 96);
+        HRGN brgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, brad, brad);
+        if (brgn && !SetWindowRgn(peek_bar_hwnd_, brgn, FALSE)) DeleteObject(brgn);
+    }
+    if (peek_controller_) {
+        RECT b{0, 0, card_rc.right - card_rc.left, card_rc.bottom - card_rc.top};
+        peek_controller_->put_Bounds(b);
+    }
+    if (peek_bar_controller_ && peek_bar_ready_) {
+        RECT b{0, 0, bar_rc.right - bar_rc.left, bar_rc.bottom - bar_rc.top};
+        peek_bar_controller_->put_Bounds(b);
+    }
+    peek_last_card_rc_ = card_rc;
+    peek_last_bar_rc_ = bar_rc;
+    peek_last_dim_rc_ = dim_rc;
+    peek_has_geom_ = (peek_bar_ready_ && peek_bar_controller_ != nullptr && peek_bar_hwnd_ != nullptr);
+}
+
+void App::ShowPeekWindows() {
+    if (peek_state_ == PeekClosed) return;
+    if (peek_dim_hwnd_) ShowWindow(peek_dim_hwnd_, SW_SHOWNOACTIVATE);
+    if (peek_hwnd_ && peek_ready_) ShowWindow(peek_hwnd_, SW_SHOWNOACTIVATE);
+    if (peek_bar_hwnd_ && peek_bar_ready_) ShowWindow(peek_bar_hwnd_, SW_SHOWNOACTIVATE);
+    // Re-assert stacking: dim below card, bar above card.
+    if (peek_dim_hwnd_) SetWindowPos(peek_dim_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (peek_hwnd_) SetWindowPos(peek_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (peek_bar_hwnd_ && peek_bar_ready_) SetWindowPos(peek_bar_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (peek_controller_) peek_controller_->put_IsVisible(TRUE);
+}
+
+void App::RefreshPeekModScript(Tab* t) {
+    if (!t || !t->webview) return;
+    std::wstring js = PeekModScriptJs(PeekModValue(settings_.peek_mod));
+    if (t->peek_mod_script_js == js) return;
+    t->peek_mod_script_js = js;
+    if (!t->t_peekmod.empty()) {
+        t->webview->RemoveScriptToExecuteOnDocumentCreated(t->t_peekmod.c_str());
+        t->t_peekmod.clear();
+    }
+    auto* cb = new PeekModScriptCb(this, t->id, js);
+    t->webview->AddScriptToExecuteOnDocumentCreated(js.c_str(), cb);
+    cb->Release();
+}
+
+bool App::RefreshPeekPreviewModScript() {
+    if (!peek_webview_) return false;
+    std::wstring js = PeekModScriptJs(PeekModValue(settings_.peek_mod));
+    if (peek_mod_script_js_ == js) return false;
+    peek_mod_script_js_ = js;
+    if (!peek_mod_token_.empty()) {
+        peek_webview_->RemoveScriptToExecuteOnDocumentCreated(peek_mod_token_.c_str());
+        peek_mod_token_.clear();
+    }
+    auto* cb = new PeekModScriptCb(this, -15, js);
+    peek_webview_->AddScriptToExecuteOnDocumentCreated(js.c_str(), cb);
+    cb->Release();
+    return true;
+}
+
+void App::OnPeekModScriptAdded(int tab_id, const std::wstring& js, LPCWSTR id) {
+    if (!id) return;
+    if (tab_id == -15) {
+        if (peek_webview_ && peek_mod_script_js_ == js) { peek_mod_token_ = id; OnPeekCardScriptsReady(); }
+        else if (peek_webview_) peek_webview_->RemoveScriptToExecuteOnDocumentCreated(id);
+        return;
+    }
+    Tab* t = FindTab(tab_id);
+    if (!t) return;
+    if (t->webview && t->peek_mod_script_js == js) t->t_peekmod = id;
+    else if (t->webview) t->webview->RemoveScriptToExecuteOnDocumentCreated(id);
+}
+
+void App::SyncPeekMod() {
+    std::wstring mod = PeekModValue(settings_.peek_mod);
+    for (auto& tp : tabs_) {
+        Tab* t = tp.get();
+        if (!t->webview) continue;
+        if (t->peek_mod_applied == mod) continue;
+        t->peek_mod_applied = mod;
+        RefreshPeekModScript(t);
+        t->webview->ExecuteScript(PeekModApplyJs(mod).c_str(), nullptr);
+    }
+    if (peek_webview_) {
+        RefreshPeekPreviewModScript();
+        peek_webview_->ExecuteScript(PeekModApplyJs(mod).c_str(), nullptr);
+    }
+}
+
 void App::FocusFind() {
     Tab* t = ActiveTab();
     if (!t || !t->webview || t->is_newtab) return;
@@ -20658,6 +21430,8 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
+    // Peek modifier prelude (window.__lbPeekMod) for this tab's detector.
+    RefreshPeekModScript(t);
     // Page recolor engine: driven by the host through window.__lbRecolorSet(...).
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kRecolorJs, h); h->Release(); }
     { auto* h = new AccelCb(this, id); c->add_AcceleratorKeyPressed(h, &t->t_key); h->Release(); }
@@ -20795,6 +21569,7 @@ void App::ReorderTab(int id, int before_id) {
 }
 
 void App::CloseTab(int id, bool remember) {
+    if (peek_state_ != PeekClosed && peek_owner_tab_ == id) ClosePeek(false);
     if (side_mask_active_) EndSideMask(false);
     HideShieldsPanel();
     size_t idx = tabs_.size();
@@ -21231,6 +22006,9 @@ void App::Layout() {
         if (tid == active_id_) { out = cr; return true; }
         return false;
     };
+    // Peek link preview: capture the owner pane's page rect (split pane hole, or the page area
+    // when the owner is the active tab and no split is on). PositionPeek only repositions windows.
+    peek_owner_rc_valid_ = PeekOwnerRect(peek_owner_tab_, peek_owner_rc_);
     for (auto& t : tabs_) {
         if (!t->controller) continue;
         RECT target_rc{};
@@ -21291,6 +22069,13 @@ void App::Layout() {
         Tab* at = ActiveTab();
         if (at && at->controller && at->visible && !overlay_open_) {
             at->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+    if (peek_state_ != PeekClosed) {
+        if (!peek_owner_rc_valid_) {
+            ClosePeek(false);
+        } else if (peek_ready_ && !minimized_) {
+            PositionPeek();
         }
     }
 }
@@ -21432,6 +22217,7 @@ void App::SetMinimizedState(bool min) {
     if (minimized_ == min) return;
     minimized_ = min;
     if (min) {
+        ClosePeek(false);
         HidePermPrompt();
         HideMenu();
         if (ui_controller_ && last_ui_vis_) { ui_controller_->put_IsVisible(FALSE); last_ui_vis_ = false; }
@@ -21587,6 +22373,9 @@ std::wstring App::BuildStateJson() {
                      L",\"splitReflowed\":" + std::wstring(split_reflowed_ ? L"true" : L"false") +
                      L",\"panes\":" + PanesJson() +
                      L",\"dividers\":" + DividersJson() +
+                     L",\"peekOpen\":" + std::wstring(peek_state_ != PeekClosed ? L"true" : L"false") +
+                     L",\"peekPane\":" + std::to_wstring(peek_owner_tab_) +
+                     L",\"peekState\":\"" + (peek_state_ == PeekLoading ? L"loading" : (peek_state_ == PeekOpen ? L"open" : (peek_state_ == PeekFailed ? L"failed" : L"closed"))) + L"\"" +
                      L",\"groups\":" + GroupsJson() +
                      L",\"settings\":" + SettingsJson() + L",\"cloud\":" + CloudJson() + L",\"bookmarks\":[";
     for (size_t i = 0; i < bookmarks_.size(); ++i) {
@@ -21859,6 +22648,15 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         }
         return;
     }
+    if (id == -15) { OnPeekNavDone(args, sender); return; }
+    if (id == -16) {
+        // The Peek bar page just (re)loaded: its message listener is ready only now.
+        last_peek_bar_json_.clear();
+        last_peek_theme_json_.clear();
+        PushPeekTheme();
+        PushPeekBarState();
+        return;
+    }
     Tab* t = FindTab(id);
     if (!t || !args) return;
     BOOL ok = FALSE;
@@ -21918,6 +22716,8 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
         // A fresh document starts unrecolored: let the page recolor engine apply the current theme.
         t->recolor_applied.clear();
         SyncPageRecolorTab(t);
+        t->peek_mod_applied.clear();
+        SyncPeekMod();
         if (t->muted || IsSiteMuted(t->url)) {
             t->muted = true;
             sender->ExecuteScript(L"document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;});", nullptr);
@@ -21968,6 +22768,7 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
 }
 
 void App::OnTitle(int id, ICoreWebView2* sender) {
+    if (id == -15) { OnPeekTitle(sender); return; }
     Tab* t = FindTab(id);
     if (!t || !sender) return;
     if (t->is_newtab) { t->title = L"New Tab"; ScheduleState(); return; }
@@ -22053,6 +22854,11 @@ void App::OnNewWindow(int id, ICoreWebView2NewWindowRequestedEventArgs* args) {
     // Permission dialog backup answer channel: the overlay's window.open(lbperm.invalid) is answered
     // here and dropped (Handled is already set, no window is created).
     if (TryPermAnswerUrl(id, url)) return;
+    if (id == -15) {
+        // Links clicked inside the Peek preview navigate the preview in place (unless http(s)).
+        if (IsHttpUrlText(url)) PeekNavigate(url);
+        return;
+    }
     if (id == -4) HideExtPopup();
     if (url.empty() || StartsWithI(url, L"about:")) return;
     // Per-site settings: "Pop-ups and redirects" blocked for the opener's host.
@@ -22456,6 +23262,8 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     else if (id == -10) OnPermMessage(msg);
     else if (id == -11) OnCloseConfirmMessage(msg);
     else if (id == -12) OnRestoreMessage(msg);
+    else if (id == -15) OnPeekMessage(msg);
+    else if (id == -16) OnPeekBarMessage(msg);
     else OnTabMessage(id, msg);
 }
 
@@ -23318,6 +24126,23 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     if (!t || msg.empty()) return;
     // --- Key-pressed signal from the injected keyping script (never says which key) ---
     if (msg == L"keyping") { OnKeyPing(); return; }
+    // --- Peek link preview (lbi::kPeekJs): "peekopen <url> <x> <y>" ---
+    // Must run before the internal-page gate below: regular pages are the ones that send it.
+    if (StartsWithI(msg, L"peekopen ")) {
+        // Parse from the end (last token = y, second-last = x, the rest = url).
+        size_t sp2 = msg.rfind(L' ');
+        size_t sp1 = (sp2 != std::wstring::npos && sp2 > 0) ? msg.rfind(L' ', sp2 - 1) : std::wstring::npos;
+        if (sp1 == std::wstring::npos || sp1 <= 9) return;
+        std::wstring purl = Trim(msg.substr(9, sp1 - 9));
+        if (!IsHttpUrlText(purl)) return;
+        ULONGLONG now = GetTickCount64();
+        if (peek_last_open_tick_ != 0 && now - peek_last_open_tick_ < 250) return;
+        peek_last_open_tick_ = now;
+        int px = _wtoi(msg.substr(sp1 + 1, sp2 - sp1 - 1).c_str());
+        int py = _wtoi(msg.substr(sp2 + 1).c_str());
+        OpenPeek(t->id, purl, px, py);
+        return;
+    }
     // --- Permission dialog overlay answer: lbperm|<token>|<decision>|<camera idx>|<mic idx> ---
     // Only the token generated by the host for the dialog currently shown on this tab is accepted.
     if (StartsWithI(msg, L"lbperm|")) {
@@ -23817,6 +24642,21 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
         if (vk == VK_ESCAPE) { HideExtPopup(); args->put_Handled(TRUE); }
         return;
     }
+    if (id == -15 || id == -16) {
+        // Peek card (-15) and bar (-16): Escape closes the preview; Back (Alt+Left / mouse back /
+        // browser back key) navigates inside the preview, or closes it when there is no history.
+        if (vk == VK_ESCAPE) {
+            ClosePeek(true);
+            args->put_Handled(TRUE);
+        } else if (id == -15 && (vk == VK_BROWSER_BACK || ((GetKeyState(VK_MENU) & 0x8000) != 0 && vk == VK_LEFT))) {
+            BOOL can = FALSE;
+            if (peek_webview_) peek_webview_->get_CanGoBack(&can);
+            if (can && peek_webview_) peek_webview_->GoBack();
+            else if (!peek_direct_nav_) ClosePeek(true);
+            args->put_Handled(TRUE);
+        }
+        return;
+    }
     // Any accelerator that opens a popup anchors it at the default spot (not at a stale sidebar button).
     vert_anchor_x_ = -1;
     vert_anchor_y_ = -1;
@@ -23826,6 +24666,12 @@ void App::OnAccel(int id, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    // Escape in the page while a Peek preview is open closes the preview first.
+    if (id > 0 && peek_state_ != PeekClosed && vk == VK_ESCAPE) {
+        ClosePeek(true);
+        args->put_Handled(TRUE);
+        return;
+    }
     bool handled = true;
     // 1) Rebindable actions (Settings > System > Keyboard shortcuts): user overrides first, then
     //    the defaults. The chrome page uses the same table for keys pressed while it has focus.
@@ -23944,6 +24790,7 @@ void App::Shutdown() {
         KillTimer(hwnd_, kTimerCloud);
         cloud_timer_armed_ = false;
         KillTimer(hwnd_, kTimerMusic);
+        KillTimer(hwnd_, kTimerPeekReveal);
         KillTimer(hwnd_, 2);
     }
     if (toast_hwnd_) { DestroyWindow(toast_hwnd_); toast_hwnd_ = nullptr; }
@@ -23955,6 +24802,20 @@ void App::Shutdown() {
     if (extview_webview_) { extview_webview_->Release(); extview_webview_ = nullptr; }
     if (extview_controller_) { extview_controller_->Release(); extview_controller_ = nullptr; }
     if (extview_hwnd_) { DestroyWindow(extview_hwnd_); extview_hwnd_ = nullptr; }
+    ClosePeek(false);
+    if (peek_bar_controller_) { peek_bar_controller_->Close(); }
+    if (peek_bar_webview_) { peek_bar_webview_->Release(); peek_bar_webview_ = nullptr; }
+    if (peek_bar_controller_) { peek_bar_controller_->Release(); peek_bar_controller_ = nullptr; }
+    if (peek_controller_) { peek_controller_->Close(); }
+    if (peek_webview_) { peek_webview_->Release(); peek_webview_ = nullptr; }
+    if (peek_controller_) { peek_controller_->Release(); peek_controller_ = nullptr; }
+    if (peek_bar_hwnd_) { DestroyWindow(peek_bar_hwnd_); peek_bar_hwnd_ = nullptr; }
+    if (peek_dim_hwnd_) { DestroyWindow(peek_dim_hwnd_); peek_dim_hwnd_ = nullptr; }
+    if (peek_hwnd_) { DestroyWindow(peek_hwnd_); peek_hwnd_ = nullptr; }
+    peek_created_ = false;
+    peek_ready_ = false;
+    peek_bar_created_ = false;
+    peek_bar_ready_ = false;
     if (sidebar_controller_) { sidebar_controller_->Close(); }
     if (sidebar_webview_) { sidebar_webview_->Release(); sidebar_webview_ = nullptr; }
     if (sidebar_controller_) { sidebar_controller_->Release(); sidebar_controller_ = nullptr; }
@@ -24269,6 +25130,48 @@ LRESULT CALLBACK PermWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Peek link preview popups: card, bar and the pane-sized dim overlay. All use kPeekClass; the role
+// is told apart by comparing hwnd against the App's peek window handles. Never uses kMenuClass
+// (MenuWndProc would hide it as a stray menu popup).
+LRESULT CALLBACK PeekWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            // The dim overlay is a layered black sheet: paint it explicitly (no erase background).
+            if (app && hwnd == app->peek_dim_hwnd_) {
+                PAINTSTRUCT ps{};
+                HDC dc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                HBRUSH br = CreateSolidBrush(RGB(0, 0, 0));
+                if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (app) app->ClosePeek(true);
+            return 0;
+        case WM_DPICHANGED:
+            if (app && app->peek_state_ != App::PeekClosed) app->PositionPeek();
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+            // Clicking the dimmed page area closes the preview and swallows the click.
+            if (app && hwnd == app->peek_dim_hwnd_) {
+                app->ClosePeek(true);
+                return 0;
+            }
+            break;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 // Invisible child over the page area while a permission prompt is open: swallows mouse input so the
 // page under the dialog cannot be clicked or scrolled. It never covers the top bar or vertical sidebar.
 LRESULT CALLBACK PermBlockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -24440,6 +25343,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (r) SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             app->ApplyDpiScaleAll();
             app->Layout();
+            if (app->peek_state_ != App::PeekClosed) app->PositionPeek();
             if (app->panel_visible_) app->PositionShieldsPanel();
             return 0;
         }
@@ -24500,6 +25404,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->wctl_hwnd_) app->PositionWinCtlPopup();
             if (app->toast_hwnd_ && app->toast_visible_) app->PositionToastPopup();
             if (app->perm_hwnd_ && IsWindowVisible(app->perm_hwnd_)) app->PositionPermPrompt();
+            if (app->peek_state_ != App::PeekClosed) app->PositionPeek();
             return 0;
         case WM_SHOWWINDOW:
             if (!wp) {
@@ -24654,6 +25559,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kTimerPeekReveal) {
+                KillTimer(hwnd, kTimerPeekReveal);
+                if (app && app->peek_state_ != App::PeekClosed && app->peek_ready_) {
+                    app->PositionPeek();
+                    app->ShowPeekWindows();
+                    if (app->peek_controller_) app->peek_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+                return 0;
+            }
             if (wp == kTimerReveal) {
                 // Fallback: never leave the window invisible if the UI paint message was lost.
                 KillTimer(hwnd, kTimerReveal);
@@ -25103,6 +26017,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show_cmd) {
     rswc.hbrBackground = CreateSolidBrush(RGB(32, 32, 36));
     rswc.lpszClassName = kRestoreClass;
     RegisterClassExW(&rswc);
+    WNDCLASSEXW pkwc{};
+    pkwc.cbSize = sizeof(pkwc);
+    pkwc.style = CS_HREDRAW | CS_VREDRAW;
+    pkwc.lpfnWndProc = PeekWndProc;
+    pkwc.hInstance = hInst;
+    pkwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    pkwc.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
+    pkwc.lpszClassName = kPeekClass;
+    RegisterClassExW(&pkwc);
     HDC screen = GetDC(nullptr);
     int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
     if (screen) ReleaseDC(nullptr, screen);

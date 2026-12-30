@@ -3493,6 +3493,7 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
           <button class="srow click" type="button" data-sact="capsettings"><div class="lbl"><div class="t">Caption preferences</div><div class="d">Caption size and style for Live Caption</div></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
           <div class="srow"><div class="lbl"><div class="t">Interface density</div></div><select class="sel" data-sel="density"><option value="default">Default</option><option value="compact">Compact</option></select></div>
           <div class="srow"><div class="lbl"><div class="t">Swipe between pages</div><div class="d">Navigate back and forward with a swipe gesture</div></div><button class="sw" data-bool="swipe_nav"></button></div>
+          <div class="srow"><div class="lbl"><div class="t">Peek link preview</div><div class="d">Hold this key and click a link to preview it</div></div><select class="sel" data-sel="peek_mod"><option value="alt">Alt</option><option value="ctrl">Ctrl</option><option value="shift">Shift</option></select></div>
           <div class="srow"><div class="lbl"><div class="t">Background action confirmation toasts</div><div class="d">Show a floating notice for downloads, copied links and shield changes</div></div><button class="sw" data-bool="show_toasts"></button></div>
         </div>
       </section>
