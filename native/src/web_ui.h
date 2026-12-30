@@ -534,10 +534,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -1964,10 +1966,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -3810,10 +3814,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -6143,10 +6149,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -6999,10 +7007,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -7863,10 +7873,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
@@ -9266,10 +9278,12 @@ function lbResolveAppearance(settings,incognito,sysLight){
   if(s.tp_on&&wall.on){var po=lbPaletteAppearance(s,incognito,sysLight,p);if(po)return po;}
   var c1=lbParseColor(s[p+'_c1'])||lbParseColor(d.bg);
   var acRaw=lbParseColor(s[p+'_accent'])||lbParseColor(d.ac);
-  // Older builds saved the warm Cosmos default (#120D0A / #FFB694) into settings; fold that pair
-  // into the current dark-grey default so turning the wallpaper off returns to the default theme
-  // instead of leaving the old brown/coral palette behind.
-  if(lbHex(c1)==='#120D0A'&&lbHex(acRaw)==='#FFB694'){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
+  // Older builds saved their built-in default colour pairs into settings (warm Cosmos #120D0A/#FFB694,
+  // the old lab default midnight navy #0B1020/#7DB7FF, the old incognito violet #0D0B18/#B7A6FF); fold
+  // those exact pairs into the current dark-grey default so with no wallpaper the browser shows the
+  // dark-grey theme instead of keeping the old colours.
+  var hc1=lbHex(c1),hac=lbHex(acRaw);
+  if((hc1==='#120D0A'&&hac==='#FFB694')||(hc1==='#0B1020'&&hac==='#7DB7FF')||(hc1==='#0D0B18'&&hac==='#B7A6FF')){c1=lbParseColor('#202020');acRaw=lbParseColor('#7DB7FF');}
   var anim=s[p+'_anim']==='fast'?'fast':'smooth';
   var dark=true;
   var WHITE={r:255,g:255,b:255},BLACK={r:0,g:0,b:0};
