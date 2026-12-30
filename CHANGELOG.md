@@ -8,6 +8,8 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [v1.0.17](#v1017--2026-12-30) | 2026-12-30 | Split View, Peek link previews, Command Bar, Little Blake, wallpaper themes, keyboard sounds and a solid dark-grey default look |
+| [v1.0.16](#v1016--2026-12-28) | 2026-12-28 | Guest session wipe, crash-safe cloud sync on close, settings gear icon |
 | [v1.0.15](#v1015--2026-12-26) | 2026-12-26 | Downloads settle at 100% and audio keeps playing through hibernation |
 | [v1.0.14](#v1014--2026-12-26) | 2026-12-26 | Redesigned glass UI, chrome motion, Shields crash and protected-media fixes |
 | [v1.0.13](#v1013--2026-12-26) | 2026-12-26 | UI motion plan: timing budget, tokens and which surfaces animate |
@@ -20,6 +22,55 @@ All notable changes to **Blake** are recorded here. Versions follow [Semantic Ve
 | [v1.0.6](#v106--2026-12-26) | 2026-12-26 | Automated CI builds and releases on every push |
 | [v1.0.5](#v105--2026-12-25) | 2026-12-25 | Version reporting fix and installer hardening |
 | [v1.0.0 – v1.0.4](#v100--v104--2026-12-25) | 2026-12-25 | First public releases |
+
+---
+
+## [v1.0.17] - 2026-12-30
+
+### Added
+- **Split View.** The tab area can be split into up to four live panes (rows and columns) with draggable divider handles. Each pane shows its own tab, pane sizes keep a usable minimum, and the grid reflows cleanly when columns or rows become too small.
+- **Peek link previews.** Alt+click (modifier selectable: Alt, Ctrl or Shift) on a link opens a preview card over the current page, with the page dimmed and blurred behind it. The Peek bar shows the page title and address with Back, Forward, Open in new tab and Close; failed loads show an error card with Retry. A fresh preview starts with Back and Forward disabled, and Back/Forward only walk pages visited inside that preview, so they never land on a blank page. Peek can be turned off in Settings.
+- **Command Bar (Ctrl+K).** A popup command palette to jump to tabs, pages and browser actions, with ranked results and recently used commands first.
+- **Little Blake.** A small floating link window with a drag handle and queue badge for collecting links while you browse.
+- **Keyboard sounds and background music.** Typewriter-style key clicks are on by default (volume and an optional custom sound file in Settings › Appearance › Sound), and background music can play from your own tracks with volume and loop controls.
+- **Wallpaper-derived theme, page recoloring and see-through.** With Theme on, Blake builds its colours from the wallpaper's dominant colours. Page recoloring can match web pages to the theme (with per-site exceptions), and see-through mode makes the window translucent with an adjustable opacity.
+- **Global shortcuts.** Rebindable shortcuts now also work while Blake is in the background or minimized; plain typing keys are never registered as global hotkeys.
+
+### Changed
+- **Clean solid look.** Gradients and the frosted/clear glass modes were removed: the toolbar, menus, Settings, sidebar and panels sit on solid surfaces over a solid background colour or your picture wallpaper. The default look for both normal and incognito windows is now the dark-grey theme: background `#202020` with accent `#7DB7FF`. Custom background and accent colours, light/dark/system themes, wallpapers and slideshows remain.
+- **Default dark-grey theme returns whenever no wallpaper is showing.** The wallpaper-derived palette only applies while a picture or slideshow is actually on screen; with no picture chosen, the picture removed, an empty slideshow, or Background set to None, the browser uses the dark-grey default.
+- **Old saved default colour pairs migrate to the dark-grey default.** Profiles that saved the old warm Cosmos default (`#120D0A`/`#FFB694`), the old midnight-navy default (`#0B1020`/`#7DB7FF`) or the old incognito violet default (`#0D0B18`/`#B7A6FF`) are folded into `#202020`/`#7DB7FF` on load and in every palette resolver, so existing profiles no longer keep a blue/navy theme with no wallpaper. Intentionally chosen custom colours are untouched.
+- **Wallpapers.** Slideshows play the chosen album; picture mode holds one picture and adding a new one replaces the old file; switching from None to Picture/Slideshow starts with an empty library; removing the last picture or switching to None returns to the default theme.
+- **Settings.** The search box stays visible and adapts to the dock; the Settings dock is rounded with an accent-tinted search shadow; retired glass keys in old settings files are accepted and ignored.
+- **Vertical sidebar.** The hover-revealed sidebar no longer shows a blank opaque panel after drop-back; it waits for the fresh page before revealing.
+- **Internal Blake surfaces keep their own zoom.** Page zoom no longer scales the browser chrome, menus, panels, Peek bar or Command Bar.
+
+### Fixed
+- **Keyboard shortcuts and typing work right after minimizing and restoring the window.** Focus is handed back to the page (or the open preview) once the window is restored, with retries for slow restores.
+- **Peek bar buttons.** Back, Forward, Open in new tab and Close all work from the Peek bar, and the bar follows the preview's current page.
+- **Theme resets when a wallpaper is removed.** Removing the picture, choosing None or leaving an empty slideshow returns chrome and Settings to the dark-grey default instead of keeping the old palette.
+- **Shields panel follows the app theme colours** when the Shields engine is loaded.
+- **Typewriter key sound** is synthesised in-app, so the default clicks need no audio file on disk.
+
+### Under the hood
+- New modules: `audio_engine` (typewriter SFX and music playback), `theme_palette` (wallpaper colour extraction), `split_layout` (split tree and geometry), plus `peek_ui`/`peek_script`, `cmdbar_ui`, `little_ui`/`little_reg` and `recolor_script`.
+- `LB_APPEARANCE_DEFAULTS` is `#202020`/`#7DB7FF` for both profiles; `UiMigrateLegacyDefaultPair` and its JavaScript twin migrate the old built-in default pairs in the settings loader, file reload, palette resolvers and on first start.
+- Peek uses `Page.resetNavigationHistory` after the first page of a fresh preview loads; Back/Forward stay disabled until it completes.
+- Workspace overlays (`ws.<id>.*`), incognito (`inc_*`) and normal profiles keep their existing isolation and cloud-sync rules; no new synced keys are needed for the theme fixes.
+
+Full notes: [v1.0.17 release notes](docs/release-notes/v1.0.17.md)
+
+---
+
+## [v1.0.16] - 2026-12-28
+
+### Changed
+- **Guest sessions erase their data.** When the last Blake window running in Guest state closes (normally, via crash or force-kill), the guest session data stored by the browser is wiped.
+- **Instant close with crash-safe cloud sync.** Closing a window no longer waits for uploads: a small supervisor collects the final state from disk after the window process ends and completes the pending cloud sync, even if the window crashed or was killed. Local data is written atomically on every change.
+- **Popup ownership fixes.** Popups and the hover sidebar stay with the window that owns them and collapse cleanly during page switches.
+- **New settings gear icon.**
+
+Full notes: [v1.0.16 release notes](docs/release-notes/v1.0.16.md)
 
 ---
 
