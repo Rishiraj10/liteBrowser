@@ -15017,6 +15017,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         int n = std::max(0, std::min(100, _wtoi(v.c_str())));
         settings_.bg_music_volume = n;
         music_.SetVolume(n);
+        PushMusicState(true);   // keep the Music controller's slider and mute button in sync
     } else if (k == L"bg_music_tracks") {
         std::wstring cleaned = CleanLineText(raw);
         settings_.bg_music_tracks = (cleaned == L"-") ? L"" : cleaned;
@@ -20315,7 +20316,16 @@ void App::StartMusicTrack_(int idx, bool userAction) {
     if (t.online) {
         const std::wstring cache = MusicCachePath(t.videoId);
         const DWORD attrs = GetFileAttributesW(cache.c_str());
+        bool cachedOk = false;
         if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            if (GetFileAttributesExW(cache.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeHigh == 0 && fad.nFileSizeLow >= 65536) {
+                cachedOk = true;
+            } else {
+                DeleteFileW(cache.c_str());   // empty or cut-off file from an interrupted fetch: fetch again
+            }
+        }
+        if (cachedOk) {
             TouchMusicCache_(t.videoId);
             PlayMusicFile_(cache, idx, false);
         } else {
@@ -20331,6 +20341,7 @@ bool App::PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay) {
     music_loading_ = false;
     if (!music_.Play(path, false, settings_.bg_music_volume)) {
         const std::wstring err = music_.LastError();
+        if (path.find(L"\\music_cache\\") != std::wstring::npos) DeleteFileW(path.c_str());   // drop a bad cached file so it is fetched again next time
         LogAudio("background music: cannot play " + lb::WideToUtf8(path) + ": " + lb::WideToUtf8(err));
         OnMusicTrackFailed_(L"\"" + FileNamePart(path) + L"\" could not be played. " + err);
         return false;
