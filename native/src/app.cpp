@@ -20050,7 +20050,10 @@ std::vector<std::wstring> App::MusicTracks() const {
     while (pos <= settings_.bg_music_tracks.size()) {
         size_t bar = settings_.bg_music_tracks.find(L'|', pos);
         std::wstring item = Trim(settings_.bg_music_tracks.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos));
-        if (!item.empty()) out.push_back(item);
+        if (!item.empty()) {
+            const DWORD at = GetFileAttributesW(item.c_str());
+            if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) out.push_back(item);
+        }
         if (bar == std::wstring::npos) break;
         pos = bar + 1;
     }
@@ -20198,6 +20201,7 @@ std::vector<App::MusicTrackView> App::MusicQueue() const {
         t.title = FileNamePart(path);
         q.push_back(std::move(t));
     }
+    return q;   // online playlists removed: the queue lists local files only
     size_t pos = 0;
     while (pos <= settings_.bg_music_yt.size()) {
         size_t bar = settings_.bg_music_yt.find(L'|', pos);

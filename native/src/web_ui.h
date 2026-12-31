@@ -3247,7 +3247,7 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
               <div class="mp-info">
                 <div class="mp-kicker" id="mpKicker">Nothing playing</div>
                 <div class="mp-title" id="mpTitle">Your music queue is empty</div>
-                <div class="mp-sub" id="mpSub">Add local music files or paste a YouTube Music playlist link below.</div>
+                <div class="mp-sub" id="mpSub">Add local music files below.</div>
                 <div class="mp-status" id="mpStatus"></div>
               </div>
             </div>
@@ -3279,8 +3279,8 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
           <div class="mp-queue" id="mpQueue"></div>
         </div>
 
-        <div class="sec-h">YouTube Music playlist</div>
-        <div class="card">
+        <div class="sec-h" style="display:none">YouTube Music playlist</div>
+        <div class="card" style="display:none">
           <div class="srow"><div class="lbl"><div class="t">Playlist link</div><div class="d">Paste a playlist link from music.youtube.com (or youtube.com). Its tracks are listed in the Queue above after any local files: click any song there to play it. Audio is saved in this profile on this PC. Nothing is uploaded or synced.</div></div></div>
           <div class="mp-plrow"><input class="inp" id="mpPlUrl" type="text" placeholder="https://music.youtube.com/playlist?list=..." spellcheck="false" autocomplete="off"><button class="btn primary" id="mpPlLoad" type="button">Load playlist</button></div>
           <div class="mp-plmsg" id="mpPlMsg">No playlist loaded yet.</div>
@@ -5804,9 +5804,9 @@ function renderMusicController(){
   var idx=+ms.index||0;if(idx<0||idx>=tracks.length)idx=0;
   var curT=tracks[idx]||null;
   root.classList.toggle('playing',st==='playing');
-  var k='Nothing playing',t='Your music queue is empty',sb='Add local music files or paste a YouTube Music playlist link below.',err='';
+  var k='Nothing playing',t='Your music queue is empty',sb='Add local music files below.',err='';
   if(st==='off'){k='Music is off';t='Background music is turned off';sb='Turn on Background music above, then press play.';}
-  else if(st==='empty'){k='Queue empty';t='Your music queue is empty';sb='Add local music files or paste a YouTube Music playlist link below.';}
+  else if(st==='empty'){k='Queue empty';t='Your music queue is empty';sb='Add local music files below.';}
   else if(curT){
     if(curT.online){
       var art=curT.artist||'YouTube Music';
@@ -5852,7 +5852,7 @@ function renderMusicController(){
   if(qEl){
     qEl.textContent='';
     g('mqCount').textContent=tracks.length+(tracks.length===1?' track':' tracks');
-    if(!tracks.length){var em=document.createElement('div');em.className='mus-empty';em.style.padding='4px 8px 6px';em.textContent='No tracks yet. Add local music or load a YouTube Music playlist.';qEl.appendChild(em);}
+    if(!tracks.length){var em=document.createElement('div');em.className='mus-empty';em.style.padding='4px 8px 6px';em.textContent='No tracks yet. Add local music files to get started.';qEl.appendChild(em);}
     tracks.forEach(function(tr,i){
       var row=document.createElement('div');row.className='mq-row'+(i===idx?' on':'');row.setAttribute('role','button');row.tabIndex=0;
       var num=document.createElement('span');num.className='mq-num';num.textContent=(i===idx&&(st==='playing'||st==='loading'))?'\u266A':String(i+1);row.appendChild(num);

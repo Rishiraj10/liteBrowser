@@ -1528,7 +1528,7 @@ bool IsSyncedSettingKey(const std::string& key) {
     if (k == "key_sounds_custom") return false;      // local file path
     // Background music (local tracks and music downloaded for online playlists) is local-only:
     // it never leaves this machine and is never overwritten by Blake Cloud Service.
-    if (k.rfind("bg_music", 0) == 0) return false;
+    if (k.rfind("bg_music_yt", 0) == 0) return false;   // online playlist queue stays local
     if (k == "pinned_exts") return false;            // refers to extensions installed on this device
     return true;
 }
