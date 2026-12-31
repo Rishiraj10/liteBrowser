@@ -6893,6 +6893,7 @@ public:
     bool loading_settings_ = false;         // LoadSettings() is applying saved lines: no playback side effects
     bool music_user_paused_ = false;        // the user pressed Pause: stay paused across automatic refreshes
     bool music_loading_ = false;            // an online track is being resolved/downloaded right now
+std::vector<std::wstring> music_cache_order_;   // online tracks kept in music_cache, oldest first (max 5)
     int music_loading_index_ = -1;          // queue index the running prepare job is for
     std::wstring music_loading_video_;      // video id the running prepare job is for
     unsigned music_gen_ = 1;                // bumped whenever the active track/prepare is replaced
@@ -6940,6 +6941,7 @@ public:
     void StartMusicTrack_(int idx, bool userAction);
     bool PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay);
     void BeginOnlinePrepare_(const std::wstring& videoId, const std::wstring& cachePath, int idx);
+void TouchMusicCache_(const std::wstring& videoId);
     void CancelMusicPrepare_();
     void OnMusicTrackFailed_(const std::wstring& message);
     void AdvanceMusic_(bool manual);
@@ -20314,6 +20316,7 @@ void App::StartMusicTrack_(int idx, bool userAction) {
         const std::wstring cache = MusicCachePath(t.videoId);
         const DWORD attrs = GetFileAttributesW(cache.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            TouchMusicCache_(t.videoId);
             PlayMusicFile_(cache, idx, false);
         } else {
             BeginOnlinePrepare_(t.videoId, cache, idx);
@@ -20345,6 +20348,38 @@ bool App::PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay) {
     }
     PushMusicState(true);
     return true;
+}
+
+// Keeps at most 5 online tracks' audio files in music_cache. The most recently played tracks
+// stay; older audio files are deleted (playlist metadata is untouched, so a deleted song is
+// simply fetched again the next time it is played).
+void App::TouchMusicCache_(const std::wstring& videoId) {
+    if (videoId.empty()) return;
+    auto& ord = music_cache_order_;
+    ord.erase(std::remove(ord.begin(), ord.end(), videoId), ord.end());
+    ord.push_back(videoId);
+    const size_t kKeepCachedTracks = 5;
+    const std::wstring cacheDir = data_dir_ + L"\\music_cache";
+    while (ord.size() > kKeepCachedTracks) {
+        const std::wstring old = ord.front();
+        ord.erase(ord.begin());
+        DeleteFileW((cacheDir + L"\\" + old + L".m4a").c_str());
+        DeleteFileW((cacheDir + L"\\" + old + L".m4a.part").c_str());
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((cacheDir + L"\\*.m4a").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::wstring name = fd.cFileName;
+            if (name.size() <= 4) continue;
+            const std::wstring id = name.substr(0, name.size() - 4);
+            bool keep = false;
+            for (const auto& v : ord) { if (v == id) { keep = true; break; } }
+            if (!keep) DeleteFileW((cacheDir + L"\\" + name).c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
 }
 
 void App::BeginOnlinePrepare_(const std::wstring& videoId, const std::wstring& cachePath, int idx) {
@@ -20573,10 +20608,12 @@ void App::OnMusicJobDone(unsigned gen, MusicJob* job) {
         const int idx = job->index;
         const std::wstring cachePath = job->cachePath;
         const std::wstring err = job->error;
+        const std::wstring videoId = job->videoId;
         delete job;
         if (!current) return;   // the track changed while this was downloading
         music_cancel_.reset();
         if (ok) {
+            TouchMusicCache_(videoId);
             PlayMusicFile_(cachePath, idx, false);
         } else {
             LogAudio("background music: download failed for track " + std::to_string(idx) + ": " + lb::WideToUtf8(err));
@@ -20615,12 +20652,9 @@ void App::OnMusicJobDone(unsigned gen, MusicJob* job) {
                 music_playlist_msg_ = L"Loaded " + std::to_wstring(count) + (count == 1 ? L" track" : L" tracks") + L" from \"" + job->playlist.title + L"\"";
                 music_fail_streak_ = 0;
                 music_user_paused_ = false;
+                settings_.bg_music = true;   // a freshly loaded playlist starts playing its first song
                 SaveSettings();
-                if (settings_.bg_music) {
-                    RefreshMusic(true);
-                } else {
-                    music_playlist_msg_ += L". Turn on Background music and press play.";
-                }
+                RefreshMusic(true);
             } else {
                 music_playlist_msg_ = L"Playlist loaded but it has no playable tracks.";
             }
