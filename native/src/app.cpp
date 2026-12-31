@@ -7063,6 +7063,7 @@ void TouchMusicCache_(const std::wstring& videoId);
     void PersistAppearanceKey(const std::wstring& key) const;
     void ReloadAppearanceFromDisk();
     void ReloadWindowChromeFromDisk();
+    void ReloadMusicFromDisk();
     int WinWidthCss() const;
     int WinHeightCss() const;
     int SidebarReserveCss() const;
@@ -14284,6 +14285,19 @@ static UINT WindowChromeChangedMessage() {
     return msg;
 }
 
+// Music-player settings change in one window must reach the other Blake windows (each window is
+// its own process with its own audio session, so the window that actually plays the song has to be
+// told about a new volume / mute / queue / loop / shuffle from the window that owns Settings).
+static bool IsMusicSettingKey(const std::wstring& k) {
+    return k == L"bg_music" || k == L"bg_music_volume" || k == L"bg_music_tracks" || k == L"bg_music_index" ||
+           k == L"bg_music_loop" || k == L"bg_music_repeat_one" || k == L"bg_music_shuffle";
+}
+
+static UINT MusicChangedMessage() {
+    static UINT msg = RegisterWindowMessageW(L"BlakeMusicChanged");
+    return msg;
+}
+
 std::wstring App::AppearanceValueOf(const std::wstring& key) const {
     if (key == L"theme_mode") return settings_.theme_mode;
     if (key == L"ui_c1") return settings_.ui_c1;
@@ -14480,6 +14494,53 @@ void App::ReloadWindowChromeFromDisk() {
     if (c_auto || c_frameless || c_layout) UpdateFramelessTimer();
     if (settings_.layout == L"vertical" && env_) EnsureSidebarController();
     AfterSettingsChanged();
+}
+
+// Another Blake window changed a music-player setting: re-read the shared music keys from
+// settings.txt and apply them here (volume reaches this window's audio session; queue and flags
+// refresh the player). Workspace and incognito windows keep their own values.
+void App::ReloadMusicFromDisk() {
+    if (incognito_ || !hwnd_ || !workspace_id_.empty()) return;
+    std::string raw;
+    if (!lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) return;
+    bool chan = false, vol = false, repl = false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::wstring k = lb::ToLowerAscii(lb::Utf8ToWide(line.substr(0, eq)));
+        if (!IsMusicSettingKey(k)) continue;
+        std::wstring v = Trim(lb::Utf8ToWide(line.substr(eq + 1)));
+        bool b = false;
+        if (k == L"bg_music_volume") {
+            int n = std::max(0, std::min(100, _wtoi(v.c_str())));
+            if (settings_.bg_music_volume != n) { settings_.bg_music_volume = n; vol = true; chan = true; }
+        } else if (k == L"bg_music_tracks") {
+            std::wstring cleaned = CleanLineText(v);
+            if (cleaned == L"-") cleaned.clear();
+            if (settings_.bg_music_tracks != cleaned) { settings_.bg_music_tracks = cleaned; repl = true; chan = true; }
+        } else if (k == L"bg_music_index") {
+            int n = _wtoi(v.c_str());
+            if (n < 0) n = 0;
+            if (settings_.bg_music_index != n) { settings_.bg_music_index = n; repl = true; chan = true; }
+        } else if (ParseBoolVal(v, &b)) {
+            bool* dst = k == L"bg_music" ? &settings_.bg_music
+                      : k == L"bg_music_loop" ? &settings_.bg_music_loop
+                      : k == L"bg_music_repeat_one" ? &settings_.bg_music_repeat_one : &settings_.bg_music_shuffle;
+            if (*dst != b) { *dst = b; chan = true; if (k == L"bg_music") repl = true; }
+        }
+    }
+    if (!chan) return;
+    if (vol) music_.SetVolume(settings_.bg_music_volume);
+    if (repl) {
+        music_fail_streak_ = 0;
+        RefreshMusic(false);   // never restarts the song that is already playing
+    }
+    PushMusicState(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -15118,6 +15179,11 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
             } else if (!incognito_ && IsWindowChromeSettingKey(k)) {
                 // Other Blake windows (separate processes) re-read the shared shell settings.
                 if (UINT wm = WindowChromeChangedMessage()) PostMessageW(HWND_BROADCAST, wm, 0, 0);
+            }
+            if (!incognito_ && IsMusicSettingKey(k)) {
+                // Other Blake windows apply the new volume / queue / loop / shuffle too, so the
+                // window that is actually playing music hears mute and volume changes.
+                if (UINT mm = MusicChangedMessage()) PostMessageW(HWND_BROADCAST, mm, 0, 0);
             }
         }
     }
@@ -29128,6 +29194,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg != 0 && msg == WindowChromeChangedMessage()) {
         app->ReloadWindowChromeFromDisk();
+        return 0;
+    }
+    if (msg != 0 && msg == MusicChangedMessage()) {
+        app->ReloadMusicFromDisk();
         return 0;
     }
     if (msg == WM_APP_THEME_PAL) {
