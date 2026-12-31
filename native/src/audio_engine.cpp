@@ -12,6 +12,13 @@
 #endif
 #include <windows.h>
 #include <mmsystem.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <propvarutil.h>
 
 #include "audio_engine.h"
 
@@ -446,38 +453,47 @@ std::wstring KeySoundPlayer::LastError() const {
 }
 
 // =============================================================================================
-// MusicPlayer (MCI)
+// MusicPlayer (Media Foundation source reader -> WASAPI shared-mode renderer)
 // =============================================================================================
+// The old MCI ("mpegvideo") backend could not open YouTube's AAC/DASH .m4a files at all and gave
+// the host no reliable way to tell "still opening" from "finished". Media Foundation's source
+// reader decodes mp3/wav/wma/m4a(AAC) to PCM and WASAPI plays it, so local and cached online tracks
+// share one code path with real position/length/seek support.
 
 namespace {
 
-const wchar_t* const kMusicAlias = L"lbmus";
+const GUID kClsidMMDeviceEnumerator = {0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
+const GUID kIidIMMDeviceEnumerator  = {0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
+const GUID kIidIAudioClient         = {0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
+const GUID kIidIAudioRenderClient   = {0xf294acfc, 0x3146, 0x4483, {0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2}};
+const GUID kIidISimpleAudioVolume   = {0x87ce5498, 0x68d6, 0x44e5, {0x92, 0x15, 0x6d, 0xa4, 0x7e, 0xf8, 0x83, 0xda}};
+
 const int kDefaultMusicVolume = 70;
+const UINT32 kMusicSampleRate = 48000;
+const UINT16 kMusicChannels = 2;
+const UINT16 kMusicBits = 16;
+const UINT32 kMusicBlockAlign = kMusicChannels * kMusicBits / 8;
+const UINT32 kMusicAvgBytes = kMusicSampleRate * kMusicBlockAlign;
+const REFERENCE_TIME kMusicBufferHns = 10000000; // 1 s render buffer gives the host timer plenty of slack
 
-std::wstring MciErrorText(MMRESULT mr) {
-    wchar_t buf[MAXERRORLENGTH + 1] = {};
-    if (mciGetErrorStringW(static_cast<MCIDEVICEID>(mr), buf, MAXERRORLENGTH)) return std::wstring(buf);
-    return L"MCI error code " + std::to_wstring(static_cast<unsigned long>(mr));
+// Shared-mode WASAPI flags (values from audioclient.h; spelled out so old SDK headers still compile).
+const DWORD kStreamAutoConvert = 0x80000000u; // AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+const DWORD kStreamSrcQuality  = 0x08000000u; // AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+
+bool EnsureMfStarted() {
+    static bool started = false;
+    static bool failed = false;
+    if (started) return true;
+    if (failed) return false;
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) { failed = true; return false; }
+    started = true;
+    return true;
 }
 
-MMRESULT MciSend(const std::wstring& command) {
-    return mciSendStringW(command.c_str(), nullptr, 0, nullptr);
-}
-
-std::wstring Alias() { return std::wstring(kMusicAlias); }
-
-bool IsWavPath(const std::wstring& path) {
-    const std::size_t dot = path.find_last_of(L'.');
-    if (dot == std::wstring::npos) return false;
-    // Ignore a dot that belongs to a directory component rather than to the file name.
-    const std::size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos && dot < slash) return false;
-    std::wstring ext = path.substr(dot);
-    for (std::size_t i = 0; i < ext.size(); ++i) {
-        const wchar_t c = ext[i];
-        if (c >= L'A' && c <= L'Z') ext[i] = static_cast<wchar_t>(c - L'A' + L'a');
-    }
-    return ext == L".wav";
+std::wstring HrText(HRESULT hr) {
+    wchar_t b[32] = {};
+    wsprintfW(b, L"0x%08X", static_cast<unsigned>(hr));
+    return std::wstring(b);
 }
 
 } // namespace
@@ -488,6 +504,37 @@ struct MusicPlayer::Impl {
     int volume = kDefaultMusicVolume;
     std::wstring trackPath;
     std::wstring lastError;
+
+    IMFSourceReader* reader = nullptr;
+    IAudioClient* audio = nullptr;
+    IAudioRenderClient* render = nullptr;
+    ISimpleAudioVolume* simpleVol = nullptr;
+    UINT32 bufferFrames = 0;
+    UINT32 samplesPerSec = kMusicSampleRate;
+    UINT32 blockAlign = kMusicBlockAlign;
+
+    std::vector<BYTE> pending;         // decoded PCM not yet copied into the render buffer
+    size_t pendingOffset = 0;          // bytes already consumed from pending (multiple of blockAlign)
+    bool eof = false;                  // the source reader signalled end of stream
+    bool ended = false;                // end of stream and the render buffer has drained
+    long long lengthMs = 0;
+    long long baseMs = 0;              // media time of the first frame written after start/seek
+    unsigned long long framesFed = 0;  // frames written to the render buffer since then
+
+    void ReleaseDevices() {
+        if (render) { render->Release(); render = nullptr; }
+        if (simpleVol) { simpleVol->Release(); simpleVol = nullptr; }
+        if (audio) { audio->Release(); audio = nullptr; }
+        if (reader) { reader->Release(); reader = nullptr; }
+        pending.clear();
+        pending.shrink_to_fit();
+        pendingOffset = 0;
+        bufferFrames = 0;
+        eof = false;
+        lengthMs = 0;
+        baseMs = 0;
+        framesFed = 0;
+    }
 };
 
 MusicPlayer::MusicPlayer() : impl_(new Impl()) {}
@@ -501,6 +548,7 @@ MusicPlayer::~MusicPlayer() {
 }
 
 bool MusicPlayer::Play(const std::wstring& path, bool loop, int volumePercent) {
+    (void)loop; // looping is driven by the host (repeat/shuffle/online queue), not by the device
     if (!impl_) return false;
     Impl& d = *impl_;
     Stop(); // stop and close whatever is open; Play() may always be called again
@@ -508,105 +556,156 @@ bool MusicPlayer::Play(const std::wstring& path, bool loop, int volumePercent) {
     d.trackPath = path;
     d.volume = ClampPercent(volumePercent);
 
-    if (path.empty()) {
-        d.lastError = L"No track file specified";
-        return false;
-    }
+    if (path.empty()) { d.lastError = L"No track file specified"; return false; }
     const DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        d.lastError = L"Track file not found: " + path;
+    if (attrs == INVALID_FILE_ATTRIBUTES) { d.lastError = L"Track file not found: " + path; return false; }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) { d.lastError = L"Track path is a folder, not a file: " + path; return false; }
+    if (!EnsureMfStarted()) { d.lastError = L"Media Foundation could not be started"; return false; }
+
+    IMFSourceReader* reader = nullptr;
+    HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader);
+    if (FAILED(hr) || !reader) {
+        d.lastError = L"Media Foundation cannot open this file (it may be damaged or an unsupported format): " + HrText(hr);
         return false;
     }
-    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
-        d.lastError = L"Track path is a folder, not a file: " + path;
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
+
+    // Ask the source reader for plain 48 kHz stereo 16-bit PCM; it inserts the right decoder and
+    // resampler for the file (mp3, AAC/m4a, wav, wma, ...).
+    IMFMediaType* outType = nullptr;
+    hr = MFCreateMediaType(&outType);
+    if (SUCCEEDED(hr) && outType) {
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kMusicChannels);
+        outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kMusicSampleRate);
+        outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kMusicBits);
+        outType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kMusicBlockAlign);
+        outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kMusicAvgBytes);
+        hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, outType);
+        outType->Release();
+    }
+    if (FAILED(hr)) {
+        reader->Release();
+        d.lastError = L"This file has no playable audio track: " + HrText(hr);
         return false;
     }
-    if (path.find(L'"') != std::wstring::npos) {
-        d.lastError = L"Track path contains a double quote and cannot be passed to MCI: " + path;
+
+    // Format actually chosen (normally exactly what was requested).
+    d.samplesPerSec = kMusicSampleRate;
+    d.blockAlign = kMusicBlockAlign;
+    IMFMediaType* curType = nullptr;
+    if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), &curType)) && curType) {
+        UINT32 v = 0;
+        if (SUCCEEDED(curType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &v)) && v) d.samplesPerSec = v;
+        if (SUCCEEDED(curType->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &v)) && v) d.blockAlign = v;
+        curType->Release();
+    }
+
+    // Track length from the container (milliseconds; 0 when unknown). The media source reports the
+    // whole-file duration; asking for the audio-stream sentinel here fails on MP3/M4A files.
+    auto readDuration = [&](DWORD streamIndex) -> long long {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        long long ms = 0;
+        if (SUCCEEDED(reader->GetPresentationAttribute(streamIndex, MF_PD_DURATION, &pv))) {
+            if (pv.vt == VT_UI8) ms = static_cast<long long>(pv.uhVal.QuadPart / 10000);
+            else if (pv.vt == VT_I8) ms = static_cast<long long>(pv.hVal.QuadPart / 10000);
+        }
+        PropVariantClear(&pv);
+        return ms;
+    };
+    d.lengthMs = readDuration(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE));
+    if (d.lengthMs <= 0) d.lengthMs = readDuration(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM));
+    if (d.lengthMs < 0) d.lengthMs = 0;
+    d.reader = reader;
+
+    // Default audio output, shared mode. AUTOCONVERTPCM lets the engine accept our PCM format and
+    // convert it to the device's mix format, so any output device works.
+    IMMDeviceEnumerator* en = nullptr;
+    hr = CoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL, kIidIMMDeviceEnumerator, reinterpret_cast<void**>(&en));
+    if (FAILED(hr) || !en) {
+        d.ReleaseDevices();
+        d.lastError = L"No audio output device is available: " + HrText(hr);
         return false;
     }
-
-    const std::wstring alias = Alias();
-
-    // Device type per spec: .wav opens as waveaudio, everything else as mpegvideo. However the
-    // waveaudio MCI driver supports neither "setaudio ... volume" nor "play ... repeat" (both
-    // are rejected with an MCI error), so when either command is rejected the player closes
-    // that device and retries the same file as mpegvideo (DirectShow, which plays WAV too).
-    const bool wav = IsWavPath(path);
-    std::wstring candidates[2];
-    candidates[0] = wav ? L"waveaudio" : L"mpegvideo";
-    candidates[1] = L"mpegvideo";
-    const int candidateCount = wav ? 2 : 1;
-
-    for (int c = 0; c < candidateCount; ++c) {
-        const std::wstring& type = candidates[c];
-        const bool lastCandidate = (c == candidateCount - 1);
-
-        // --- open (long paths are retried in 8.3 short form, since MCI command strings are
-        //     length-limited; the original failure is kept if that does not help)
-        auto buildOpen = [&alias, &type](const std::wstring& p) {
-            return L"open \"" + p + L"\" type " + type + L" alias " + alias;
-        };
-        MMRESULT mr = MciSend(buildOpen(path));
-        if (mr != MMSYSERR_NOERROR) {
-            const DWORD need = GetShortPathNameW(path.c_str(), nullptr, 0);
-            if (need > 1) {
-                std::vector<wchar_t> shortBuf(static_cast<std::size_t>(need) + 1, L'\0');
-                const DWORD got = GetShortPathNameW(path.c_str(), shortBuf.data(), need);
-                if (got > 0 && got < need) {
-                    const std::wstring shortPath(shortBuf.data(), got);
-                    if (shortPath != path && MciSend(buildOpen(shortPath)) == MMSYSERR_NOERROR) mr = MMSYSERR_NOERROR;
-                }
-            }
-        }
-        if (mr != MMSYSERR_NOERROR) {
-            d.lastError = L"MCI open failed: " + MciErrorText(mr);
-            d.state = Impl::Closed;
-            if (lastCandidate) return false;
-            continue;
-        }
-        d.state = Impl::Playing; // the device is open from here on, so it must be torn down on failure
-
-        // --- volume, applied before playback so the first note already has the right level
-        bool retryWithOtherType = false;
-        mr = MciSend(L"setaudio " + alias + L" volume to " + std::to_wstring(d.volume * 10));
-        if (mr != MMSYSERR_NOERROR) {
-            d.lastError = L"MCI setaudio volume failed: " + MciErrorText(mr);
-            // The waveaudio driver cannot set volume: prefer mpegvideo, which can.
-            if (!lastCandidate) retryWithOtherType = true;
-        }
-
-        // --- play
-        if (!retryWithOtherType) {
-            std::wstring command = L"play " + alias;
-            if (loop) command += L" repeat";
-            mr = MciSend(command);
-            if (mr == MMSYSERR_NOERROR) {
-                d.lastError.clear(); // cleared on success (also drops a tolerated setaudio mismatch)
-                return true;
-            }
-            d.lastError = L"MCI play failed: " + MciErrorText(mr);
-            // The waveaudio driver cannot "play ... repeat": prefer mpegvideo for looping.
-            if (!lastCandidate) retryWithOtherType = true;
-        }
-
-        MciSend(L"stop " + alias);
-        MciSend(L"close " + alias);
-        d.state = Impl::Closed;
-        if (!retryWithOtherType) return false;
+    IMMDevice* dev = nullptr;
+    hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    en->Release();
+    if (FAILED(hr) || !dev) {
+        d.ReleaseDevices();
+        d.lastError = L"No audio output device is available: " + HrText(hr);
+        return false;
     }
-    return false;
+    IAudioClient* ac = nullptr;
+    hr = dev->Activate(kIidIAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
+    dev->Release();
+    if (FAILED(hr) || !ac) {
+        d.ReleaseDevices();
+        d.lastError = L"Cannot open the audio output device: " + HrText(hr);
+        return false;
+    }
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = kMusicChannels;
+    wf.nSamplesPerSec = d.samplesPerSec;
+    wf.wBitsPerSample = kMusicBits;
+    wf.nBlockAlign = static_cast<WORD>(d.blockAlign);
+    wf.nAvgBytesPerSec = d.samplesPerSec * d.blockAlign;
+    wf.cbSize = 0;
+    hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, kStreamAutoConvert | kStreamSrcQuality, kMusicBufferHns, 0, &wf, nullptr);
+    if (FAILED(hr)) {
+        ac->Release();
+        d.ReleaseDevices();
+        d.lastError = L"Cannot start audio output: " + HrText(hr);
+        return false;
+    }
+    UINT32 frames = 0;
+    hr = ac->GetBufferSize(&frames);
+    IAudioRenderClient* rc = nullptr;
+    if (SUCCEEDED(hr)) hr = ac->GetService(kIidIAudioRenderClient, reinterpret_cast<void**>(&rc));
+    ISimpleAudioVolume* sv = nullptr;
+    if (SUCCEEDED(hr)) ac->GetService(kIidISimpleAudioVolume, reinterpret_cast<void**>(&sv));
+    if (FAILED(hr) || !rc || frames == 0) {
+        if (rc) rc->Release();
+        if (sv) sv->Release();
+        ac->Release();
+        d.ReleaseDevices();
+        d.lastError = L"Cannot prepare audio output: " + HrText(hr);
+        return false;
+    }
+    d.audio = ac;
+    d.bufferFrames = frames;
+    d.render = rc;
+    d.simpleVol = sv;
+    // Volume is applied in software to the PCM samples (PumpImpl_), which works on every output
+    // device and never depends on the per-session mixer; keep the session itself at unity.
+    if (d.simpleVol) d.simpleVol->SetMasterVolume(1.0f, nullptr);
+    d.state = Impl::Playing; // open from here on: it must be torn down on failure
+
+    // Fill the render buffer and start the device.
+    PumpImpl_();
+    if (d.eof && d.pendingOffset >= d.pending.size() && d.framesFed == 0) {
+        // An "audio" file with zero decodable samples.
+        d.lastError = L"This file contains no playable audio";
+        Stop();
+        return false;
+    }
+    hr = d.audio->Start();
+    if (FAILED(hr)) {
+        d.lastError = L"Cannot start audio playback: " + HrText(hr);
+        Stop();
+        return false;
+    }
+    return true;
 }
 
 void MusicPlayer::Pause() {
     if (!impl_) return;
     Impl& d = *impl_;
     if (d.state != Impl::Playing) return;
-    const MMRESULT mr = MciSend(L"pause " + Alias());
-    if (mr != MMSYSERR_NOERROR) {
-        d.lastError = L"MCI pause failed: " + MciErrorText(mr);
-        return;
-    }
+    d.audio->Stop();
     d.state = Impl::Paused;
     d.lastError.clear();
 }
@@ -615,11 +714,13 @@ void MusicPlayer::Resume() {
     if (!impl_) return;
     Impl& d = *impl_;
     if (d.state != Impl::Paused) return;
-    const MMRESULT mr = MciSend(L"resume " + Alias());
-    if (mr != MMSYSERR_NOERROR) {
-        d.lastError = L"MCI resume failed: " + MciErrorText(mr);
+    if (d.ended || d.eof) {
+        // Playback had reached the end: start the track again from the top.
+        SeekToMs(0, true);
         return;
     }
+    const HRESULT hr = d.audio->Start();
+    if (FAILED(hr)) { d.lastError = L"Cannot resume audio playback: " + HrText(hr); return; }
     d.state = Impl::Playing;
     d.lastError.clear();
 }
@@ -628,40 +729,181 @@ void MusicPlayer::Stop() {
     if (!impl_) return;
     Impl& d = *impl_;
     if (d.state == Impl::Closed) return; // nothing open; TrackPath and LastError are left alone
-    const std::wstring alias = Alias();
-    const MMRESULT stopResult = MciSend(L"stop " + alias);
-    const MMRESULT closeResult = MciSend(L"close " + alias);
+    if (d.audio) d.audio->Stop();
+    if (d.audio) d.audio->Reset();
+    d.ReleaseDevices();
     d.state = Impl::Closed;
-    if (stopResult != MMSYSERR_NOERROR || closeResult != MMSYSERR_NOERROR) {
-        d.lastError = L"MCI stop/close failed: " + MciErrorText(stopResult != MMSYSERR_NOERROR ? stopResult : closeResult);
-        return;
-    }
+    d.ended = false;
     d.lastError.clear();
 }
 
-bool MusicPlayer::IsPlaying() const {
-    return impl_ && impl_->state == Impl::Playing;
-}
-
-bool MusicPlayer::IsPaused() const {
-    return impl_ && impl_->state == Impl::Paused;
-}
+bool MusicPlayer::IsPlaying() const { return impl_ && impl_->state == Impl::Playing; }
+bool MusicPlayer::IsPaused() const { return impl_ && impl_->state == Impl::Paused; }
+bool MusicPlayer::IsOpen() const { return impl_ && impl_->state != Impl::Closed; }
 
 void MusicPlayer::SetVolume(int percent) {
     if (!impl_) return;
     Impl& d = *impl_;
+    const int prev = d.volume;
     d.volume = ClampPercent(percent);
-    if (d.state == Impl::Closed) return; // stored; applied when a track is opened
-    const MMRESULT mr = MciSend(L"setaudio " + Alias() + L" volume to " + std::to_wstring(d.volume * 10));
-    if (mr != MMSYSERR_NOERROR) {
-        d.lastError = L"MCI setaudio volume failed: " + MciErrorText(mr);
-        return;
+    if (d.volume == prev) return;
+    // Muting or unmuting should be heard right away: drop the already-queued audio (up to the 1 s
+    // render buffer) and refill it at the new gain.
+    if (d.state == Impl::Playing && d.audio && d.render && ((prev == 0) != (d.volume == 0))) {
+        d.audio->Stop();
+        d.audio->Reset();
+        PumpImpl_();
+        d.audio->Start();
     }
-    d.lastError.clear();
 }
 
-int MusicPlayer::Volume() const {
-    return impl_ ? impl_->volume : 0;
+int MusicPlayer::Volume() const { return impl_ ? impl_->volume : 0; }
+
+bool MusicPlayer::SeekToMs(int ms, bool keepPlaying) {
+    if (!impl_) return false;
+    Impl& d = *impl_;
+    if (d.state == Impl::Closed || !d.reader || !d.audio) return false;
+    if (ms < 0) ms = 0;
+    if (d.lengthMs > 0 && ms > d.lengthMs) ms = static_cast<int>(d.lengthMs);
+    const bool wasPlaying = keepPlaying || d.state == Impl::Playing;
+
+    d.audio->Stop();
+    d.audio->Reset();
+    d.pending.clear();
+    d.pendingOffset = 0;
+    d.eof = false;
+    d.ended = false;
+
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    pv.vt = VT_I8;
+    pv.hVal.QuadPart = static_cast<LONGLONG>(ms) * 10000;
+    const HRESULT hr = d.reader->SetCurrentPosition(GUID_NULL, pv);
+    PropVariantClear(&pv);
+    if (FAILED(hr)) { d.lastError = L"Cannot seek in this track: " + HrText(hr); return false; }
+
+    d.baseMs = ms;
+    d.framesFed = 0;
+    d.state = Impl::Playing; // PumpImpl_ works for Playing; Paused is applied below when needed
+    PumpImpl_();
+    if (!wasPlaying) {
+        d.state = Impl::Paused;
+    } else {
+        const HRESULT h2 = d.audio->Start();
+        if (FAILED(h2)) { d.lastError = L"Cannot restart audio after seeking: " + HrText(h2); return false; }
+    }
+    d.lastError.clear();
+    return true;
+}
+
+int MusicPlayer::PositionMs() const {
+    if (!impl_) return -1;
+    const Impl& d = *impl_;
+    if (d.state == Impl::Closed || !d.audio) return -1;
+    UINT32 padding = 0;
+    if (FAILED(d.audio->GetCurrentPadding(&padding))) return static_cast<int>(d.baseMs);
+    long long played = static_cast<long long>(d.framesFed) - static_cast<long long>(padding);
+    if (played < 0) played = 0;
+    long long pos = d.baseMs + played * 1000 / static_cast<long long>(d.samplesPerSec);
+    if (d.lengthMs > 0 && pos > d.lengthMs) pos = d.lengthMs;
+    return static_cast<int>(pos);
+}
+
+int MusicPlayer::LengthMs() const {
+    if (!impl_ || impl_->state == Impl::Closed) return -1;
+    return static_cast<int>(impl_->lengthMs);
+}
+
+bool MusicPlayer::Pump() {
+    if (!impl_) return false;
+    Impl& d = *impl_;
+    if (d.state != Impl::Playing) return true; // paused/closed: still "open" for the host
+    PumpImpl_();
+    return !d.ended;
+}
+
+bool MusicPlayer::Ended() const { return impl_ && impl_->ended; }
+
+void MusicPlayer::PumpImpl_() {
+    Impl& d = *impl_;
+    if (!d.audio || !d.render || !d.reader) return;
+    UINT32 padding = 0;
+    if (FAILED(d.audio->GetCurrentPadding(&padding))) return;
+    if (padding > d.bufferFrames) padding = d.bufferFrames;
+    UINT32 freeFrames = d.bufferFrames - padding;
+    // Keep at least a small reserve before pulling another decoded sample so a sample larger than
+    // the free space can always be copied whole (pending handles the rare oversized one).
+    const UINT32 kChunkFrames = 512;
+    while (freeFrames >= kChunkFrames) {
+        // Copy what is left of the pending decoded block first.
+        const size_t pendingBytes = d.pending.size() - d.pendingOffset;
+        if (pendingBytes >= d.blockAlign) {
+            UINT32 have = static_cast<UINT32>(pendingBytes / d.blockAlign);
+            UINT32 n = have < freeFrames ? have : freeFrames;
+            BYTE* dst = nullptr;
+            if (FAILED(d.render->GetBuffer(n, &dst)) || !dst) break;
+            const size_t copyBytes = static_cast<size_t>(n) * d.blockAlign;
+            if (d.volume >= 100) {
+                memcpy(dst, d.pending.data() + d.pendingOffset, copyBytes);
+            } else if (d.volume <= 0) {
+                memset(dst, 0, copyBytes);
+            } else {
+                // Software gain: scale every 16-bit sample by volume/100 (16-bit PCM is what the
+                // source reader was asked for; the low byte of a scaled sample is rounded in).
+                const short* src = reinterpret_cast<const short*>(d.pending.data() + d.pendingOffset);
+                short* out = reinterpret_cast<short*>(dst);
+                const size_t count = copyBytes / sizeof(short);
+                const int gain = d.volume;
+                for (size_t i = 0; i < count; ++i) out[i] = static_cast<short>((static_cast<int>(src[i]) * gain) / 100);
+            }
+            if (FAILED(d.render->ReleaseBuffer(n, 0))) break;
+            d.pendingOffset += static_cast<size_t>(n) * d.blockAlign;
+            if (d.pendingOffset >= d.pending.size()) { d.pending.clear(); d.pendingOffset = 0; }
+            d.framesFed += n;
+            freeFrames -= n;
+            continue;
+        }
+        d.pending.clear();
+        d.pendingOffset = 0;
+        if (d.eof) break;
+
+        // Pull the next decoded sample.
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* sample = nullptr;
+        const HRESULT hr = d.reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, &ts, &sample);
+        if (FAILED(hr)) { d.eof = true; if (sample) sample->Release(); break; }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) d.eof = true;
+        if (!sample) {
+            if (d.eof) break;
+            continue; // stream tick / format change without data: keep going
+        }
+        IMFMediaBuffer* buf = nullptr;
+        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+            BYTE* data = nullptr;
+            DWORD len = 0;
+            if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len > 0) {
+                const size_t usable = static_cast<size_t>(len) - (static_cast<size_t>(len) % d.blockAlign);
+                if (usable > 0) {
+                    d.pending.assign(data, data + usable);
+                    d.pendingOffset = 0;
+                }
+                buf->Unlock();
+            }
+            buf->Release();
+        }
+        sample->Release();
+        if (d.pending.empty() && d.eof) break;
+    }
+
+    // Finished when the stream ended, nothing is pending and the device has played everything.
+    if (d.eof && d.pendingOffset >= d.pending.size()) {
+        UINT32 pad = 0;
+        if (SUCCEEDED(d.audio->GetCurrentPadding(&pad)) && pad == 0) {
+            d.audio->Stop();
+            d.ended = true;
+        }
+    }
 }
 
 const std::wstring& MusicPlayer::TrackPath() const {

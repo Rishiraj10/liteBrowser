@@ -2798,6 +2798,74 @@ body.ws-profile #thTarget #thTargetWs{display:inline-block}
 .mus-row .mx{flex:0 0 auto;width:22px;height:22px;border-radius:50%;color:var(--muted)}
 .mus-row .mx:hover{background:var(--hover);color:var(--text)}
 .mus-empty{font-size:11.5px;color:var(--muted);padding:2px 0}
+/* Music controller (Settings > Music) */
+.mp{padding:2px 18px 18px;display:flex;flex-direction:column}
+.mp-hero{display:flex;align-items:center;gap:18px;min-width:0}
+.mp-art{position:relative;width:96px;height:96px;flex:0 0 auto;border-radius:16px;background:linear-gradient(140deg,rgba(var(--accent2-rgb),.95),rgba(var(--accent-rgb),.6));display:flex;align-items:center;justify-content:center;color:var(--ink);box-shadow:0 10px 24px rgba(0,0,0,.28);overflow:hidden}
+.mp-art .mp-note{width:42px;height:42px;opacity:.92}
+.mp-eq{position:absolute;inset:0;display:none;align-items:center;justify-content:center;gap:4px}
+.mp-eq i{display:block;width:5px;height:26px;border-radius:3px;background:currentColor;animation:mpb .9s ease-in-out infinite}
+.mp-eq i:nth-child(1){animation-delay:-.2s}
+.mp-eq i:nth-child(2){animation-delay:-.55s;height:40px}
+.mp-eq i:nth-child(3){animation-delay:-.35s;height:32px}
+.mp-eq i:nth-child(4){animation-delay:-.75s;height:44px}
+.mp-eq i:nth-child(5){animation-delay:-.1s}
+.mp.playing .mp-art .mp-note{display:none}
+.mp.playing .mp-eq{display:flex}
+@keyframes mpb{0%,100%{transform:scaleY(.3)}50%{transform:scaleY(1)}}
+.mp-info{flex:1;min-width:0}
+.mp-kicker{font-size:11px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--accent2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mp-title{font-size:17px;font-weight:650;color:var(--text);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mp-sub{font-size:12px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mp-status{font-size:11.5px;color:var(--muted);margin-top:6px;line-height:1.4;word-break:break-word}
+.mp-status:empty{display:none}
+.mp-status.err{color:var(--danger)}
+.mp-seekrow{display:flex;align-items:center;gap:10px;margin-top:16px}
+.mp-time{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;min-width:34px;text-align:center;flex:0 0 auto}
+.mp-range{-webkit-appearance:none;appearance:none;flex:1;min-width:0;height:4px;border-radius:999px;background:linear-gradient(to right,var(--accent2) var(--fill,0%),rgba(var(--line-rgb),.55) var(--fill,0%));outline:none;cursor:pointer;margin:0;padding:0}
+.mp-range::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:13px;height:13px;border-radius:50%;background:var(--text);border:0;box-shadow:0 1px 4px rgba(0,0,0,.35);cursor:pointer}
+.mp-range:disabled{opacity:.45;cursor:default}
+.mp-ctrls{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:12px;flex-wrap:wrap}
+.mp-main{display:flex;align-items:center;gap:4px}
+.mp-ic{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:var(--muted);position:relative;transition:background .12s,color .12s,opacity .12s;flex:0 0 auto}
+.mp-ic:hover{background:var(--hover);color:var(--text)}
+.mp-ic:disabled{opacity:.35;pointer-events:none}
+.mp-ic svg{width:18px;height:18px}
+.mp-ic.on{color:var(--accent2)}
+.mp-ic .mp-one{position:absolute;right:5px;bottom:3px;font-size:8.5px;font-weight:700;line-height:1;color:var(--accent2);display:none}
+.mp-ic.one .mp-one{display:block}
+.mp-play{width:46px;height:46px;margin:0 8px;border-radius:50%;background:var(--accent2);color:var(--ink);display:flex;align-items:center;justify-content:center;transition:transform .12s,filter .12s;box-shadow:0 6px 16px rgba(0,0,0,.25);flex:0 0 auto}
+.mp-play:hover{transform:scale(1.05);filter:brightness(1.06)}
+.mp-play:disabled{opacity:.4;pointer-events:none}
+.mp-play svg{width:20px;height:20px}
+.mp-play .i-pause{display:none}
+.mp.playing .mp-play .i-pause{display:block}
+.mp.playing .mp-play .i-play{display:none}
+.mp-volbox{display:flex;align-items:center;gap:8px;flex:1;min-width:170px;max-width:250px}
+.mp-volbox .mp-range{height:4px}
+.mp-volbox .mp-time{min-width:32px;text-align:right}
+.mq-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 18px 8px}
+.mq-count{font-size:11.5px;color:var(--muted)}
+.mp-queue{display:flex;flex-direction:column;gap:2px;padding:0 12px 12px}
+.mq-row{display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:9px;cursor:pointer;min-width:0;border:1px solid transparent}
+.mq-row:hover{background:rgba(var(--hover-rgb),calc(.75*var(--hover-a)))}
+.mq-row.on{background:rgba(var(--accent-rgb),.1);border-color:rgba(var(--accent2-rgb),.35)}
+.mq-num{width:22px;flex:0 0 auto;text-align:center;font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
+.mq-row.on .mq-num{color:var(--accent2)}
+.mq-txt{flex:1;min-width:0}
+.mq-title{font-size:12.5px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mq-row.on .mq-title{font-weight:600}
+.mq-sub{font-size:11px;color:var(--muted);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mq-dur{font-size:11.5px;color:var(--muted);flex:0 0 auto;font-variant-numeric:tabular-nums}
+.mq-src{flex:0 0 auto;font-size:9px;font-weight:700;letter-spacing:.4px;padding:2px 6px;border-radius:999px;background:rgba(var(--line-rgb),.4);color:var(--muted)}
+.mq-src.yt{background:rgba(var(--accent-rgb),.2);color:var(--accent2)}
+.mq-x{flex:0 0 auto;width:24px;height:24px;border-radius:50%;color:var(--muted);display:flex;align-items:center;justify-content:center;font-size:11px;opacity:.6}
+.mq-x:hover{background:var(--hover);color:var(--text);opacity:1}
+.mp-plrow{display:flex;gap:10px;padding:0 18px 12px;align-items:center}
+.mp-plrow .inp{flex:1;min-width:0}
+.mp-plrow .btn{flex:0 0 auto}
+.mp-plmsg{font-size:11.5px;color:var(--muted);line-height:1.45;padding:0 18px 14px;word-break:break-word}
+.mp-plmsg.err{color:var(--danger)}
 .th-hint{font-size:11.5px;color:var(--dim);line-height:1.45}
 
 .sc-note{font-size:11.5px;color:var(--muted);line-height:1.45;padding:12px 18px}
@@ -2961,6 +3029,7 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
     <button class="nav-it" data-sec="profiles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c1.5-3.4 4.1-5 7-5s5.5 1.6 7 5"/></svg>Profiles</button>
     <button class="nav-it" data-sec="workspaces" data-noinc><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg>Workspaces</button>
     <button class="nav-it active" data-sec="appearance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="16" rx="1.5"/><path d="M11 8l6-2.5 3 12.5-6 2.5"/></svg>Appearance and behavior</button>
+    <button class="nav-it" data-sec="music"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>Music</button>
     <button class="nav-it" data-sec="shields"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8 7 9 4-1 7-4.5 7-9V6l-7-3z"/><path d="m9 12 2 2 4-4"/></svg>Shields</button>
     <button class="nav-it" data-sec="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8 7 9 4-1 7-4.5 7-9V6l-7-3z"/></svg>Privacy and security</button>
     <button class="nav-it" data-sec="performance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4M4.9 18a9 9 0 1 1 14.2 0"/></svg>Performance</button>
@@ -3161,11 +3230,60 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
           <div class="srow"><div class="lbl"><div class="t">Keyboard sounds</div><div class="d">Typewriter key clicks as you type. On by default; Blake only hears that a key was pressed, never which key.</div></div><button class="sw" data-bool="key_sounds" role="switch" aria-label="Keyboard sounds"></button></div>
           <div class="srow indent"><div class="lbl"><div class="t">Keyboard sound volume</div></div><select class="sel" data-sel="key_sounds_volume" aria-label="Keyboard sound volume"><option value="20">20%</option><option value="40">40%</option><option value="60">60%</option><option value="80">80%</option><option value="100">100%</option></select></div>
           <div class="srow indent"><div class="lbl"><div class="t">Custom key sound</div><div class="d">Use your own .wav file instead of the built-in typewriter sound</div></div><div style="display:flex;gap:8px;align-items:center"><button class="btn" id="ksPick" type="button">Choose…</button><button class="btn" id="ksClear" type="button">Reset</button></div></div>
-          <div class="srow"><div class="lbl"><div class="t">Background music</div><div class="d">Plays your chosen tracks while you browse. Pauses while a tab plays audio and resumes when it stops.</div></div><button class="sw" data-bool="bg_music" role="switch" aria-label="Background music"></button></div>
-          <div class="srow indent"><div class="lbl"><div class="t">Music volume</div></div><select class="sel" data-sel="bg_music_volume" aria-label="Music volume"><option value="20">20%</option><option value="40">40%</option><option value="60">60%</option><option value="80">80%</option><option value="100">100%</option></select></div>
-          <div class="srow indent"><div class="lbl"><div class="t">Repeat the music list</div><div class="d">When off, Blake moves to the next track and stops after the last one.</div></div><button class="sw" data-bool="bg_music_loop" role="switch" aria-label="Repeat the music list"></button></div>
-          <div class="srow"><div class="lbl"><div class="t">Music tracks</div><div class="d">Only music files you add are used.</div></div><div style="display:flex;gap:8px;align-items:center;flex-shrink:0"><button type="button" class="btn" id="musAdd">Add music&hellip;</button><button type="button" class="btn" id="musNext">Next track</button></div></div>
-          <div class="mus-list" id="musList"></div>
+          <div class="srow"><div class="lbl"><div class="t">Background music</div><div class="d">Your music queue, local music files and YouTube Music playlists moved to the Music section.</div></div><button class="btn" type="button" onclick="showSection('music')">Open Music</button></div>
+        </div>
+      </section>
+
+      <section class="sec" data-sec="music">
+        <div class="sec-h">Background music</div>
+        <div class="card">
+          <div class="srow"><div class="lbl"><div class="t">Background music</div><div class="d">Plays your queue while you browse, on this PC only. Keeps playing while tabs play sound or the window is in the background.</div></div><button class="sw" data-bool="bg_music" role="switch" aria-label="Background music"></button></div>
+          <div class="mp" id="mp">
+            <div class="mp-hero">
+              <div class="mp-art" aria-hidden="true">
+                <svg class="mp-note" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+                <div class="mp-eq"><i></i><i></i><i></i><i></i><i></i></div>
+              </div>
+              <div class="mp-info">
+                <div class="mp-kicker" id="mpKicker">Nothing playing</div>
+                <div class="mp-title" id="mpTitle">Your music queue is empty</div>
+                <div class="mp-sub" id="mpSub">Add local music files below.</div>
+                <div class="mp-status" id="mpStatus"></div>
+              </div>
+            </div>
+            <div class="mp-seekrow">
+              <span class="mp-time" id="mpCur">0:00</span>
+              <input class="mp-range" id="mpSeek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek" disabled>
+              <span class="mp-time" id="mpDur">0:00</span>
+            </div>
+            <div class="mp-ctrls">
+              <div class="mp-main">
+                <button class="mp-ic" id="mpShuffle" type="button" title="Shuffle" aria-label="Shuffle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3.5c4.5 0 6.5 10 11 10H21M3 17h3.5c1.6 0 2.9-1.2 4-2.8M14.5 9.8C15.6 8.2 16.9 7 18.5 7H21"/><path d="m18 4 3 3-3 3M18 14l3 3-3 3"/></svg></button>
+                <button class="mp-ic" id="mpPrev" type="button" title="Previous" aria-label="Previous"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5v14"/><path d="M19 5.5v13L9 12z" fill="currentColor" stroke="none"/></svg></button>
+                <button class="mp-play" id="mpPlay" type="button" title="Play" aria-label="Play"><svg class="i-play" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M7 4.5v15l13-7.5z"/></svg><svg class="i-pause" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg></button>
+                <button class="mp-ic" id="mpNext" type="button" title="Next" aria-label="Next"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5v14"/><path d="M5 5.5v13L15 12z" fill="currentColor" stroke="none"/></svg></button>
+                <button class="mp-ic" id="mpRepeat" type="button" title="Repeat off" aria-label="Repeat off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2.5 20.5 6 17 9.5"/><path d="M3.5 11.5V10a4 4 0 0 1 4-4h13"/><path d="M7 21.5 3.5 18 7 14.5"/><path d="M20.5 12.5V14a4 4 0 0 1-4 4h-13"/></svg><span class="mp-one">1</span></button>
+              </div>
+              <div class="mp-volbox">
+                <button class="mp-ic" id="mpMute" type="button" title="Mute" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z" fill="currentColor" stroke="none"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/></svg></button>
+                <input class="mp-range" id="mpVol" type="range" min="0" max="100" step="1" value="70" aria-label="Music volume">
+                <span class="mp-time" id="mpVolLbl">70%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sec-h">Queue</div>
+        <div class="card">
+          <div class="mq-head"><span class="mq-count" id="mqCount">0 tracks</span><button class="btn" id="musAdd" type="button">Add local music&hellip;</button></div>
+          <div class="mp-queue" id="mpQueue"></div>
+        </div>
+
+        <div class="sec-h" style="display:none">YouTube Music playlist</div>
+        <div class="card" style="display:none">
+          <div class="srow"><div class="lbl"><div class="t">Playlist link</div><div class="d">Paste a playlist link from music.youtube.com (or youtube.com). Its tracks are listed in the Queue above after any local files: click any song there to play it. Audio is saved in this profile on this PC. Nothing is uploaded or synced.</div></div></div>
+          <div class="mp-plrow"><input class="inp" id="mpPlUrl" type="text" placeholder="https://music.youtube.com/playlist?list=..." spellcheck="false" autocomplete="off"><button class="btn primary" id="mpPlLoad" type="button">Load playlist</button></div>
+          <div class="mp-plmsg" id="mpPlMsg">No playlist loaded yet.</div>
         </div>
       </section>
 
@@ -4568,6 +4686,7 @@ function renderWsSettings(inc){
 }
 function applyData(m){
   data=m||data;
+  if(m&&m.music)musicState=m.music;
   const s=data.settings||{};
   const inc=!!data.incognito;
   const isWs=!!data.workspaceId;
@@ -5483,6 +5602,7 @@ if(window.chrome&&chrome.webview){chrome.webview.addEventListener('message',ev=>
       if(window.requestAnimationFrame)requestAnimationFrame(()=>requestAnimationFrame(reveal));else setTimeout(reveal,0);
     }
   }
+  else if(m.type==='musicstate'){if(m.music){musicState=m.music;renderMusicController();}}
   else if(m.type==='shieldslists'){flApplyReply(m);}
   else if(m.type==='shields-toast'){flToast(m.text||'');}
   else if(m.type==='sitesettings'){ssRender(m);}
@@ -5663,6 +5783,9 @@ function renderWallpaper(){
   var alb=document.getElementById('thWallAlbum');if(alb)alb.onclick=function(){send('pickwallalbum');};
   var nx=document.getElementById('thWallNext');if(nx)nx.onclick=function(){send('wallnext');};
 })();
+var musicState=null,mpSeeking=false,mpVolDrag=false,mpLastVol=70;
+function mpFmt(sec){sec=Math.max(0,Math.floor(+sec||0));var m=Math.floor(sec/60),s=sec%60;return m+':'+(s<10?'0':'')+s;}
+function mpRangeFill(el,pct){if(el)el.style.setProperty('--fill',Math.max(0,Math.min(100,pct))+'%');}
 function renderMusic(){
   var s=(data&&data.settings)||{};
   var ex=document.getElementById('recolorEx');
@@ -5670,23 +5793,93 @@ function renderMusic(){
     var hosts=String(s.recolor_exceptions||'').split('|').map(function(x){return x.trim();}).filter(function(x){return x&&x!=='-';});
     ex.value=hosts.join(', ');
   }
-  var list=document.getElementById('musList');if(!list)return;
-  var tr=Array.isArray(data&&data.musicTracks)?data.musicTracks:[];
-  var idx=+(data&&data.musicIndex)||0;
-  var nx=document.getElementById('musNext');if(nx)nx.disabled=tr.length<2;
-  list.textContent='';
-  if(!tr.length){var em=document.createElement('div');em.className='mus-empty';em.textContent='No tracks added yet.';list.appendChild(em);return;}
-  tr.forEach(function(t,i){
-    var row=document.createElement('div');row.className='mus-row'+(i===idx?' on':'');row.setAttribute('role','button');row.tabIndex=0;
-    var nm=document.createElement('span');nm.className='mn';nm.textContent=t.name||t.path;row.appendChild(nm);
-    if(i===idx){var pl=document.createElement('span');pl.className='mx';pl.style.display='flex';pl.style.alignItems='center';pl.style.justifyContent='center';pl.textContent='\u266A';pl.title='Now playing';row.appendChild(pl);}
-    var x=document.createElement('button');x.type='button';x.className='mx';x.title='Remove';x.setAttribute('aria-label','Remove '+(t.name||t.path));x.textContent='\u2715';
-    x.onclick=function(ev){ev.stopPropagation();var rest=tr.filter(function(_,j){return j!==i;}).map(function(q){return q.path;}).join('|');setSetting('bg_music_tracks',rest||'-');};
-    row.appendChild(x);
-    row.onclick=function(){if(i!==idx)setSetting('bg_music_index',String(i));};
-    row.onkeydown=function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();row.click();}};
-    list.appendChild(row);
-  });
+  renderMusicController();
+}
+function renderMusicController(){
+  var g=function(id){return document.getElementById(id);};
+  var root=g('mp');if(!root)return;
+  var ms=musicState||{};
+  var st=String(ms.stage||'off');
+  var tracks=Array.isArray(ms.tracks)?ms.tracks:[];
+  var idx=+ms.index||0;if(idx<0||idx>=tracks.length)idx=0;
+  var curT=tracks[idx]||null;
+  root.classList.toggle('playing',st==='playing');
+  var k='Nothing playing',t='Your music queue is empty',sb='Add local music files below.',err='';
+  if(st==='off'){k='Music is off';t='Background music is turned off';sb='Turn on Background music above, then press play.';}
+  else if(st==='empty'){k='Queue empty';t='Your music queue is empty';sb='Add local music files below.';}
+  else if(curT){
+    if(curT.online){
+      var art=curT.artist||'YouTube Music';
+      k=art+(st==='playing'?'  \u00b7  Playing':(st==='paused'?'  \u00b7  Paused':(st==='loading'?'  \u00b7  Loading':'  \u00b7  YouTube Music')));
+      sb=st==='loading'?'Resolving and saving the audio\u2026 it starts playing automatically.':(st==='stopped'?'Finished. Press play to listen again.':'YouTube Music \u00b7 played from this PC');
+    } else {
+      k=st==='playing'?'Local file  \u00b7  Playing':(st==='paused'?'Local file  \u00b7  Paused':(st==='stopped'?'Local file  \u00b7  Finished':'Local file'));
+      sb='From this PC';
+    }
+    t=curT.title||curT.name||curT.videoId||'Unknown track';
+    if(st==='error'){err=String(ms.error||'This track could not be played.');sb='';}
+  }
+  g('mpKicker').textContent=k;g('mpTitle').textContent=t;g('mpSub').textContent=sb;
+  var stEl=g('mpStatus');stEl.textContent=err;stEl.className='mp-status'+(err?' err':'');
+  var playBtn=g('mpPlay');
+  playBtn.disabled=(st==='loading')||!tracks.length;
+  playBtn.title=(st==='playing')?'Pause':(st==='loading'?'Loading\u2026':'Play');
+  playBtn.setAttribute('aria-label',playBtn.title);
+  g('mpPrev').disabled=!tracks.length;
+  g('mpNext').disabled=!tracks.length;
+  var sh=g('mpShuffle');sh.classList.toggle('on',!!ms.shuffle);sh.setAttribute('aria-pressed',ms.shuffle?'true':'false');sh.title=ms.shuffle?'Shuffle on':'Shuffle off';
+  var rp=g('mpRepeat');var rone=!!ms.repeatOne,rall=!rone&&ms.loop!==false;
+  rp.classList.toggle('on',rone||rall);rp.classList.toggle('one',rone);
+  rp.title=rone?'Repeat one':(rall?'Repeat all':'Repeat off');rp.setAttribute('aria-label',rp.title);
+  var seek=g('mpSeek'),curL=g('mpCur'),durL=g('mpDur');
+  var len=+ms.length||0,pos=+ms.position||0;
+  var hasTrack=!!curT&&(st==='playing'||st==='paused'||st==='stopped')&&len>0;
+  seek.disabled=!hasTrack;
+  if(!mpSeeking){
+    if(hasTrack){
+      seek.max=String(len);seek.value=String(Math.min(len,Math.max(0,pos)));
+      mpRangeFill(seek,pos*100/len);curL.textContent=mpFmt(pos/1000);durL.textContent=mpFmt(len/1000);
+    } else {
+      seek.max='1000';seek.value='0';mpRangeFill(seek,0);curL.textContent='0:00';
+      durL.textContent=(curT&&curT.durationSec>0)?mpFmt(curT.durationSec):'0:00';
+    }
+  }
+  var vol=g('mpVol'),vl=g('mpVolLbl');
+  var v=+ms.volume;if(isNaN(v))v=70;if(v>0)mpLastVol=v;
+  if(!mpVolDrag){vol.value=String(v);mpRangeFill(vol,v);vl.textContent=v+'%';}
+  var mute=g('mpMute');mute.title=v===0?'Unmute':'Mute';mute.setAttribute('aria-label',mute.title);
+  var qEl=g('mpQueue');
+  var qSig=st+'|'+idx+'|'+tracks.map(function(tr){return [tr.title||tr.name||'',tr.name||'',tr.videoId||'',tr.online?1:0,tr.durationSec||0].join('~');}).join('|');
+  if(qEl&&qEl.dataset.sig!==qSig){
+    qEl.dataset.sig=qSig;
+    qEl.textContent='';
+    g('mqCount').textContent=tracks.length+(tracks.length===1?' track':' tracks');
+    if(!tracks.length){var em=document.createElement('div');em.className='mus-empty';em.style.padding='4px 8px 6px';em.textContent='No tracks yet. Add local music files to get started.';qEl.appendChild(em);}
+    tracks.forEach(function(tr,i){
+      var row=document.createElement('div');row.className='mq-row'+(i===idx?' on':'');row.setAttribute('role','button');row.tabIndex=0;
+      var num=document.createElement('span');num.className='mq-num';num.textContent=(i===idx&&(st==='playing'||st==='loading'))?'\u266A':String(i+1);row.appendChild(num);
+      var txt=document.createElement('div');txt.className='mq-txt';
+      var tt=document.createElement('div');tt.className='mq-title';tt.textContent=tr.title||tr.name||tr.videoId||'Track';txt.appendChild(tt);
+      var sub=document.createElement('div');sub.className='mq-sub';sub.textContent=tr.online?('YouTube Music'+(tr.artist?' \u00b7 '+tr.artist:'')):'Local file';txt.appendChild(sub);
+      row.appendChild(txt);
+      if(tr.online&&tr.durationSec>0){var du=document.createElement('span');du.className='mq-dur';du.textContent=mpFmt(tr.durationSec);row.appendChild(du);}
+      var src=document.createElement('span');src.className='mq-src'+(tr.online?' yt':'');src.textContent=tr.online?'YT':'FILE';row.appendChild(src);
+      var x=document.createElement('button');x.type='button';x.className='mq-x';x.title='Remove';x.setAttribute('aria-label','Remove '+(tr.title||tr.name||'track'));x.textContent='\u2715';
+      x.onclick=function(ev){ev.stopPropagation();send('mremovetrack '+i);};
+      row.appendChild(x);
+      row.onclick=function(){if(i===idx&&(st==='playing'||st==='loading'))return;send('mplayindex '+i);};
+      row.onkeydown=function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();row.click();}};
+      qEl.appendChild(row);
+    });
+  }
+  var plUrl=g('mpPlUrl');
+  var want=String(ms.playlistUrl||'');
+  if(plUrl&&plUrl.dataset.shown!==want&&document.activeElement!==plUrl){plUrl.value=want;plUrl.dataset.shown=want;}
+  var plBtn=g('mpPlLoad');var plBusy=!!ms.playlistLoading;plBtn.disabled=plBusy;plBtn.textContent=plBusy?'Loading\u2026':'Load playlist';
+  var plMsg=g('mpPlMsg');var msg=String(ms.playlistMessage||'');
+  if(!msg)msg=ms.playlistTitle?('Loaded playlist: '+ms.playlistTitle):'No playlist loaded yet.';
+  plMsg.textContent=msg;
+  plMsg.className='mp-plmsg'+(/(could not|not a youtube|no playable|failed|did not|refused|invalid)/i.test(msg)?' err':'');
 }
 (function(){
   var save=document.getElementById('recolorExSave');
@@ -5698,8 +5891,70 @@ function renderMusic(){
   }
   if(save)save.onclick=saveEx;
   if(ex)ex.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();saveEx();}});
-  var add=document.getElementById('musAdd');if(add)add.onclick=function(){send('pickmusic');};
-  var nxt=document.getElementById('musNext');if(nxt)nxt.onclick=function(){send('musicnext');};
+  var g=function(id){return document.getElementById(id);};
+  var add=g('musAdd');if(add)add.onclick=function(){send('pickmusic');};
+  var play=g('mpPlay');
+  if(play)play.onclick=function(){var ms=musicState||{};if(String(ms.stage||'')==='playing')send('mpause');else send('mplay');};
+  var prev=g('mpPrev');if(prev)prev.onclick=function(){send('mprev');};
+  var next=g('mpNext');if(next)next.onclick=function(){send('mnext');};
+  var shuf=g('mpShuffle');
+  if(shuf)shuf.onclick=function(){setSetting('bg_music_shuffle',(musicState&&musicState.shuffle)?'0':'1');};
+  var rep=g('mpRepeat');
+  if(rep)rep.onclick=function(){
+    var ms=musicState||{};var one=!!ms.repeatOne,rall=!one&&ms.loop!==false;
+    if(one){setSetting('bg_music_loop','0');setSetting('bg_music_repeat_one','0');}
+    else if(rall){setSetting('bg_music_repeat_one','1');}
+    else {setSetting('bg_music_loop','1');setSetting('bg_music_repeat_one','0');}
+  };
+  var seek=g('mpSeek');
+  if(seek){
+    seek.addEventListener('input',function(){
+      mpSeeking=true;var len=+seek.max||0,v=+seek.value||0;
+      mpRangeFill(seek,len>0?v*100/len:0);
+      var curL=g('mpCur');if(curL)curL.textContent=mpFmt(v/1000);
+    });
+    var endSeek=function(){
+      if(!mpSeeking)return;
+      var v=+seek.value||0;mpSeeking=false;send('mseek '+Math.round(v));
+    };
+    seek.addEventListener('change',endSeek);
+    seek.addEventListener('pointerup',endSeek);
+    seek.addEventListener('keyup',function(e){if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'||e.key==='End')endSeek();});
+  }
+  var vol=g('mpVol');
+  if(vol){
+    window.__mpVolApply=function(done){
+      var v=Math.max(0,Math.min(100,+vol.value||0));
+      if(v>0)mpLastVol=v;
+      mpVolDrag=!done;
+      mpRangeFill(vol,v);
+      var vl=g('mpVolLbl');if(vl)vl.textContent=v+'%';
+      if(!musicState)musicState={};
+      musicState.volume=v;
+      var mt=g('mpMute');if(mt){mt.title=v===0?'Unmute':'Mute';mt.setAttribute('aria-label',mt.title);}
+      setSetting('bg_music_volume',String(v));
+    };
+    vol.addEventListener('input',function(){window.__mpVolApply(false);});
+    vol.addEventListener('change',function(){window.__mpVolApply(true);});
+    vol.addEventListener('pointerup',function(){window.__mpVolApply(true);});
+    vol.addEventListener('touchend',function(){window.__mpVolApply(true);});
+    vol.addEventListener('blur',function(){window.__mpVolApply(true);});
+  }
+  var mute=g('mpMute');
+  if(mute)mute.onclick=function(){
+    var cur=Math.max(0,Math.min(100,+(g('mpVol')&&g('mpVol').value)||0));
+    if(cur>0)mpLastVol=cur;
+    var next=cur>0?0:(mpLastVol>0?mpLastVol:70);
+    var vv=g('mpVol');if(vv)vv.value=String(next);
+    if(window.__mpVolApply)window.__mpVolApply(true);
+  };
+  var plUrl=g('mpPlUrl'),plBtn=g('mpPlLoad');
+  function loadPl(){
+    if(!plUrl)return;var v=plUrl.value.trim();if(!v)return;
+    send('mloadyt '+v);
+  }
+  if(plBtn)plBtn.onclick=loadPl;
+  if(plUrl)plUrl.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();loadPl();}});
   renderMusic();
 })();
 </script>

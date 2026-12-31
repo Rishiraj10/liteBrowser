@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <thread>
@@ -53,6 +54,7 @@
 #include "little_reg.h"
 #include <mmsystem.h>
 #include "audio_engine.h"
+#include "music_yt.h"
 #include "split_layout.h"
 #include "theme_palette.h"
 #include "recolor_script.h"
@@ -117,11 +119,14 @@ const int kTimerSidebarRail = 24;              // fallback: collapse the sidebar
 const int kTimerSidebarAnim = 25;              // drives the docked sidebar popup width animation (rail <-> expanded)
 const int kTimerEdgeFast = 26;                 // fast edge polling while an auto-expand hover collapse waits for the rail paint ack
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
-const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
+const int kTimerMusic = 28;                    // background music: feeds the audio device, advances at track end, updates the controller
 const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
 const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
 const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
 const int kTimerPeekHist = 33;                 // Peek preview: re-read Back/Forward once the fresh page's history has been reset
+const int kTimerYtNav = 34;                   // YouTube identity reset: navigate after the cookie delete had time to run
+const int kTimerYtClean = 35;                 // YouTube identity reset: keep the flagged __Secure-YNID cleared while a YouTube tab is open
+struct MusicJob;                                 // background music worker job (defined with the music code)
 const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -149,6 +154,7 @@ const UINT WM_APP_SHIELD_JOB = WM_APP + 9;
 const UINT WM_APP_SITE_CERT = WM_APP + 10;
 const UINT WM_APP_CLOUD = cloud::kMsgCloudJob; // lParam: finished cloud::Job*, or 0 for a sign-in progress update
 const UINT WM_APP_THEME_PAL = WM_APP + 14;     // wallpaper-theme worker finished: wParam = job generation, lParam = PaletteJob*
+const UINT WM_APP_MUSIC = WM_APP + 15;         // background music worker finished: wParam = generation, lParam = MusicJob*
 const UINT WM_APP_UPDATE = WM_APP + 12;        // Settings > About updater: lParam = App::UpdateJob*
 const int kUpdEvtProgress = 1;                 // WM_APP_UPDATE wParam: download progress, lParam = job* (not owned)
 const int kUpdEvtCheckDone = 2;                // WM_APP_UPDATE wParam: update check finished, lParam = job* (owned by the handler)
@@ -4236,7 +4242,6 @@ std::wstring DefaultDownloadsFolderPath() {
 // depend on __uuidof support in the MinGW toolchain).
 const GUID kIIDWebView2Controller2 = {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}};
 const GUID kIIDWebView2Controller3 = {0xf9614724, 0x5d2b, 0x41dc, {0xae, 0xf7, 0x73, 0xd6, 0x2b, 0x51, 0x54, 0x3b}};
-const GUID kIIDWebView2Settings2 = {0xee9a0f68, 0xf46c, 0x4e32, {0xac, 0x23, 0xef, 0x8c, 0xac, 0x22, 0x4d, 0x2a}};
 const GUID kIIDWebView2Settings5 = {0x183e7052, 0x1d03, 0x43a0, {0xab, 0x99, 0x98, 0xe0, 0x43, 0xb6, 0x6b, 0x39}};
 const GUID kIIDWebView2_3 = {0xa0d6df20, 0x3b92, 0x416d, {0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57}};
 const GUID kIIDWebView2_8 = {0xe9632730, 0x6e1e, 0x43ab, {0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94}};
@@ -4396,9 +4401,17 @@ struct AppSettings {
     std::wstring key_sounds_custom;        // optional custom sound file (empty = built-in typewriter SFX)
     bool bg_music = false;
     int bg_music_volume = 70;
-    std::wstring bg_music_tracks;          // pipe-separated track paths
-    int bg_music_index = 0;
-    bool bg_music_loop = true;
+    std::wstring bg_music_tracks;          // pipe-separated local track paths
+    int bg_music_index = 0;                // index into the combined queue (local tracks first, then online tracks)
+    bool bg_music_loop = true;             // repeat all (or repeat one together with bg_music_repeat_one)
+    bool bg_music_repeat_one = false;      // repeat the current track
+    bool bg_music_shuffle = false;         // play the queue in random order
+    // YouTube Music playlist (local-only like the rest of the background music): the playlist link,
+    // its display title, and its tracks. Track entries are joined by '|' with fields separated by '~':
+    // videoId~title~artist~durationSeconds (title and artist are percent-escaped).
+    std::wstring bg_music_yt;
+    std::wstring bg_music_yt_playlist;
+    std::wstring bg_music_yt_title;
     // Little Blake floating link window (little_blake is settings.txt-only for now + remembered window rect).
     bool little_blake = true;
     int little_x = 0, little_y = 0, little_w = 0, little_h = 0;
@@ -4859,6 +4872,24 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   var host = (location.hostname || '').toLowerCase();
   var isYT = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(host);
   var isYTMain = /(^|\.)youtube\.com$/.test(host);
+  // YouTube's own dark-mode toggle handler (onDarkModeToggledAction) sometimes reloads the
+  // watch page with themeRefresh=1 shortly after load to re-fetch theme-dependent data. In
+  // this browser it fires on every load, reloading the page every few seconds: the player
+  // restarts, then stalls on a ~20 s SABR hold each time, so the video buffers or never
+  // plays. Keep the current page instead of reloading - theme CSS still applies locally.
+  if (isYTMain) {
+    try {
+      var navApi = window.navigation;
+      if (navApi && navApi.addEventListener) {
+        navApi.addEventListener('navigate', function (e) {
+          try {
+            var d = e.destination && e.destination.url || '';
+            if (/[?&]themeRefresh=/.test(d) && e.cancelable) e.preventDefault();
+          } catch (x) {}
+        });
+      }
+    } catch (x) {}
+  }
   var lastReport = 0;
   function report(n) {
     var now = Date.now();
@@ -4871,7 +4902,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     } catch (e) {}
   }
   var cssGeneric = 'ins.adsbygoogle,.adsbygoogle,[id^="google_ads_iframe"],[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],iframe[src*="amazon-adsystem.com"],iframe[src*="googletagmanager.com"],[data-ad],[data-ad-slot],[data-ad-unit],[aria-label="Advertisement"],[id^="ad-banner"],[id^="ad-wrapper"],[class^="ad-banner"],[class*="ad-banner"],[class^="ad-wrapper"],[class*="sponsored-ad"],[id^="taboola-"],[class^="trc_related_container"],.adsbox,.advertisement,[id^="adngin-"]{display:none !important}';
-  var cssYT = '#masthead-ad,#player-ads,#panels-full-bleed-header,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-statement-banner-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-video-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-search-pyv-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-video-masthead-ad-v3-renderer,ytd-sticky-header-ad-renderer,ytd-mealbar-promo-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ytd-display-ad-renderer),ytd-rich-item-renderer:has(ytd-promoted-sparkles-web-renderer),ytd-rich-item-renderer:has(ytd-promoted-video-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-banner-promo-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-brand-video-singleton-renderer),ytd-rich-section-renderer:has(ytd-primetime-promo-renderer),ytd-rich-section-renderer:has(ytd-mealbar-promo-renderer),ytd-rich-section-renderer:has(ytd-sticky-header-ad-renderer),ytd-reel-item-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-watch-next-secondary-results-renderer ytd-ad-slot-renderer,ytd-watch-next-secondary-results-renderer ytd-display-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-promoted-sparkles-web-renderer,ytd-watch-next-secondary-results-renderer ytd-action-companion-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-companion-slot-renderer,#related ytd-action-companion-ad-renderer,.ytp-ad-module,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-image-overlay,.ytp-ad-text-overlay,.ytp-ad-overlay-slot,.ytp-ad-overlay-container,.ytp-ad-progress-list,.ytp-ad-persistent-progress-bar-container,.ytp-ad-survey,.ytp-ad-duration-remaining,.video-ads,ytd-enforcement-message-view-model,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),ytd-popup-container:has(ytd-enforcement-message-view-model),ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer,ytmusic-carousel-shelf-renderer:has(ytmusic-display-ad-renderer){display:none !important}';
+  var cssYT = '#masthead-ad,#player-ads,#panels-full-bleed-header,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-statement-banner-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-video-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-search-pyv-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-video-masthead-ad-v3-renderer,ytd-sticky-header-ad-renderer,ytd-mealbar-promo-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ytd-display-ad-renderer),ytd-rich-item-renderer:has(ytd-promoted-sparkles-web-renderer),ytd-rich-item-renderer:has(ytd-promoted-video-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-banner-promo-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-brand-video-singleton-renderer),ytd-rich-section-renderer:has(ytd-primetime-promo-renderer),ytd-rich-section-renderer:has(ytd-mealbar-promo-renderer),ytd-rich-section-renderer:has(ytd-sticky-header-ad-renderer),ytd-reel-item-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-watch-next-secondary-results-renderer ytd-ad-slot-renderer,ytd-watch-next-secondary-results-renderer ytd-display-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-promoted-sparkles-web-renderer,ytd-watch-next-secondary-results-renderer ytd-action-companion-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-companion-slot-renderer,#related ytd-action-companion-ad-renderer,.ytp-ad-module,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-image-overlay,.ytp-ad-text-overlay,.ytp-ad-overlay-slot,.ytp-ad-overlay-container,.ytp-ad-progress-list,.ytp-ad-persistent-progress-bar-container,.ytp-ad-survey,.ytp-ad-duration-remaining,.video-ads,snackbar-view-model:has(a[href*="support.google.com/youtube/answer/3037019"]),ytd-enforcement-message-view-model,yt-enforcement-message-view-model,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),tp-yt-paper-dialog:has(yt-enforcement-message-view-model),ytd-popup-container:has(ytd-enforcement-message-view-model),ytd-popup-container:has(yt-enforcement-message-view-model),ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer,ytmusic-carousel-shelf-renderer:has(ytmusic-display-ad-renderer){display:none !important}';
   var style = document.createElement('style');
   style.id = '__lb_adblock_style';
   style.textContent = cssGeneric + (isYT ? cssYT : '');
@@ -4889,7 +4920,13 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   try { document.addEventListener('DOMContentLoaded', ensureStyle, { once: true }); } catch (e) {}
 
   var AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+  // Strip ad placement keys out of player responses, like uBlock Origin does on YouTube
+  // (json-prune / json-prune-fetch-response). The long startup stall that pruning alone used
+  // to cause is not solved by letting ads through - it is solved below by compressing the
+  // player's 17 s ad-countdown timer (uBO's nano-stb) and by the SABR policy strip.
+  var PRUNE_ADS = true;
   function hasRealAds(o) {
+    if (!PRUNE_ADS) return false;
     if (!o || typeof o !== 'object') return false;
     try {
       if (o.adPlacements && o.adPlacements.length) return true;
@@ -4900,8 +4937,14 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     } catch (e) {}
     return false;
   }
+  // NOTE: never strip auxiliaryUi.messageRenderers.enforcementMessageViewModel /
+  // bkaEnforcementMessageViewModel from player responses. YouTube stamps the player response
+  // and verifies those paths client-side (Vn0 / Km7); removing them makes the player show
+  // error 282054944 and skip through the playlist. The enforcement popup's pause is blocked
+  // separately below by guarding early pause() calls on the video element.
   function prune(o, depth) {
-    if (!o || typeof o !== 'object') return;
+    if (!PRUNE_ADS) return false;
+    if (!o || typeof o !== 'object') return false;
     try {
       for (var i = 0; i < AD_KEYS.length; i++) {
         var k = AD_KEYS[i];
@@ -4913,6 +4956,111 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
       if ((depth || 0) < 2) {
         if (o.playerResponse) prune(o.playerResponse, (depth || 0) + 1);
         if (o.response && o.response.playerResponse) prune(o.response.playerResponse, (depth || 0) + 1);
+      }
+    } catch (e) {}
+  }
+
+  // YouTube's anti-adblock enforcement prompt ('Experiencing interruptions?' toast / LOCKED_MODAL
+  // 'Ad blockers violate YouTube's Terms of Service') fires randomly on some sessions. Its
+  // handler (pendingEnforcementPromo -> cPN) opens the prompt and then pauses the player, which
+  // leaves the video stuck at 0:00 or paused mid-load even when the buffer is full. The prompt
+  // nodes are hidden/removed by CSS + sweep(); here we:
+  //  1. ignore page-initiated pause() calls on the video when the user did not just ask for one
+  //     (ads, navigation, hidden tab and ended videos are still allowed to pause);
+  //  2. remember real user pauses so the watchdog below respects them;
+  //  3. resume via the player API if the player still ends up paused/stuck without user intent
+  //     once media data is available.
+  // NOTE: never strip enforcementMessageViewModel from player responses - YouTube stamps the
+  // player response and shows error 282054944 (then skips the playlist) when it is missing.
+  var lbLastInput = 0, lbUserPaused = false, lbResumeAt = 0, lbEnfAt = 0, lbStallSince = 0, lbStallTries = 0, lbStallId = '';
+  function lbHasEnf(o) {
+    try {
+      if (!o || typeof o !== 'object') return false;
+      if (o.auxiliaryUi && o.auxiliaryUi.messageRenderers && (o.auxiliaryUi.messageRenderers.enforcementMessageViewModel || o.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel)) return true;
+      if (o.overlay && o.overlay.enforcementMessageViewModel) return true;
+      if (o.response && lbHasEnf(o.response)) return true;
+      if (o.playerResponse && lbHasEnf(o.playerResponse)) return true;
+    } catch (e) {}
+    return false;
+  }
+  function lbAdShowing() {
+    var pl = q('#movie_player, .html5-video-player');
+    if (!pl) return false;
+    try { return pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting') || !!q('.ytp-ad-player-overlay-layout', pl); } catch (e) { return false; }
+  }
+  if (isYTMain) {
+    try {
+      ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'wheel'].forEach(function (n) {
+        window.addEventListener(n, function () { lbLastInput = Date.now(); }, true);
+      });
+      window.addEventListener('popstate', function () { lbLastInput = Date.now(); }, true);
+      document.addEventListener('yt-navigate-start', function () { lbLastInput = Date.now(); }, true);
+      document.addEventListener('play', function (e) {
+        try { var t = e.target; if (t && t.tagName === 'VIDEO') lbUserPaused = false; } catch (x) {}
+      }, true);
+      document.addEventListener('playing', function (e) {
+        try { var t = e.target; if (t && t.tagName === 'VIDEO') lbUserPaused = false; } catch (x) {}
+      }, true);
+      document.addEventListener('pause', function (e) {
+        try {
+          var t = e.target;
+          if (t && t.tagName === 'VIDEO' && !document.hidden && (Date.now() - lbLastInput) < 1500) lbUserPaused = true;
+        } catch (x) {}
+      }, true);
+      var lbOrigPause = HTMLMediaElement.prototype.pause;
+      HTMLMediaElement.prototype.pause = function () {
+        try {
+          if (on && this && this.tagName === 'VIDEO' && !document.hidden && !this.ended) {
+            var lp = location.pathname || '';
+            if (lp.indexOf('/watch') === 0 || lp.indexOf('/embed') === 0 || lp.indexOf('/shorts') === 0 || host === 'youtube.com' || host === 'www.youtube.com') {
+              if (!lbAdShowing() && (Date.now() - lbLastInput) > 1500 && !lbUserPaused && (Date.now() - lbEnfAt) < 12000) return;
+            }
+          }
+        } catch (x) {}
+        return lbOrigPause.apply(this, arguments);
+      };
+      if (!window.__lbResumeTimer) {
+        window.__lbResumeTimer = setInterval(function () {
+          try {
+            if (!on || !isYTMain || document.hidden || lbUserPaused || lbAdShowing()) return;
+            var lp = location.pathname || '';
+            if (lp.indexOf('/watch') !== 0 && lp.indexOf('/embed') !== 0 && lp.indexOf('/shorts') !== 0) return;
+            var pl = q('#movie_player'); if (!pl) return;
+            var v = q('video.html5-main-video', pl) || q('video', pl);
+            if (!v || v.ended || v.error) { lbStallSince = 0; return; }
+            var ps = -1;
+            try { ps = (typeof pl.getPlayerState === 'function') ? pl.getPlayerState() : -1; } catch (x) {}
+            // YouTube's anti-adblock holdback can reject SABR media requests so the video sits
+            // on a spinner at 0:00 with no data, sometimes for good. Re-issue the load (same as
+            // clicking the video again) after 6 s of no progress, at most twice per video.
+            var vid = '';
+            try { vid = (pl.getVideoData ? (pl.getVideoData().video_id || '') : ''); } catch (x) {}
+            if (vid !== lbStallId) { lbStallId = vid; lbStallSince = 0; lbStallTries = 0; }
+            var noData = v.currentTime < 0.05 && v.readyState < 2 && (v.paused || ps === 3 || ps === 1 || ps === 5);
+            if (!noData) {
+              lbStallSince = 0;
+              if (v.currentTime > 0.5) lbStallTries = 0;
+            } else if (!lbStallSince) {
+              lbStallSince = Date.now();
+            } else if ((Date.now() - lbStallSince) > 12000 && lbStallTries < 2 && (Date.now() - lbLastInput) > 2500 && vid) {
+              lbStallTries++;
+              lbStallSince = Date.now();
+              try { if (typeof pl.loadVideoById === 'function') pl.loadVideoById(vid); } catch (x) {}
+              return;
+            }
+            if ((Date.now() - lbEnfAt) > 12000) return;
+            var stuck = v.paused || (ps === 3 && v.readyState >= 2 && v.currentTime < 0.05);
+            if (!stuck) return;
+            var bh = 0;
+            try { if (typeof pl.getStatsForNerds === 'function') bh = parseFloat(pl.getStatsForNerds().buffer_health_seconds) || 0; } catch (x) {}
+            if (v.readyState < 2 && !(bh > 0.5)) return;
+            if ((Date.now() - lbLastInput) < 1500) return;
+            if (Date.now() - lbResumeAt < 1200) return;
+            lbResumeAt = Date.now();
+            try { if (typeof pl.playVideo === 'function') pl.playVideo(); } catch (x) {}
+            try { if (v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); } } catch (x) {}
+          } catch (x) {}
+        }, 700);
       }
     } catch (e) {}
   }
@@ -4978,7 +5126,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         var hasVisibleDlg = false;
         for (var j = 0; j < openDlgs.length; j++) {
           var r = openDlgs[j].getBoundingClientRect();
-          if (r.width > 0 && r.height > 0 && !openDlgs[j].querySelector('ytd-enforcement-message-view-model')) {
+          if (r.width > 0 && r.height > 0 && !openDlgs[j].querySelector('ytd-enforcement-message-view-model,yt-enforcement-message-view-model')) {
             hasVisibleDlg = true;
             break;
           }
@@ -4997,7 +5145,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
       var ads = document.querySelectorAll('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-search-pyv-renderer,ytd-statement-banner-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-video-masthead-ad-v3-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-sticky-header-ad-renderer,ytd-player-legacy-desktop-watch-ads-renderer,ytd-action-companion-ad-renderer,ytd-companion-slot-renderer,ytd-mealbar-promo-renderer,ytd-enforcement-message-view-model,ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer');
       for (var i = 0; i < ads.length; i++) {
         var a = ads[i];
-        if (a.tagName === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL') {
+        if (a.tagName.indexOf('ENFORCEMENT') !== -1) {
           try {
             var dlg = a.closest('tp-yt-paper-dialog');
             var wasVisible = false;
@@ -5025,6 +5173,30 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         try {
           var wrap = a.closest('ytd-rich-item-renderer,ytd-reel-item-renderer,ytd-reel-video-renderer,ytd-rich-section-renderer');
           if (wrap) hideEl(wrap);
+        } catch (e) {}
+      }
+      var prompts = document.querySelectorAll('snackbar-view-model,yt-enforcement-message-view-model,ytd-enforcement-message-view-model,ytd-snackbar,yt-snackbar,tp-yt-paper-toast');
+      for (var pi = 0; pi < prompts.length; pi++) {
+        var pe = prompts[pi];
+        var ptxt = '';
+        try { ptxt = (pe.innerText || pe.textContent || ''); } catch (e) {}
+        var ptag = pe.tagName || '';
+        var isEnf = ptag.indexOf('ENFORCEMENT') !== -1 || /Experiencing interruptions|Ad blockers|Find out why|ads are (blocked|not allowed)/i.test(ptxt);
+        if (!isEnf) continue;
+        lbEnfAt = Date.now();
+        try {
+          var pd = pe.closest('tp-yt-paper-dialog');
+          if (pd) { if (typeof pd.close === 'function') { try { pd.close(); } catch (e) {} } hideEl(pd); pd.remove(); }
+        } catch (e) {}
+        hideEl(pe);
+        try { pe.remove(); } catch (e) {}
+        unlockScroll();
+        try {
+          var pm = q('#movie_player');
+          if (pm && !playerAdShowing() && !lbUserPaused && typeof pm.playVideo === 'function') {
+            var pmv = q('video.html5-main-video', pm) || q('video', pm);
+            if (pmv && pmv.paused && !pmv.ended && pmv.readyState >= 2) pm.playVideo();
+          }
         } catch (e) {}
       }
       unlockScroll();
@@ -5113,11 +5285,24 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
 
   if (!isYT) return;
 
+  // uBO "nano-stb" (adjust-setTimeout): once the ad placement data is gone the player arms a
+  // 17 000 ms fallback countdown while it would have played the ad, and sits on a spinner for
+  // the whole time. Scaling that one timer down to 17 ms makes the player move on at once.
+  try {
+    var origST = window.setTimeout;
+    window.setTimeout = function (fn, delay) {
+      var a = Array.prototype.slice.call(arguments);
+      if (on && a[1] === 17000) a[1] = 17;
+      return origST.apply(this, a);
+    };
+  } catch (e) {}
+
   var origParse = JSON.parse;
   try {
     JSON.parse = function (text, reviver) {
       var r = origParse.apply(this, arguments);
       if (on && r && typeof r === 'object') {
+        if (lbHasEnf(r)) lbEnfAt = Date.now();
         var had = hasRealAds(r);
         prune(r, 0);
         if (had) report(1);
@@ -5139,6 +5324,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
             if (ct.indexOf('json') === -1) return res;
             return res.clone().text().then(function (txt) {
               if (!on) return res;
+              if (txt.indexOf('enforcementMessageViewModel') !== -1) lbEnfAt = Date.now();
               if (txt.indexOf('adPlacements') === -1 && txt.indexOf('playerAds') === -1 && txt.indexOf('adSlots') === -1 && txt.indexOf('adBreakHeartbeatParams') === -1) return res;
               try {
                 var j = origParse(txt);
@@ -5172,6 +5358,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
           if (xhr.readyState !== 4 || !on) return;
           try {
             var t = (xhr.responseType === '' || xhr.responseType === 'text') ? xhr.responseText : '';
+            if (t && t.indexOf('enforcementMessageViewModel') !== -1) lbEnfAt = Date.now();
             if (!t || (t.indexOf('adPlacements') === -1 && t.indexOf('playerAds') === -1 && t.indexOf('adSlots') === -1 && t.indexOf('adBreakHeartbeatParams') === -1)) return;
             var j = origParse(t);
             var had = hasRealAds(j);
@@ -5197,6 +5384,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         get: function () { return val; },
         set: function (v) {
           if (on && v && typeof v === 'object') {
+            if (lbHasEnf(v)) lbEnfAt = Date.now();
             var had = hasRealAds(v);
             prune(v, 0);
             if (had) report(1);
@@ -5212,6 +5400,279 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     try { document.addEventListener('DOMContentLoaded', function () { ensureStyle(); try { skipAd(); sweep(); } catch (e) {} }, { once: true }); } catch (e) {}
   }
 })();)LBAD";
+
+// YouTube SABR playback fix. When YouTube answers the first playback (SABR) request
+// with a tiny policy-only reply (UMP NEXT_REQUEST_POLICY part, type 35, carrying a
+// multi-second backoff), the web player sits on a spinner for the whole backoff
+// before sending its follow-up request with the updated SABR context - which is
+// what actually gets the video data. Real Chrome's player sends that follow-up
+// immediately, so startup is fast. This wrapper strips NEXT_REQUEST_POLICY parts
+// out of googlevideo UMP responses so the player sends its follow-up right away.
+const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
+  'use strict';
+  if (window.__lbSabrPolicyFix) return;
+  try {
+    var host = (location.hostname || '').toLowerCase();
+    if (!/(^|\.)youtube\.com$/.test(host)) return;
+    var orig = window.fetch;
+    if (typeof orig !== 'function' || typeof TransformStream !== 'function') return;
+    window.__lbSabrPolicyFix = true;
+    function isSabr(u) {
+      return typeof u === 'string' && /^https:\/\/[^\/]*\.googlevideo\.com\/videoplayback/.test(u);
+    }
+    function rv(buf, pos) {
+      var r = 0, s = 0, i = pos;
+      while (i < buf.length) {
+        var b = buf[i++];
+        r += (b & 0x7f) * Math.pow(2, s);
+        if (!(b & 0x80)) return [r, i];
+        s += 7;
+        if (s > 49) return null;
+      }
+      return null;
+    }
+    function concat(a, b) {
+      if (!a.length) return b;
+      var r = new Uint8Array(a.length + b.length);
+      r.set(a, 0); r.set(b, a.length);
+      return r;
+    }
+    // NEXT_REQUEST_POLICY (UMP type 35) carries a pacing/hold delay in protobuf field 4
+    // (milliseconds). YouTube sends 2 s for normal pacing but 4-20 s when it holds back
+    // playback (ad hold, suspected ad blocker, reload loops), which leaves the player on a
+    // spinner. Shorten any delay over 2.5 s to 100 ms so the player asks for media at once.
+    function shrink35(bytes) {
+      var t = rv(bytes, 0); if (!t || t[0] !== 35) return bytes;
+      var sz = rv(bytes, t[1]); if (!sz) return bytes;
+      var p = sz[1], pend = p + sz[0];
+      if (pend > bytes.length) return bytes;
+      var res = [], i = p, changed = false;
+      while (i < pend) {
+        var key = rv(bytes, i); if (!key) return bytes;
+        var field = Math.floor(key[0] / 8), wire = key[0] & 7, endf;
+        if (wire === 0) {
+          var v = rv(bytes, key[1]); if (!v) return bytes;
+          endf = v[1];
+          if (field === 4 && v[0] > 2500) {
+            res.push(bytes.subarray(i, key[1]));
+            res.push(0x64); // 100 ms
+            changed = true;
+            i = endf;
+            continue;
+          }
+        } else if (wire === 2) {
+          var l = rv(bytes, key[1]); if (!l) return bytes;
+          endf = l[1] + l[0]; if (endf > pend) return bytes;
+        } else if (wire === 5) { endf = key[1] + 4; }
+        else if (wire === 1) { endf = key[1] + 8; }
+        else return bytes;
+        if (endf > pend) return bytes;
+        res.push(bytes.subarray(i, endf));
+        i = endf;
+      }
+      if (!changed) return bytes;
+      var plen = 0, k;
+      for (k = 0; k < res.length; k++) plen += res[k].length;
+      var hdr = [0x23], n = plen;
+      do { var b = n & 0x7f; n >>= 7; if (n) b |= 0x80; hdr.push(b); } while (n);
+      var outb = new Uint8Array(hdr.length + plen), o = 0;
+      for (k = 0; k < hdr.length; k++) outb[o++] = hdr[k];
+      for (k = 0; k < res.length; k++) { outb.set(res[k], o); o += res[k].length; }
+      return outb;
+    }
+    function bodyReusable(init) {
+      try {
+        var b = init && init.body;
+        if (!b) return true;
+        if (typeof b === 'string') return true;
+        if (typeof ArrayBuffer !== 'undefined' && (b instanceof ArrayBuffer || ArrayBuffer.isView(b))) return true;
+        if (typeof Blob !== 'undefined' && b instanceof Blob) return true;
+        if (typeof URLSearchParams !== 'undefined' && b instanceof URLSearchParams) return true;
+        if (typeof FormData !== 'undefined' && b instanceof FormData) return true;
+        return false;
+      } catch (e) { return false; }
+    }
+    // YouTube answers flagged sessions with part 67 (the 'Experiencing interruptions?' toast)
+    // and then rejects the follow-up SABR media requests (403 / network error) for several
+    // seconds. The player waits its own long backoff before retrying, and on some sessions
+    // keeps failing, leaving the video on a spinner at 0:00. Retry the request ourselves with
+    // short delays until YouTube lets it through (abort and non-reusable bodies excepted).
+    function fetchSabrRetry(input, init) {
+      var self = this, t0 = Date.now(), delay = 200;
+      function attempt() {
+        if (init && init.signal && init.signal.aborted) {
+          return orig.call(self, input, init);
+        }
+        var pr;
+        try { pr = orig.call(self, input, init); }
+        catch (e) { pr = Promise.reject(e); }
+        return pr.then(function (resp) {
+          if (resp && resp.ok) return resp;
+          if ((Date.now() - t0) > 25000 || !bodyReusable(init)) return resp;
+          return new Promise(function (res) { setTimeout(res, delay); }).then(function () {
+            delay = Math.min(800, Math.round(delay * 1.5));
+            return attempt();
+          });
+        }, function (err) {
+          if ((Date.now() - t0) > 25000 || !bodyReusable(init)) throw err;
+          if (init && init.signal && init.signal.aborted) throw err;
+          return new Promise(function (res) { setTimeout(res, delay); }).then(function () {
+            delay = Math.min(800, Math.round(delay * 1.5));
+            return attempt();
+          });
+        });
+      }
+      return attempt();
+    }
+    window.fetch = function (input, init) {
+      var url = '';
+      try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
+      if (!isSabr(url)) return orig.apply(this, arguments);
+      return fetchSabrRetry.call(this, input, init).then(function (resp) {
+        try {
+          var ct = resp.headers.get('content-type') || '';
+          if (ct.indexOf('vnd.yt-ump') === -1 || resp.headers.get('content-encoding') || !resp.body) return resp;
+          var reader = resp.body.getReader();
+          var pending = new Uint8Array(0);
+          var seen57 = false;
+          var ts = new TransformStream({
+            transform: function (chunk, ctrl) {
+              var data = concat(pending, chunk);
+              var pos = 0, parts = [], total = 0, has57 = false;
+              for (;;) {
+                var t = rv(data, pos); if (!t) break;
+                var sz = rv(data, t[1]); if (!sz) break;
+                var end = sz[1] + sz[0];
+                if (end > data.length) break;
+                if (t[0] === 57) has57 = true;
+                parts.push([pos, end, t[0]]);
+                pos = end;
+              }
+              pending = data.slice(pos);
+              if (!parts.length) return;
+              if (has57) seen57 = true;
+              var keep = [];
+              for (var i = 0; i < parts.length; i++) {
+                if (parts[i][2] === 67) continue;
+                if (parts[i][2] === 35) {
+                  if (has57 || seen57) continue;
+                  var shr = shrink35(data.subarray(parts[i][0], parts[i][1]));
+                  keep.push(shr);
+                  total += shr.length;
+                  continue;
+                }
+                keep.push(data.subarray(parts[i][0], parts[i][1]));
+                total += parts[i][1] - parts[i][0];
+              }
+              if (total) {
+                var out = new Uint8Array(total), o = 0;
+                for (var k = 0; k < keep.length; k++) { out.set(keep[k], o); o += keep[k].length; }
+                ctrl.enqueue(out);
+              }
+            },
+            flush: function (ctrl) { if (pending.length) ctrl.enqueue(pending); }
+          });
+          var writer = ts.writable.getWriter();
+          (function pump() {
+            reader.read().then(function (r) {
+              if (r.done) { writer.close(); return; }
+              writer.write(r.value).then(pump, function () {});
+            }, function (e) { try { writer.abort(e); } catch (_) {} });
+          })();
+          var h = new Headers(resp.headers);
+          try { h.delete('content-length'); } catch (e) {}
+          return new Response(ts.readable, { status: resp.status, statusText: resp.statusText, headers: h });
+        } catch (e) { return resp; }
+      });
+    };
+  } catch (e) {}
+})();)LBSABR";
+
+// YouTube keeps a flagged visitor identity in the page for the whole watch session, so moving to
+// the next video inside the same page (click on a recommendation/playlist item, Next, autoplay,
+// radio) stalls for several seconds even when the identity cookie has already been cleared.
+// For a watch-to-watch change on YouTube, skip the in-page router and load the target watch URL
+// as a fresh document instead. Blake's identity reset then gives that page a fresh visitor, so
+// every video starts in about two seconds. Modifier clicks (new tab/window) are left alone.
+const wchar_t* kYtFullNavJs = LR"LBNAV((function () {
+  'use strict';
+  try {
+    var host = (location.hostname || '').toLowerCase();
+    if (!/(^|\.)youtube\.com$/.test(host)) return;
+    if (window.top !== window) return;
+    if (window.__lbYtFullNav) return;
+    window.__lbYtFullNav = true;
+    var bootT = Date.now();
+    function vid(u) {
+      try {
+        var x = new URL(u, location.href);
+        if (!/(^|\.)youtube\.com$/.test(x.hostname)) return '';
+        return x.searchParams.get('v') || '';
+      } catch (e) { return ''; }
+    }
+    // Ask the app to open the URL through its YouTube identity reset (delete __Secure-YNID, then
+    // navigate), so the new document cannot race a freshly re-issued flagged cookie.
+    function nav(u) {
+      try {
+        var abs = new URL(u, location.href).href;
+        if (!/^https:\/\/(www\.|m\.|music\.)?youtube\.com\/watch\b/.test(abs)) return false;
+        if (window.chrome && chrome.webview && chrome.webview.postMessage) {
+          chrome.webview.postMessage('lbwatch ' + abs);
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+    function go(u) {
+      try {
+        var abs = new URL(u, location.origin).href;
+        if (!/\/watch\b/.test(abs)) return false;
+        if (!vid(abs) || vid(abs) === vid(location.href)) return false;
+        if (!nav(abs)) location.href = abs;
+        return true;
+      } catch (e) { return false; }
+    }
+    document.addEventListener('click', function (e) {
+      try {
+        if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        if (a.target && a.target !== '' && a.target !== '_self') return;
+        var href = a.href || '';
+        var cur = vid(location.href);
+        var next = vid(href);
+        if (!cur || !next || next === cur) return;
+        if (!/\/watch\b/.test(href)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!nav(href)) location.href = href;
+      } catch (err) {}
+    }, true);
+    var knownVid = vid(location.href);
+    function checkNav(before) {
+      var t0 = Date.now();
+      var iv = setInterval(function () {
+        var now = vid(location.href);
+        if (now && now !== before) { clearInterval(iv); if (!nav(location.href)) location.reload(); return; }
+        if (Date.now() - t0 > 1500) clearInterval(iv);
+      }, 25);
+    }
+    window.addEventListener('yt-navigate-start', function () {
+      try {
+        var before = vid(location.href);
+        if (!before || !knownVid || Date.now() < bootT + 1200) return;
+        checkNav(before);
+      } catch (err) {}
+    }, true);
+    window.addEventListener('yt-navigate-finish', function () {
+      try {
+        if (!knownVid || Date.now() < bootT + 1200) return;
+        var now = vid(location.href);
+        if (now && now !== knownVid) { if (!nav(location.href)) location.reload(); }
+      } catch (err) {}
+    }, true);
+  } catch (e) {}
+})();)LBNAV";
 
 const wchar_t* kAdblockFlagOn = L"window.__lbAdblockEnabled = true;";
 const wchar_t* kAdblockFlagOff = L"window.__lbAdblockEnabled = false;";
@@ -5275,6 +5736,10 @@ struct Tab {
     std::wstring peek_mod_script_js;   // body currently registered (or being registered) for the Peek modifier; empty = none
     std::wstring peek_mod_applied;     // last Peek modifier pushed to the live document (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
+    // YouTube identity reset: pending Blake-initiated navigation, issued from a short timer
+    // once the __Secure-YNID cookie delete has gone out.
+    bool yt_nav_pending = false;
+    std::wstring yt_nav_url;
 };
 
 struct LittleSavedItem {
@@ -6423,6 +6888,24 @@ public:
     lbaudio::MusicPlayer music_;
     bool key_sounds_failed_logged_ = false;
     bool music_paused_by_watcher_ = false;  // true only when the media watcher paused the music
+    // Background music controller state. Everything stays on this machine: online (YouTube Music)
+    // tracks are downloaded to data_dir\music_cache and then played from disk like local files.
+    bool loading_settings_ = false;         // LoadSettings() is applying saved lines: no playback side effects
+    bool music_user_paused_ = false;        // the user pressed Pause: stay paused across automatic refreshes
+    bool music_loading_ = false;            // an online track is being resolved/downloaded right now
+std::vector<std::wstring> music_cache_order_;   // online tracks kept in music_cache, oldest first (max 5)
+    int music_loading_index_ = -1;          // queue index the running prepare job is for
+    std::wstring music_loading_video_;      // video id the running prepare job is for
+    unsigned music_gen_ = 1;                // bumped whenever the active track/prepare is replaced
+    std::shared_ptr<std::atomic<bool>> music_cancel_;   // cancel flag for the active prepare job
+    std::wstring music_error_;              // last playback / download error (shown in the controller)
+    int music_error_index_ = -1;            // queue index the error belongs to
+    int music_fail_streak_ = 0;             // consecutive failed tracks: auto-skip stops after one full queue
+    bool music_playlist_loading_ = false;   // loading a YouTube Music playlist in the background
+    std::wstring music_playlist_msg_;       // playlist load result / error shown in the Music section
+    unsigned music_playlist_gen_ = 0;       // cancels superseded playlist fetches
+    std::wstring last_music_state_json_;    // dedupe for controller pushes
+    unsigned music_rng_ = 0x9E3779B9u;      // shuffle randomiser state
     // Wallpaper-derived theme store: one palette per current wallpaper, built on a worker thread
     // (one job at a time; rapid wallpaper/slideshow changes coalesce to the newest picture).
     lbtheme::Palette theme_pal_;
@@ -6449,6 +6932,24 @@ public:
     void OnMusicWatchTimer();
     bool AnyTabPlayingAudio() const;
     std::vector<std::wstring> MusicTracks() const;
+    // Background music queue + controller (local files and YouTube Music tracks share one queue).
+    struct MusicTrackView { bool online = false; std::wstring path; std::wstring videoId; std::wstring title; std::wstring artist; int durationSec = 0; };
+    std::vector<MusicTrackView> MusicQueue() const;
+    std::wstring MusicCachePath(const std::wstring& videoId) const;
+    void ApplyMusicAfterSettingsLoad_();
+    void StopMusicPlayback_();
+    void StartMusicTrack_(int idx, bool userAction);
+    bool PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay);
+    void BeginOnlinePrepare_(const std::wstring& videoId, const std::wstring& cachePath, int idx);
+void TouchMusicCache_(const std::wstring& videoId);
+    void CancelMusicPrepare_();
+    void OnMusicTrackFailed_(const std::wstring& message);
+    void AdvanceMusic_(bool manual);
+    void FinishMusicStop_();
+    bool HandleMusicCommand(const std::wstring& cmd, const std::wstring& arg);
+    void OnMusicJobDone(unsigned gen, MusicJob* job);
+    std::wstring MusicStateJson();
+    void PushMusicState(bool force);
     int next_group_id_ = 1;
     std::vector<std::wstring> muted_sites_;
     int next_id_ = 1;
@@ -6562,6 +7063,7 @@ public:
     void PersistAppearanceKey(const std::wstring& key) const;
     void ReloadAppearanceFromDisk();
     void ReloadWindowChromeFromDisk();
+    void ReloadMusicFromDisk();
     int WinWidthCss() const;
     int WinHeightCss() const;
     int SidebarReserveCss() const;
@@ -6882,9 +7384,14 @@ public:
     void OnFpScriptAdded(int tab_id, int gen, LPCWSTR id);
     void RefreshFpScript(Tab* t, const std::wstring& url);
     void RefreshAllFpScripts();
-    // User-Agent protection uses the real WebView2 User-Agent setting (header + JS stay in step).
-    std::wstring real_ua_cache_;  // runtime default User-Agent, captured before any override
-    std::wstring fake_ua_cache_;  // generic Chrome UA built from the default by dropping Edge tokens
+    // Browser-wide Chrome identity (UA string + UA client hints) applied by CDP to every controller.
+    void ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* done);
+    void OnTabIdentityReady(int tab_id, const std::wstring& url);
+    // YouTube anti-adblock holdback: drops the flagged __Secure-YNID cookie before a YouTube load.
+    void ResetYouTubeYnid(ICoreWebView2* wv);
+    void NavigateWithYtReset(Tab* t, const std::wstring& url);
+    void ReissueYtNavs();
+    void CleanYouTubeYnids();
     // Chrome Web Store / native WebView2 browser extensions
     struct ExtInstallJob {
         HWND hwnd = nullptr;
@@ -7295,12 +7802,126 @@ struct EnvCb : ComBase<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandle
         return S_OK;
     }
 };
+// Browser-wide Chrome identity. WebView2 advertises Edge through User-Agent Client Hints (the
+// Sec-CH-UA* request headers and navigator.userAgentData) even when the UA string is switched to
+// Chrome, and sends the high-entropy hints to every site by default. YouTube reacts to that
+// identity by answering the first video playback request with a tiny "wait/redirect" reply and
+// stalling playback for ~10-20 s before retrying; without UA client hints the same video starts
+// in about a second. Overriding only userAgent via CDP (deliberately no userAgentMetadata) makes
+// Chromium stop sending UA client hints on this target altogether and keeps the plain Chrome UA
+// string. Applied to every controller as soon as it is created; tabs wait for this before their
+// first navigation.
+void App::ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* done) {
+    if (!wv) return;
+    std::wstring major;
+    for (wchar_t ch : wv2_version_) {
+        if (ch >= L'0' && ch <= L'9') major += ch;
+        else break;
+    }
+    if (major.empty()) major = L"134";
+    std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + L".0.0.0 Safari/537.36";
+    std::wstring p = L"{\"userAgent\":\"" + ua + L"\"}";
+    wv->CallDevToolsProtocolMethod(L"Emulation.setUserAgentOverride", p.c_str(), done);
+}
+
+// True for http(s) pages on youtube.com or any subdomain.
+static bool IsYouTubePageUrl(const std::wstring& url) {
+    std::wstring h = lb::ToLowerAscii(url);
+    if (h.rfind(L"https://", 0) != 0 && h.rfind(L"http://", 0) != 0) return false;
+    size_t s = h.find(L"://") + 3;
+    size_t e = h.find_first_of(L"/?#", s);
+    std::wstring host = h.substr(s, e == std::wstring::npos ? std::wstring::npos : e - s);
+    return host == L"youtube.com" || (host.size() > 12 && host.compare(host.size() - 12, 12, L".youtube.com") == 0);
+}
+
+
+// YouTube ties its anti-adblock holdback to the __Secure-YNID identity cookie: once that
+// identity is flagged, the player gets policy-only replies and stalls 5-10 s or more before the
+// video starts. Dropping the cookie before a YouTube page request makes YouTube issue a fresh,
+// unflagged identity for the visit, so playback starts in about a second. Sign-in, preferences
+// and visitor cookies are left alone.
+void App::ResetYouTubeYnid(ICoreWebView2* wv) {
+    if (!wv) return;
+    static const wchar_t* kDel[] = {
+        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/"})",
+        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/","partitionKey":{"topLevelSite":"https://youtube.com","hasCrossSiteAncestor":false}})",
+        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/","partitionKey":{"topLevelSite":"https://google.com","hasCrossSiteAncestor":true}})",
+    };
+    for (const wchar_t* p : kDel) wv->CallDevToolsProtocolMethod(L"Network.deleteCookies", p, nullptr);
+}
+
+// Navigation started by Blake itself (address bar, new tab, bookmark, restored tab): for a
+// YouTube URL, delete the identity cookie first and navigate a few ms later, once the delete
+// went out. No navigation is ever cancelled, so page loading cannot get stuck.
+void App::NavigateWithYtReset(Tab* t, const std::wstring& url) {
+    if (!t || !t->webview || url.empty()) return;
+    if (IsYouTubePageUrl(url)) {
+        ResetYouTubeYnid(t->webview);
+        t->yt_nav_pending = true;
+        t->yt_nav_url = url;
+        if (hwnd_) { SetTimer(hwnd_, kTimerYtNav, 55, nullptr); return; }
+    }
+    t->webview->Navigate(url.c_str());
+}
+
+// Timer tick: re-issue the Blake-initiated YouTube navigations that waited for the cookie delete.
+void App::ReissueYtNavs() {
+    for (auto& up : tabs_) {
+        Tab* t = up.get();
+        if (!t || !t->yt_nav_pending || !t->webview) continue;
+        t->yt_nav_pending = false;
+        std::wstring u = t->yt_nav_url;
+        if (!u.empty()) {
+            // Delete again right before navigating: the page may have re-issued its identity
+            // cookie during the short wait, and that copy would otherwise ride along.
+            ResetYouTubeYnid(t->webview);
+            t->webview->Navigate(u.c_str());
+        }
+    }
+}
+
+// Timer tick while a YouTube tab is open: YouTube flags its identity cookie during playback and
+// then reuses it for the next video, which is what stalls SPA/next-video loads. Keep deleting it
+// so every player request starts as a fresh, unflagged visit. Only the identity cookie is
+// touched; sign-in, preferences and visitor cookies stay.
+void App::CleanYouTubeYnids() {
+    bool any = false;
+    for (auto& up : tabs_) {
+        Tab* t = up.get();
+        if (!t || !t->webview || !IsYouTubePageUrl(t->url)) continue;
+        ResetYouTubeYnid(t->webview);
+        any = true;
+    }
+    if (!any && hwnd_) KillTimer(hwnd_, kTimerYtClean);
+}
+
+// Fires when the identity override has been installed on a new tab's controller, then starts the
+// tab's first navigation so even the very first document request goes out under the Chrome identity.
+struct IdentityReadyCb : ComBase<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
+    App* app;
+    int id;
+    std::wstring url;
+    IdentityReadyCb(App* a, int i, const std::wstring& u) : app(a), id(i), url(u) {}
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT, LPCWSTR) override {
+        if (app) app->OnTabIdentityReady(id, url);
+        return S_OK;
+    }
+};
+
 struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
     App* app;
     int id;
     ControllerCb(App* a, int i) : app(a), id(i) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* c) override {
         if (!app) return S_OK;
+        if (id <= 0 && SUCCEEDED(hr) && c) {
+            // Shell / popup webviews (tabs apply the identity themselves before navigating).
+            ICoreWebView2* wv = nullptr;
+            if (SUCCEEDED(c->get_CoreWebView2(&wv)) && wv) {
+                app->ApplyChromeIdentity(wv, nullptr);
+                wv->Release();
+            }
+        }
         if (id == 0) app->OnUiController(hr, c);
         else if (id == -1) app->OnMenuController(hr, c);
         else if (id == -2) app->OnSubmenuController(hr, c);
@@ -11758,8 +12379,9 @@ bool App::OnCreate() {
     // GetLastInputInfo/GetForegroundWindow calls) and lower the WebViews' memory priority when idle.
     SetTimer(hwnd_, kTimerIdle, 2000, nullptr);
     // Sound: keyboard clicks open the output device only while the switch is on; background music
-    // starts now if it is enabled, and a one-second watchdog advances to the next track when needed.
-    SetTimer(hwnd_, kTimerMusic, 1000, nullptr);
+    // starts now if it is enabled and a fast timer feeds the audio device, advances at track end and
+    // updates the Music controller in Settings.
+    SetTimer(hwnd_, kTimerMusic, 200, nullptr);
     RefreshKeySounds();
     RefreshMusic(false);
     RequestThemePalette();   // build the wallpaper palette in the background at startup
@@ -11796,6 +12418,10 @@ void App::WriteUiFiles() {
 // Settings, bookmarks, history persistence (plain UTF-8 files in data dir)
 // ---------------------------------------------------------------------------
 void App::LoadSettings() {
+    // Applying saved lines must not trigger playback side effects: with a cloud sync or another
+    // settings reload, re-running "bg_music_tracks" used to restart the current song every time.
+    // Playback is reconciled once at the end (ApplyMusicAfterSettingsLoad_).
+    loading_settings_ = true;
     if (!workspace_id_.empty()) {
         // Workspace window: its complete profile settings live in its own settings.txt inside the
         // workspace data folder (workspaces\<id>); the normal profile's settings.txt is never
@@ -11882,6 +12508,8 @@ void App::LoadSettings() {
     little_enabled_ = settings_.little_blake;
     settings_loaded_ = true;
     EnsureWallLum(CurrentWallToken());
+    loading_settings_ = false;
+    ApplyMusicAfterSettingsLoad_();
 }
 
 // Folder where downloads are saved: the folder picked in Settings > Downloads if it
@@ -12998,6 +13626,7 @@ void App::OnWinCtlController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, wctl_webview_);
+    { auto* h = new ScriptAddedCb(); wctl_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     auto* cb = new MessageCb(this, -13);
     wctl_webview_->add_WebMessageReceived(cb, &wctl_msg_tok_);
     cb->Release();
@@ -13656,6 +14285,19 @@ static UINT WindowChromeChangedMessage() {
     return msg;
 }
 
+// Music-player settings change in one window must reach the other Blake windows (each window is
+// its own process with its own audio session, so the window that actually plays the song has to be
+// told about a new volume / mute / queue / loop / shuffle from the window that owns Settings).
+static bool IsMusicSettingKey(const std::wstring& k) {
+    return k == L"bg_music" || k == L"bg_music_volume" || k == L"bg_music_tracks" || k == L"bg_music_index" ||
+           k == L"bg_music_loop" || k == L"bg_music_repeat_one" || k == L"bg_music_shuffle";
+}
+
+static UINT MusicChangedMessage() {
+    static UINT msg = RegisterWindowMessageW(L"BlakeMusicChanged");
+    return msg;
+}
+
 std::wstring App::AppearanceValueOf(const std::wstring& key) const {
     if (key == L"theme_mode") return settings_.theme_mode;
     if (key == L"ui_c1") return settings_.ui_c1;
@@ -13852,6 +14494,53 @@ void App::ReloadWindowChromeFromDisk() {
     if (c_auto || c_frameless || c_layout) UpdateFramelessTimer();
     if (settings_.layout == L"vertical" && env_) EnsureSidebarController();
     AfterSettingsChanged();
+}
+
+// Another Blake window changed a music-player setting: re-read the shared music keys from
+// settings.txt and apply them here (volume reaches this window's audio session; queue and flags
+// refresh the player). Workspace and incognito windows keep their own values.
+void App::ReloadMusicFromDisk() {
+    if (!hwnd_) return;
+    std::string raw;
+    if (!lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) return;
+    bool chan = false, vol = false, repl = false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::wstring k = lb::ToLowerAscii(lb::Utf8ToWide(line.substr(0, eq)));
+        if (!IsMusicSettingKey(k)) continue;
+        std::wstring v = Trim(lb::Utf8ToWide(line.substr(eq + 1)));
+        bool b = false;
+        if (k == L"bg_music_volume") {
+            int n = std::max(0, std::min(100, _wtoi(v.c_str())));
+            if (settings_.bg_music_volume != n) { settings_.bg_music_volume = n; vol = true; chan = true; }
+        } else if (k == L"bg_music_tracks") {
+            std::wstring cleaned = CleanLineText(v);
+            if (cleaned == L"-") cleaned.clear();
+            if (settings_.bg_music_tracks != cleaned) { settings_.bg_music_tracks = cleaned; repl = true; chan = true; }
+        } else if (k == L"bg_music_index") {
+            int n = _wtoi(v.c_str());
+            if (n < 0) n = 0;
+            if (settings_.bg_music_index != n) { settings_.bg_music_index = n; repl = true; chan = true; }
+        } else if (ParseBoolVal(v, &b)) {
+            bool* dst = k == L"bg_music" ? &settings_.bg_music
+                      : k == L"bg_music_loop" ? &settings_.bg_music_loop
+                      : k == L"bg_music_repeat_one" ? &settings_.bg_music_repeat_one : &settings_.bg_music_shuffle;
+            if (*dst != b) { *dst = b; chan = true; if (k == L"bg_music") repl = true; }
+        }
+    }
+    if (!chan) return;
+    if (vol) music_.SetVolume(settings_.bg_music_volume);
+    if (repl) {
+        music_fail_streak_ = 0;
+        RefreshMusic(false);   // never restarts the song that is already playing
+    }
+    PushMusicState(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -14373,7 +15062,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         settings_.pinned_exts = (raw == L"-") ? L"" : CleanLineText(raw);
     } else if (k == L"key_sounds") {
         ok = ParseBoolVal(v, &b);
-        if (ok) { settings_.key_sounds = b; RefreshKeySounds(); }
+        if (ok) { settings_.key_sounds = b; if (!loading_settings_) RefreshKeySounds(); }
     } else if (k == L"key_sounds_custom") {
         std::wstring p = Trim(raw);
         if (p == L"-") p.clear();
@@ -14384,27 +15073,59 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         key_sounds_.SetVolume(n);
     } else if (k == L"bg_music") {
         ok = ParseBoolVal(v, &b);
-        if (ok) { settings_.bg_music = b; RefreshMusic(false); }
+        if (ok) { settings_.bg_music = b; if (!loading_settings_) RefreshMusic(false); }
     } else if (k == L"bg_music_volume") {
         int n = std::max(0, std::min(100, _wtoi(v.c_str())));
         settings_.bg_music_volume = n;
         music_.SetVolume(n);
+        PushMusicState(true);   // keep the Music controller's slider and mute button in sync
     } else if (k == L"bg_music_tracks") {
         std::wstring cleaned = CleanLineText(raw);
         settings_.bg_music_tracks = (cleaned == L"-") ? L"" : cleaned;
-        int cnt = (int)MusicTracks().size();
-        if (cnt <= 0) settings_.bg_music_index = 0;
-        else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
-        RefreshMusic(true);
+        if (!loading_settings_) {
+            int cnt = (int)MusicQueue().size();
+            if (cnt <= 0) settings_.bg_music_index = 0;
+            else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
+            music_fail_streak_ = 0;
+            music_user_paused_ = false;
+            RefreshMusic(true);
+        }
+    } else if (k == L"bg_music_yt") {
+        // Local-only online queue (videoId~title~artist~duration entries joined by '|').
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_yt = (cleaned == L"-") ? L"" : cleaned;
+        if (!loading_settings_) {
+            int cnt = (int)MusicQueue().size();
+            if (cnt <= 0) settings_.bg_music_index = 0;
+            else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
+            music_fail_streak_ = 0;
+            music_user_paused_ = false;
+            RefreshMusic(true);
+        }
+    } else if (k == L"bg_music_yt_playlist") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_yt_playlist = (cleaned == L"-") ? L"" : cleaned;
+    } else if (k == L"bg_music_yt_title") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_yt_title = (cleaned == L"-") ? L"" : cleaned;
     } else if (k == L"bg_music_index") {
         int n = _wtoi(v.c_str());
-        int cnt = (int)MusicTracks().size();
+        int cnt = (int)MusicQueue().size();
         if (n < 0) n = 0;
         if (cnt > 0 && n >= cnt) n = cnt - 1;
-        if (n != settings_.bg_music_index) { settings_.bg_music_index = n; RefreshMusic(true); }
+        if (n != settings_.bg_music_index) {
+            settings_.bg_music_index = n;
+            if (!loading_settings_) { music_fail_streak_ = 0; music_user_paused_ = false; RefreshMusic(true); }
+        }
     } else if (k == L"bg_music_loop") {
         ok = ParseBoolVal(v, &b);
-        if (ok) { settings_.bg_music_loop = b; if (music_.IsPlaying() || music_.IsPaused()) RefreshMusic(true); }
+        if (ok) settings_.bg_music_loop = b;   // read at track end: no restart needed
+    } else if (k == L"bg_music_repeat_one") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.bg_music_repeat_one = b;
+    } else if (k == L"bg_music_shuffle") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.bg_music_shuffle = b;
     } else if (k == L"wallpaper_theme") {
         ok = ParseBoolVal(v, &b);
         if (ok) settings_.wallpaper_theme = b;
@@ -14458,6 +15179,11 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
             } else if (!incognito_ && IsWindowChromeSettingKey(k)) {
                 // Other Blake windows (separate processes) re-read the shared shell settings.
                 if (UINT wm = WindowChromeChangedMessage()) PostMessageW(HWND_BROADCAST, wm, 0, 0);
+            }
+            if (!incognito_ && IsMusicSettingKey(k)) {
+                // Other Blake windows apply the new volume / queue / loop / shuffle too, so the
+                // window that is actually playing music hears mute and volume changes.
+                if (UINT mm = MusicChangedMessage()) PostMessageW(HWND_BROADCAST, mm, 0, 0);
             }
         }
     }
@@ -14541,6 +15267,11 @@ std::string App::SettingsFileText() const {
     ws("bg_music_tracks", settings_.bg_music_tracks.empty() ? L"-" : settings_.bg_music_tracks);
     data += "bg_music_index=" + std::to_string(settings_.bg_music_index) + "\r\n";
     wb("bg_music_loop", settings_.bg_music_loop);
+    wb("bg_music_repeat_one", settings_.bg_music_repeat_one);
+    wb("bg_music_shuffle", settings_.bg_music_shuffle);
+    ws("bg_music_yt", settings_.bg_music_yt.empty() ? L"-" : settings_.bg_music_yt);
+    ws("bg_music_yt_playlist", settings_.bg_music_yt_playlist.empty() ? L"-" : settings_.bg_music_yt_playlist);
+    ws("bg_music_yt_title", settings_.bg_music_yt_title.empty() ? L"-" : settings_.bg_music_yt_title);
     wb("wallpaper_theme", settings_.wallpaper_theme);
     wb("recolor_pages", settings_.recolor_pages);
     ws("recolor_exceptions", settings_.recolor_exceptions.empty() ? L"-" : settings_.recolor_exceptions);
@@ -15403,6 +16134,7 @@ void App::AfterSettingsChanged() {
     BroadcastSettingsState();
     BroadcastExtensionsState();
     PushAppearanceToPanel();
+    PushMusicState(false);
     ScheduleState();
 }
 
@@ -15638,20 +16370,21 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
         }
         if (tracks.empty()) return false;
         settings_.bg_music_tracks = tracks;
-        int cnt = (int)MusicTracks().size();
+        int cnt = (int)MusicQueue().size();
         if (settings_.bg_music_index >= cnt) settings_.bg_music_index = cnt > 0 ? cnt - 1 : 0;
         SaveSettings();
-        RefreshMusic(true);
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        music_error_.clear();
+        music_error_index_ = -1;
+        // Adding tracks never restarts the song that is playing; it only starts music when idle.
+        RefreshMusic(false);
+        PushMusicState(true);
         PostStatus(L"Music added");
         return true;
     }
     if (cmd == L"musicnext") {
-        std::vector<std::wstring> tracks = MusicTracks();
-        if (tracks.size() < 2) return false;
-        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
-        SaveSettings();
-        RefreshMusic(true);
-        return true;
+        return HandleMusicCommand(L"mnext", L"");
     }
     if (cmd == L"wallnext") {
         if (settings_.wallpaper_mode != L"slideshow") return false;
@@ -16439,6 +17172,10 @@ std::wstring App::SettingsJson() const {
             L",\"bg_music_tracks\":\"" + JsonEscape(settings_.bg_music_tracks) + L"\"" +
             L",\"bg_music_index\":" + std::to_wstring(settings_.bg_music_index) +
             L",\"bg_music_loop\":" + jb(settings_.bg_music_loop) +
+            L",\"bg_music_repeat_one\":" + jb(settings_.bg_music_repeat_one) +
+            L",\"bg_music_shuffle\":" + jb(settings_.bg_music_shuffle) +
+            L",\"bg_music_yt_playlist\":\"" + JsonEscape(settings_.bg_music_yt_playlist) + L"\"" +
+            L",\"bg_music_yt_title\":\"" + JsonEscape(settings_.bg_music_yt_title) + L"\"" +
             L",\"sidebar_y\":" + std::to_wstring(SidebarOffsetCssY()) + L"," + ThemeSettingsJson() + L"," + FrameHoleJson() + L"}";
 }
 
@@ -16684,6 +17421,7 @@ std::wstring App::BuildSettingsPageJson() {
         }
     }
     s += L"],\"musicIndex\":" + std::to_wstring(settings_.bg_music_index) +
+         L",\"music\":" + MusicStateJson() +
          L",\"appVersion\":\"" + JsonEscape(AppVersionString()) + L"\"" +
          L",\"update\":" + BuildUpdateJson() + L"}";
     return s;
@@ -19378,7 +20116,10 @@ std::vector<std::wstring> App::MusicTracks() const {
     while (pos <= settings_.bg_music_tracks.size()) {
         size_t bar = settings_.bg_music_tracks.find(L'|', pos);
         std::wstring item = Trim(settings_.bg_music_tracks.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos));
-        if (!item.empty()) out.push_back(item);
+        if (!item.empty()) {
+            const DWORD at = GetFileAttributesW(item.c_str());
+            if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) out.push_back(item);
+        }
         if (bar == std::wstring::npos) break;
         pos = bar + 1;
     }
@@ -19422,54 +20163,674 @@ bool App::AnyTabPlayingAudio() const {
     return false;
 }
 
-void App::RefreshMusic(bool restart) {
-    if (!settings_.bg_music) {
-        music_.Stop();
-        music_paused_by_watcher_ = false;
-        return;
+// --- Background music: queue, workers, playback state machine ---------------------------------
+// Everything here is local to this machine. Local files play straight from disk; YouTube Music
+// tracks (from a playlist link) are downloaded once to data_dir\music_cache and then played from
+// disk exactly like local files. Nothing about the music is synced anywhere.
+
+namespace {
+
+// Percent-encoding for the fields of the bg_music_yt setting (keeps '|' and '~' out of values).
+std::wstring MusicFieldEncode(const std::wstring& s) {
+    static const wchar_t* hex = L"0123456789ABCDEF";
+    std::wstring out;
+    for (const unsigned char c : lb::WideToUtf8(s)) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out += static_cast<wchar_t>(c);
+        } else {
+            out += L'%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
     }
-    std::vector<std::wstring> tracks = MusicTracks();
-    if (tracks.empty()) { music_.Stop(); music_paused_by_watcher_ = false; return; }
-    int idx = settings_.bg_music_index;
-    if (idx < 0 || idx >= (int)tracks.size()) idx = 0;
-    if (!restart && (music_.IsPlaying() || music_.IsPaused())) return;  // already on this track
-    bool was_ducked = music_paused_by_watcher_;
+    return out;
+}
+
+std::wstring MusicFieldDecode(const std::wstring& s) {
+    auto hexv = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        return -1;
+    };
+    std::string bytes;
+    std::wstring pending;
+    auto flush = [&]() {
+        if (!pending.empty()) { bytes += lb::WideToUtf8(pending); pending.clear(); }
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'%' && i + 2 < s.size()) {
+            const int h = hexv(s[i + 1]), l = hexv(s[i + 2]);
+            if (h >= 0 && l >= 0) { flush(); bytes.push_back(static_cast<char>((h << 4) | l)); i += 2; continue; }
+        }
+        pending.push_back(s[i]);
+    }
+    flush();
+    return lb::Utf8ToWide(bytes);
+}
+
+} // namespace
+
+struct MusicJob {
+    enum Kind { Fetch, Prepare };
+    Kind kind = Fetch;
+    HWND hwnd = nullptr;
+    unsigned gen = 0;
+    int index = -1;
+    std::wstring playlistId;
+    std::wstring playlistUrl;
+    std::wstring videoId;
+    std::wstring cachePath;
+    std::shared_ptr<std::atomic<bool>> cancel;
+    bool ok = false;
+    std::wstring error;
+    ytmusic::Playlist playlist;
+};
+
+// Worker: fetches a YouTube Music playlist (blocking network I/O) and posts the result back.
+static DWORD WINAPI MusicFetchWorker(LPVOID param) {
+    MusicJob* job = static_cast<MusicJob*>(param);
+    job->ok = ytmusic::FetchPlaylist(job->playlistId, &job->playlist, &job->error);
+    if (!job->hwnd || !PostMessageW(job->hwnd, WM_APP_MUSIC, static_cast<WPARAM>(job->gen), reinterpret_cast<LPARAM>(job))) delete job;
+    return 0;
+}
+
+// Worker: makes sure one online track is on disk (resolves the audio stream, downloads it to the
+// cache path). Already-cached tracks never reach this thread.
+static DWORD WINAPI MusicPrepareWorker(LPVOID param) {
+    MusicJob* job = static_cast<MusicJob*>(param);
+    auto cancelled = [&]() { return job->cancel && job->cancel->load(); };
+    if (GetFileAttributesW(job->cachePath.c_str()) == INVALID_FILE_ATTRIBUTES && !cancelled()) {
+        std::wstring url, err;
+        int dur = 0;
+        if (ytmusic::ResolveAudio(job->videoId, &url, &dur, &err)) {
+            if (!cancelled()) {
+                if (!ytmusic::DownloadAudio(url, job->cachePath, &err, job->cancel ? job->cancel.get() : nullptr)) job->error = err;
+            }
+        } else {
+            job->error = err;
+        }
+    }
+    if (job->error.empty() && cancelled()) job->error = L"Cancelled";
+    job->ok = job->error.empty() && GetFileAttributesW(job->cachePath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!job->ok && job->error.empty()) job->error = L"The audio download did not finish.";
+    if (!job->hwnd || !PostMessageW(job->hwnd, WM_APP_MUSIC, static_cast<WPARAM>(job->gen), reinterpret_cast<LPARAM>(job))) delete job;
+    return 0;
+}
+
+std::vector<App::MusicTrackView> App::MusicQueue() const {
+    std::vector<MusicTrackView> q;
+    for (const auto& path : MusicTracks()) {
+        MusicTrackView t;
+        t.online = false;
+        t.path = path;
+        t.title = FileNamePart(path);
+        q.push_back(std::move(t));
+    }
+    return q;   // online playlists removed: the queue lists local files only
+    size_t pos = 0;
+    while (pos <= settings_.bg_music_yt.size()) {
+        size_t bar = settings_.bg_music_yt.find(L'|', pos);
+        std::wstring ent = settings_.bg_music_yt.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos);
+        if (!ent.empty() && ent != L"-") {
+            std::vector<std::wstring> f;
+            size_t a = 0;
+            while (a <= ent.size() && f.size() < 4) {
+                size_t t = ent.find(L'~', a);
+                f.push_back(ent.substr(a, t == std::wstring::npos ? std::wstring::npos : t - a));
+                if (t == std::wstring::npos) break;
+                a = t + 1;
+            }
+            std::wstring vid = f.empty() ? std::wstring() : Trim(f[0]);
+            bool valid = !vid.empty() && vid.size() <= 32;
+            for (const wchar_t c : vid) {
+                const bool okc = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_';
+                if (!okc) { valid = false; break; }
+            }
+            if (valid) {
+                MusicTrackView t;
+                t.online = true;
+                t.videoId = vid;
+                t.title = f.size() > 1 ? MusicFieldDecode(f[1]) : std::wstring();
+                t.artist = f.size() > 2 ? MusicFieldDecode(f[2]) : std::wstring();
+                t.durationSec = f.size() > 3 ? _wtoi(f[3].c_str()) : 0;
+                if (t.title.empty()) t.title = vid;
+                if (t.durationSec < 0) t.durationSec = 0;
+                q.push_back(std::move(t));
+            }
+        }
+        if (bar == std::wstring::npos) break;
+        pos = bar + 1;
+    }
+    return q;
+}
+
+std::wstring App::MusicCachePath(const std::wstring& videoId) const {
+    // Download cache for YouTube Music tracks: local files inside this profile's own data folder.
+    return data_dir_ + L"\\music_cache\\" + videoId + L".m4a";
+}
+
+void App::CancelMusicPrepare_() {
+    // Invalidate whatever prepare job is running: its result is discarded when it comes back.
+    ++music_gen_;
+    if (music_cancel_) { music_cancel_->store(true); music_cancel_.reset(); }
+    music_loading_ = false;
+    music_loading_index_ = -1;
+    music_loading_video_.clear();
+}
+
+void App::StopMusicPlayback_() {
+    CancelMusicPrepare_();
+    music_.Stop();
     music_paused_by_watcher_ = false;
-    if (!music_.Play(tracks[idx], settings_.bg_music_loop, settings_.bg_music_volume)) {
-        LogAudio("background music: cannot play " + lb::WideToUtf8(tracks[idx]) + ": " + lb::WideToUtf8(music_.LastError()));
+}
+
+void App::FinishMusicStop_() {
+    CancelMusicPrepare_();
+    music_.Stop();
+    music_paused_by_watcher_ = false;
+    music_user_paused_ = false;
+    SaveSettings();
+    PushMusicState(true);
+}
+
+void App::ApplyMusicAfterSettingsLoad_() {
+    music_.SetVolume(settings_.bg_music_volume);
+    RefreshKeySounds();
+    if (!settings_.bg_music) {
+        StopMusicPlayback_();
+        music_user_paused_ = false;
         return;
     }
-    // Restarting while a tab is already making sound must not start music over it.
-    if (was_ducked && AnyTabPlayingAudio()) { music_.Pause(); music_paused_by_watcher_ = true; }
+    if (!hwnd_) return;   // OnCreate starts playback once the window exists
+    RefreshMusic(false);
+}
+
+void App::RefreshMusic(bool restart) {
+    if (loading_settings_) return;
+    if (!settings_.bg_music) {
+        StopMusicPlayback_();
+        music_user_paused_ = false;
+        return;
+    }
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (q.empty()) { StopMusicPlayback_(); music_user_paused_ = false; settings_.bg_music_index = 0; return; }
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= (int)q.size()) { idx = 0; settings_.bg_music_index = 0; }
+    const MusicTrackView& cur = q[idx];
+    if (!restart) {
+        // Already on this track (or preparing it): leave it alone. Cloud sync / settings reloads
+        // call here with restart=false and must never interrupt playback.
+        if (music_loading_ && music_loading_index_ == idx && music_loading_video_ == cur.videoId) return;
+        const std::wstring file = cur.online ? MusicCachePath(cur.videoId) : cur.path;
+        if (music_.IsOpen() && !music_.Ended() && music_.TrackPath() == file) return;
+        if (music_error_index_ == idx && !music_error_.empty() && !music_.IsOpen()) return;  // already failed
+    }
+    StartMusicTrack_(idx, false);
+}
+
+void App::StartMusicTrack_(int idx, bool userAction) {
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (idx < 0 || idx >= (int)q.size()) { FinishMusicStop_(); return; }
+    if (userAction) {
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+    }
+    settings_.bg_music_index = idx;
+    CancelMusicPrepare_();
+    music_paused_by_watcher_ = false;
+    music_.Stop();
+    music_error_.clear();
+    music_error_index_ = -1;
+    const MusicTrackView t = q[idx];
+    if (t.online) {
+        const std::wstring cache = MusicCachePath(t.videoId);
+        const DWORD attrs = GetFileAttributesW(cache.c_str());
+        bool cachedOk = false;
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            if (GetFileAttributesExW(cache.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeHigh == 0 && fad.nFileSizeLow >= 65536) {
+                cachedOk = true;
+            } else {
+                DeleteFileW(cache.c_str());   // empty or cut-off file from an interrupted fetch: fetch again
+            }
+        }
+        if (cachedOk) {
+            TouchMusicCache_(t.videoId);
+            PlayMusicFile_(cache, idx, false);
+        } else {
+            BeginOnlinePrepare_(t.videoId, cache, idx);
+        }
+    } else {
+        PlayMusicFile_(t.path, idx, false);
+    }
+    PushMusicState(false);
+}
+
+bool App::PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay) {
+    music_loading_ = false;
+    if (!music_.Play(path, false, settings_.bg_music_volume)) {
+        const std::wstring err = music_.LastError();
+        if (path.find(L"\\music_cache\\") != std::wstring::npos) DeleteFileW(path.c_str());   // drop a bad cached file so it is fetched again next time
+        LogAudio("background music: cannot play " + lb::WideToUtf8(path) + ": " + lb::WideToUtf8(err));
+        OnMusicTrackFailed_(L"\"" + FileNamePart(path) + L"\" could not be played. " + err);
+        return false;
+    }
+    music_fail_streak_ = 0;
+    music_error_.clear();
+    music_error_index_ = -1;
+    if (forcePlay) {
+        music_user_paused_ = false;
+        music_paused_by_watcher_ = false;
+    }
+    // Background music never waits for tab audio: it only stays paused when the user paused it.
+    if (!forcePlay && music_user_paused_) {
+        music_.Pause();
+    }
+    PushMusicState(true);
+    return true;
+}
+
+// Keeps at most 5 online tracks' audio files in music_cache. The most recently played tracks
+// stay; older audio files are deleted (playlist metadata is untouched, so a deleted song is
+// simply fetched again the next time it is played).
+void App::TouchMusicCache_(const std::wstring& videoId) {
+    if (videoId.empty()) return;
+    auto& ord = music_cache_order_;
+    ord.erase(std::remove(ord.begin(), ord.end(), videoId), ord.end());
+    ord.push_back(videoId);
+    const size_t kKeepCachedTracks = 5;
+    const std::wstring cacheDir = data_dir_ + L"\\music_cache";
+    while (ord.size() > kKeepCachedTracks) {
+        const std::wstring old = ord.front();
+        ord.erase(ord.begin());
+        DeleteFileW((cacheDir + L"\\" + old + L".m4a").c_str());
+        DeleteFileW((cacheDir + L"\\" + old + L".m4a.part").c_str());
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((cacheDir + L"\\*.m4a").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::wstring name = fd.cFileName;
+            if (name.size() <= 4) continue;
+            const std::wstring id = name.substr(0, name.size() - 4);
+            bool keep = false;
+            for (const auto& v : ord) { if (v == id) { keep = true; break; } }
+            if (!keep) DeleteFileW((cacheDir + L"\\" + name).c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+}
+
+void App::BeginOnlinePrepare_(const std::wstring& videoId, const std::wstring& cachePath, int idx) {
+    music_loading_ = true;
+    music_loading_index_ = idx;
+    music_loading_video_ = videoId;
+    music_error_.clear();
+    music_error_index_ = -1;
+    CreateDirectoryW((data_dir_ + L"\\music_cache").c_str(), nullptr);
+    MusicJob* job = new MusicJob();
+    job->kind = MusicJob::Prepare;
+    job->hwnd = hwnd_;
+    job->gen = music_gen_;
+    job->index = idx;
+    job->videoId = videoId;
+    job->cachePath = cachePath;
+    job->cancel = std::make_shared<std::atomic<bool>>(false);
+    music_cancel_ = job->cancel;
+    HANDLE th = CreateThread(nullptr, 0, MusicPrepareWorker, job, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        delete job;
+        music_cancel_.reset();
+        music_loading_ = false;
+        OnMusicTrackFailed_(L"Could not start the music download.");
+        return;
+    }
+    PushMusicState(true);
+}
+
+void App::OnMusicTrackFailed_(const std::wstring& message) {
+    const int idx = settings_.bg_music_index;
+    music_error_ = message;
+    music_error_index_ = idx;
+    music_loading_ = false;
+    music_.Stop();
+    music_paused_by_watcher_ = false;
+    ++music_fail_streak_;
+    // Skip a broken track, but stop after a few failures in a row instead of racing through the
+    // whole queue (e.g. when YouTube is temporarily refusing to send audio for this connection).
+    if (music_fail_streak_ < 3) {
+        AdvanceMusic_(false);
+        return;
+    }
+    music_fail_streak_ = 0;
+    music_user_paused_ = false;
+    if (message.find(L"refused") != std::wstring::npos || message.find(L"HTTP 403") != std::wstring::npos) {
+        music_error_ = L"YouTube is not sending this track's audio right now. Wait a minute or two, then press Play again.";
+    }
+    PushMusicState(true);
+}
+
+void App::AdvanceMusic_(bool manual) {
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (q.empty()) { FinishMusicStop_(); return; }
+    const int n = (int)q.size();
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= n) idx = 0;
+    int next = idx;
+    if (settings_.bg_music_shuffle && n > 1) {
+        // xorshift: a different track at random (never the same one twice in a row).
+        music_rng_ ^= music_rng_ << 13; music_rng_ ^= music_rng_ >> 17; music_rng_ ^= music_rng_ << 5;
+        next = idx + 1 + static_cast<int>(music_rng_ % static_cast<unsigned>(n - 1));
+        if (next >= n) next -= n;
+    } else {
+        next = idx + 1;
+        if (next >= n) {
+            if (manual || settings_.bg_music_loop) next = 0;
+            else { FinishMusicStop_(); return; }
+        }
+    }
+    SaveSettings();   // remember the current position in the queue
+    StartMusicTrack_(next, false);
+}
+
+bool App::HandleMusicCommand(const std::wstring& cmd, const std::wstring& arg) {
+    if (cmd == L"mplay") {
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        music_paused_by_watcher_ = false;
+        if (!settings_.bg_music) { settings_.bg_music = true; SaveSettings(); }
+        if (music_loading_) { PushMusicState(true); return true; }   // plays when the download finishes
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (q.empty()) { PushMusicState(true); return true; }
+        int idx = settings_.bg_music_index;
+        if (idx < 0 || idx >= (int)q.size()) idx = 0;
+        if (music_.IsOpen() && music_.IsPaused()) {
+            if (music_.Ended()) StartMusicTrack_(idx, true);
+            else { music_.Resume(); PushMusicState(true); }
+            return true;
+        }
+        if (music_.IsOpen() && music_.IsPlaying() && !music_paused_by_watcher_) { PushMusicState(true); return true; }
+        StartMusicTrack_(idx, true);
+        return true;
+    }
+    if (cmd == L"mpause") {
+        music_user_paused_ = true;
+        music_paused_by_watcher_ = false;
+        if (music_.IsPlaying()) music_.Pause();
+        PushMusicState(true);
+        return true;
+    }
+    if (cmd == L"mnext" || cmd == L"musicnext") {
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (q.empty()) return false;
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        AdvanceMusic_(true);
+        return true;
+    }
+    if (cmd == L"mprev") {
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (q.empty()) return false;
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        int n = (int)q.size();
+        int idx = settings_.bg_music_index;
+        if (idx < 0 || idx >= n) idx = 0;
+        int prev = (idx - 1 + n) % n;
+        // More than a few seconds in: restart the current track like every music player does.
+        if (music_.IsOpen() && music_.PositionMs() > 3000 && !music_.Ended()) prev = idx;
+        if (prev != idx) SaveSettings();
+        StartMusicTrack_(prev, true);
+        return true;
+    }
+    if (cmd == L"mseek") {
+        const int ms = _wtoi(arg.c_str());
+        if (music_.IsOpen() && music_.SeekToMs(ms < 0 ? 0 : ms, !music_user_paused_)) {
+            PushMusicState(true);
+            return true;
+        }
+        return false;
+    }
+    if (cmd == L"mplayindex") {
+        const int i = _wtoi(arg.c_str());
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (i < 0 || i >= (int)q.size()) return false;
+        if (!settings_.bg_music) { settings_.bg_music = true; SaveSettings(); }
+        SaveSettings();
+        StartMusicTrack_(i, true);
+        return true;
+    }
+    if (cmd == L"mremovetrack") {
+        const int i = _wtoi(arg.c_str());
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (i < 0 || i >= (int)q.size()) return false;
+        const MusicTrackView& gone = q[i];
+        const int oldIdx = settings_.bg_music_index;
+        if (gone.online) {
+            std::wstring out;
+            int oi = 0;
+            for (size_t k = 0; k < q.size(); ++k) {
+                if (q[k].online) {
+                    if ((int)k == i) continue;
+                    if (!out.empty()) out += L'|';
+                    out += q[k].videoId + L"~" + MusicFieldEncode(q[k].title) + L"~" + MusicFieldEncode(q[k].artist) + L"~" + std::to_wstring(q[k].durationSec);
+                    ++oi;
+                }
+            }
+            settings_.bg_music_yt = out;
+        } else {
+            std::wstring tracks;
+            int oi = 0;
+            for (size_t k = 0; k < q.size(); ++k) {
+                if (q[k].online) continue;
+                if ((int)k == i) continue;
+                if (!tracks.empty()) tracks += L'|';
+                tracks += q[k].path;
+                ++oi;
+            }
+            settings_.bg_music_tracks = tracks;
+        }
+        int n = (int)MusicQueue().size();
+        if (n <= 0) settings_.bg_music_index = 0;
+        else if (i < oldIdx) settings_.bg_music_index = oldIdx - 1;
+        else if (i == oldIdx) settings_.bg_music_index = oldIdx >= n ? 0 : oldIdx;
+        SaveSettings();
+        if (i == oldIdx) {
+            // The playing track was removed: move on to whatever now sits at this position.
+            music_fail_streak_ = 0;
+            music_user_paused_ = false;
+            if (settings_.bg_music && n > 0) StartMusicTrack_(settings_.bg_music_index, true);
+            else { StopMusicPlayback_(); music_user_paused_ = false; }
+        }
+        PushMusicState(true);
+        AfterSettingsChanged();
+        return true;
+    }
+    if (cmd == L"mloadyt") {
+        const std::wstring id = ytmusic::ExtractPlaylistId(arg);
+        if (id.empty()) {
+            music_playlist_msg_ = L"That is not a YouTube Music playlist link. Paste a playlist link (it contains \"list=\").";
+            PushMusicState(true);
+            return true;
+        }
+        ++music_playlist_gen_;
+        music_playlist_loading_ = true;
+        music_playlist_msg_ = L"Loading playlist\u2026";
+        MusicJob* job = new MusicJob();
+        job->kind = MusicJob::Fetch;
+        job->hwnd = hwnd_;
+        job->gen = music_playlist_gen_;
+        job->playlistId = id;
+        job->playlistUrl = Trim(arg);
+        if (job->playlistUrl.size() > 512) job->playlistUrl.resize(512);
+        HANDLE th = CreateThread(nullptr, 0, MusicFetchWorker, job, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            delete job;
+            music_playlist_loading_ = false;
+            music_playlist_msg_ = L"Could not start loading the playlist.";
+        }
+        PushMusicState(true);
+        return true;
+    }
+    return false;
+}
+
+void App::OnMusicJobDone(unsigned gen, MusicJob* job) {
+    if (!job) return;
+    if (job->kind == MusicJob::Prepare) {
+        const bool current = (job->gen == gen) && (gen == music_gen_) && music_loading_ && job->index == settings_.bg_music_index;
+        const bool ok = job->ok;
+        const int idx = job->index;
+        const std::wstring cachePath = job->cachePath;
+        const std::wstring err = job->error;
+        const std::wstring videoId = job->videoId;
+        delete job;
+        if (!current) return;   // the track changed while this was downloading
+        music_cancel_.reset();
+        if (ok) {
+            TouchMusicCache_(videoId);
+            PlayMusicFile_(cachePath, idx, false);
+        } else {
+            LogAudio("background music: download failed for track " + std::to_string(idx) + ": " + lb::WideToUtf8(err));
+            OnMusicTrackFailed_(L"Could not get this track. " + err);
+        }
+        return;
+    }
+    // Playlist fetch
+    const bool current = (job->gen == music_playlist_gen_);
+    const bool ok = job->ok;
+    const std::wstring err = job->error;
+    const std::wstring url = job->playlistUrl;
+    const bool hadTracks = !settings_.bg_music_yt.empty();
+    if (current) {
+        music_playlist_loading_ = false;
+        if (ok) {
+            std::wstring enc;
+            int count = 0;
+            for (const auto& t : job->playlist.tracks) {
+                if (t.videoId.empty()) continue;
+                std::wstring vid;
+                for (const wchar_t c : t.videoId) {
+                    if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_') vid += c;
+                }
+                if (vid.empty()) continue;
+                if (!enc.empty()) enc += L'|';
+                enc += vid + L"~" + MusicFieldEncode(t.title) + L"~" + MusicFieldEncode(t.artist) + L"~" + std::to_wstring(t.durationSec);
+                ++count;
+            }
+            if (count > 0) {
+                settings_.bg_music_yt = enc;
+                settings_.bg_music_yt_playlist = url;
+                settings_.bg_music_yt_title = job->playlist.title;
+                // The queue lists local tracks first, then the playlist: start at the first online track.
+                settings_.bg_music_index = (int)MusicTracks().size();
+                music_playlist_msg_ = L"Loaded " + std::to_wstring(count) + (count == 1 ? L" track" : L" tracks") + L" from \"" + job->playlist.title + L"\"";
+                music_fail_streak_ = 0;
+                music_user_paused_ = false;
+                settings_.bg_music = true;   // a freshly loaded playlist starts playing its first song
+                SaveSettings();
+                RefreshMusic(true);
+            } else {
+                music_playlist_msg_ = L"Playlist loaded but it has no playable tracks.";
+            }
+        } else {
+            music_playlist_msg_ = err.empty() ? L"Could not load that playlist." : err;
+            LogAudio("background music: playlist load failed: " + lb::WideToUtf8(music_playlist_msg_));
+        }
+        (void)hadTracks;
+        PushMusicState(true);
+        BroadcastSettingsState();   // the playlist link/title settings changed
+    }
+    delete job;
+}
+
+std::wstring App::MusicStateJson() {
+    auto jb = [](bool v) { return std::wstring(v ? L"true" : L"false"); };
+    std::vector<MusicTrackView> q = MusicQueue();
+    int n = (int)q.size();
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= n) idx = n > 0 ? 0 : 0;
+    std::wstring stage;
+    if (!settings_.bg_music) stage = L"off";
+    else if (n == 0) stage = L"empty";
+    else if (music_loading_) stage = L"loading";
+    else if (music_.IsPlaying() && !music_.Ended()) stage = L"playing";
+    else if (music_.IsPaused() && music_.IsOpen()) stage = L"paused";
+    else if (!music_error_.empty() && music_error_index_ == idx) stage = L"error";
+    else stage = L"stopped";
+    int pos = (music_.IsOpen() && idx == (int)settings_.bg_music_index) ? music_.PositionMs() : 0;
+    int len = (music_.IsOpen() && idx == (int)settings_.bg_music_index) ? music_.LengthMs() : 0;
+    if (pos < 0) pos = 0;
+    if (len < 0) len = 0;
+    if (len == 0 && stage != L"playing" && stage != L"paused" && idx < n) len = q[idx].online ? q[idx].durationSec * 1000 : 0;
+    std::wstring s = L"{\"stage\":\"" + stage + L"\",\"index\":" + std::to_wstring(n ? idx : 0) +
+                     L",\"position\":" + std::to_wstring(pos) +
+                     L",\"length\":" + std::to_wstring(len) +
+                     L",\"volume\":" + std::to_wstring(settings_.bg_music_volume) +
+                     L",\"shuffle\":" + jb(settings_.bg_music_shuffle) +
+                     L",\"loop\":" + jb(settings_.bg_music_loop) +
+                     L",\"repeatOne\":" + jb(settings_.bg_music_repeat_one) +
+                     L",\"userPaused\":" + jb(music_user_paused_) +
+                     L",\"error\":\"" + JsonEscape(music_error_index_ == idx ? music_error_ : std::wstring()) + L"\"" +
+                     L",\"playlistLoading\":" + jb(music_playlist_loading_) +
+                     L",\"playlistMessage\":\"" + JsonEscape(music_playlist_msg_) + L"\"" +
+                     L",\"playlistTitle\":\"" + JsonEscape(settings_.bg_music_yt_title) + L"\"" +
+                     L",\"playlistUrl\":\"" + JsonEscape(settings_.bg_music_yt_playlist) + L"\"" +
+                     L",\"tracks\":[";
+    for (int i = 0; i < n; ++i) {
+        if (i) s += L",";
+        const MusicTrackView& t = q[i];
+        s += L"{\"online\":" + jb(t.online) +
+             L",\"videoId\":\"" + JsonEscape(t.videoId) + L"\"" +
+             L",\"title\":\"" + JsonEscape(t.title) + L"\"" +
+             L",\"artist\":\"" + JsonEscape(t.artist) + L"\"" +
+             L",\"name\":\"" + JsonEscape(t.title) + L"\"" +
+             L",\"durationSec\":" + std::to_wstring(t.durationSec) + L"}";
+    }
+    s += L"]}";
+    return s;
+}
+
+void App::PushMusicState(bool force) {
+    std::wstring m = MusicStateJson();
+    if (!force && m == last_music_state_json_) return;
+    last_music_state_json_ = m;
+    if (shutting_down_ || !hwnd_) return;
+    std::wstring j = L"{\"type\":\"musicstate\",\"music\":" + m + L"}";
+    for (auto& t : tabs_) {
+        if (t && t->webview && (t->is_settings || IsSettingsUrl(t->url))) t->webview->PostWebMessageAsJson(j.c_str());
+    }
 }
 
 void App::UpdateMusicDuck() {
-    if (!settings_.bg_music) { music_paused_by_watcher_ = false; return; }
-    if (AnyTabPlayingAudio()) {
-        if (music_.IsPlaying()) { music_.Pause(); music_paused_by_watcher_ = true; }
-    } else if (music_paused_by_watcher_) {
-        music_paused_by_watcher_ = false;
-        if (music_.IsPaused()) music_.Resume();   // resumes only because Blake paused it
-    }
+    // Background music is independent of tab audio: it keeps playing while tabs play sound and
+    // while tabs or the window are in the background. Only the user pauses it.
+    music_paused_by_watcher_ = false;
 }
 
 void App::OnMusicWatchTimer() {
-    if (!settings_.bg_music || music_paused_by_watcher_ || music_.IsPaused() || !music_.IsPlaying()) return;
-    wchar_t buf[48] = {0};
-    if (mciSendStringW(L"status lbmus mode", buf, 47, nullptr) != 0) return;
-    if (_wcsicmp(buf, L"stopped") != 0) return;   // still playing (or MCI busy)
-    // The track reached its end without looping: play the next one, or stop when looping is off.
-    std::vector<std::wstring> tracks = MusicTracks();
-    if (tracks.empty()) return;
-    if (settings_.bg_music_loop) {
-        RefreshMusic(true);
-    } else if (tracks.size() > 1) {
-        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
-        SaveSettings();
-        RefreshMusic(true);
-    } else {
-        music_.Stop();
+    // Runs a few times per second: feeds the audio device, moves on at the end of a track and
+    // keeps the Music controller in Settings up to date.
+    if (settings_.bg_music && !loading_settings_) {
+        const bool active = music_.IsOpen() && !music_.Ended();
+        if (active) {
+            if (music_.IsPlaying()) {
+                music_.Pump();
+                if (music_.Ended()) {
+                    // Natural end of the track: repeat one, next track, or stop (repeat off at the end).
+                    if (settings_.bg_music_repeat_one) StartMusicTrack_(settings_.bg_music_index, false);
+                    else AdvanceMusic_(false);
+                }
+            }
+        }
     }
+    PushMusicState(false);
 }
 
 void App::OnTabAudioChanged(int id) {
@@ -19616,7 +20977,6 @@ void App::OnFpScriptAdded(int tab_id, int gen, LPCWSTR id) {
 void App::RefreshFpScript(Tab* t, const std::wstring& url) {
     if (!t || !t->webview) return;
     std::wstring js;
-    bool want_fake_ua = false;
     // Privacy signals (Network and security): GPC / DNT exposed to page scripts at document start,
     // independent of fingerprinting protection.
     if (settings_.gpc || settings_.dnt) {
@@ -19636,46 +20996,12 @@ void App::RefreshFpScript(Tab* t, const std::wstring& url) {
                 js += std::wstring(L",fp_screen:") + (ShieldsExtractJsonBool(rw, L"fp_screen", true) ? L"true" : L"false");
                 js += std::wstring(L",fp_user_agent:") + (ShieldsExtractJsonBool(rw, L"fp_user_agent", true) ? L"true" : L"false");
                 js += L"};if(window.__lbFpApply)window.__lbFpApply(f);})();}catch(e){}";
-                want_fake_ua = ShieldsExtractJsonBool(rw, L"fp_user_agent", true);
             }
         }
     }
-    // User-Agent protection switches WebView2's real User-Agent setting rather than only
-    // overriding navigator.userAgent in JavaScript: the request header and navigator.userAgent
-    // then always carry the same string. A JS-only spoof left the header saying "Edg/..." while
-    // the page saw a Chrome UA, and Cloudflare Turnstile treated that as a bot (endless loop).
-    {
-        ICoreWebView2Settings* st = nullptr;
-        if (SUCCEEDED(t->webview->get_Settings(&st)) && st) {
-            ICoreWebView2Settings2* st2 = nullptr;
-            if (SUCCEEDED(st->QueryInterface(kIIDWebView2Settings2, reinterpret_cast<void**>(&st2))) && st2) {
-                if (fake_ua_cache_.empty()) {
-                    LPWSTR cur = nullptr;
-                    if (SUCCEEDED(st2->get_UserAgent(&cur)) && cur) {
-                        real_ua_cache_ = cur;
-                        FreeString(cur);
-                        std::wstring fake = real_ua_cache_;
-                        for (const wchar_t* tok : {L" Edg/", L" EdgA/"}) {
-                            size_t p = fake.find(tok);
-                            if (p != std::wstring::npos) fake.erase(p);
-                        }
-                        if (!fake.empty() && fake != real_ua_cache_) fake_ua_cache_ = fake;
-                    }
-                }
-                if (!fake_ua_cache_.empty()) {
-                    LPWSTR cur = nullptr;
-                    bool same = false;
-                    if (SUCCEEDED(st2->get_UserAgent(&cur)) && cur) {
-                        same = want_fake_ua ? (fake_ua_cache_ == cur) : (real_ua_cache_ == cur);
-                        FreeString(cur);
-                    }
-                    if (!same) st2->put_UserAgent(want_fake_ua ? fake_ua_cache_.c_str() : L"");
-                }
-                st2->Release();
-            }
-            st->Release();
-        }
-    }
+    // The User-Agent itself (request header, navigator.userAgent and the UA client hints) is set
+    // browser-wide by ApplyChromeIdentity() through CDP, so the per-site "fp_user_agent" toggle only
+    // adds the JavaScript-level platform/vendor/oscpu adjustments above and never touches the UA.
     if (js == t->fp_script_js) return;
     t->fp_script_js = js;
     int gen = ++t->fp_gen;
@@ -20169,6 +21495,7 @@ void App::OnExtPopupController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, extview_webview_);
+    { auto* h = new ScriptAddedCb(); extview_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new NavDoneCb(this, -4); extview_webview_->add_NavigationCompleted(h, &extview_done_tok_); h->Release(); }
     { auto* h = new WindowCloseCb(this, -4); extview_webview_->add_WindowCloseRequested(h, &extview_close_tok_); h->Release(); }
     { auto* h = new NewWinCb(this, -4); extview_webview_->add_NewWindowRequested(h, &extview_newwin_tok_); h->Release(); }
@@ -20903,6 +22230,7 @@ void App::OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, peek_bar_webview_);
+    { auto* h = new ScriptAddedCb(); peek_bar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new MessageCb(this, -16); peek_bar_webview_->add_WebMessageReceived(h, &peek_tok_bar_msg_); h->Release(); }
     { auto* h = new AccelCb(this, -16); c->add_AcceleratorKeyPressed(h, &peek_tok_bar_key_); h->Release(); }
     { auto* h = new NavDoneCb(this, -16); peek_bar_webview_->add_NavigationCompleted(h, &peek_tok_bar_done_); h->Release(); }
@@ -21585,6 +22913,7 @@ void App::OnCmdBarController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, cmdbar_webview_);
+    { auto* h = new ScriptAddedCb(); cmdbar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new MessageCb(this, -14); cmdbar_webview_->add_WebMessageReceived(h, &cmdbar_tok_msg_); h->Release(); }
     { auto* h = new AccelCb(this, -14); c->add_AcceleratorKeyPressed(h, &cmdbar_tok_key_); h->Release(); }
     { auto* h = new NavDoneCb(this, -14); cmdbar_webview_->add_NavigationCompleted(h, &cmdbar_tok_done_); h->Release(); }
@@ -22845,6 +24174,13 @@ void App::OnUiController(HRESULT hr, ICoreWebView2Controller* c) {
     SyncEnginePerms(); // older builds let the engine remember answers: reset them so Blake always asks
 }
 
+void App::OnTabIdentityReady(int tab_id, const std::wstring& url) {
+    if (shutting_down_) return;
+    Tab* t = FindTab(tab_id);
+    if (!t || !t->webview) return;
+    NavigateWithYtReset(t, url);
+}
+
 void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     Tab* t = FindTab(id);
     if (shutting_down_ || FAILED(hr) || !c || !t) {
@@ -22925,9 +24261,10 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kDevicePickJs, h); h->Release(); }
     // Codec policy: on YouTube, steer playback to hardware-decoded VP9/H.264 when AV1 is software-only.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kCodecPolicyJs, h); h->Release(); }
-    // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame (main window only).
+    // Keyboard-sound signal (keyping) runs in every frame, including Little Blake; Alt+click Peek
+    // link detector runs in main windows only.
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     if (!t->is_little) {
-        { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
         { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
         // Peek modifier prelude (window.__lbPeekMod) for this tab's detector.
         RefreshPeekModScript(t);
@@ -22978,6 +24315,8 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         wv->AddScriptToExecuteOnDocumentCreated(src.c_str(), h);
         h->Release();
     };
+    add_script(kSabrPolicyJs);
+    add_script(kYtFullNavJs);
     {
         std::wstring ad = blocker_.enabled() ? kAdblockFlagOn : kAdblockFlagOff;
         ad += kAdblockJs;
@@ -23011,7 +24350,11 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     }
     std::wstring target = t->pending_url.empty() ? CurrentNewTabUrl() : t->pending_url;
     t->pending_url.clear();
-    wv->Navigate(target.c_str());
+    {
+        auto* ready = new IdentityReadyCb(this, id, target);
+        ApplyChromeIdentity(wv, ready);
+        ready->Release();
+    }
     if (t->is_little) {
         if (t->controller) t->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         ScheduleState();
@@ -23336,7 +24679,7 @@ void App::NavigateTab(Tab* t, const std::wstring& url) {
         t->pending_url = url;
         return;
     }
-    t->webview->Navigate(url.c_str());
+    NavigateWithYtReset(t, url);
 }
 
 void App::NavigateActive(const std::wstring& raw) {
@@ -24243,6 +25586,11 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
             t->is_settings = !t->is_extensions && IsSettingsUrl(url);
             t->is_newtab = !t->is_settings && !t->is_extensions && IsNewTabUrl(url);
             if (!t->is_newtab && !t->is_settings && !t->is_extensions) t->url = url;
+            // Keep YouTube's flagged identity cookie cleared while browsing other sites, so a
+            // link that opens YouTube starts without it.
+            if (url.rfind(L"http", 0) == 0 && !IsYouTubePageUrl(url)) ResetYouTubeYnid(sender);
+            // YouTube is open: keep its identity cookie cleared while it plays so the next video (SPA / autoplay / radio) does not reuse a flagged identity.
+            if (IsYouTubePageUrl(url) && hwnd_) SetTimer(hwnd_, kTimerYtClean, 150, nullptr);
             FreeString(src);
         } else {
             FreeString(src);
@@ -24747,6 +26095,41 @@ void App::BlockRequest(ICoreWebView2WebResourceRequestedEventArgs* args) {
     }
 }
 
+// Answer a blocked subresource with a quiet, empty 200 instead of a failed redirect.
+// Used on YouTube: when ad scripts/XHR/images fail at the network layer the player's ad
+// module keeps waiting/retrying before content starts (the spinner-and-slow-start the
+// user sees). An empty script / 1x1 pixel / {} JSON lets the ad code finish at once.
+static void ServeEmptyOk(ICoreWebView2Environment* env, ICoreWebView2WebResourceRequestedEventArgs* args, COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx) {
+    if (!env || !args) return;
+    static const unsigned char kGif[] = {
+        0x47,0x49,0x46,0x38,0x39,0x61,0x01,0x00,0x01,0x00,0x80,0x00,0x00,0xff,0xff,0xff,0x00,0x00,0x00,
+        0x21,0xf9,0x04,0x01,0x00,0x00,0x00,0x00,0x2c,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,
+        0x02,0x02,0x44,0x01,0x00,0x3b };
+    const unsigned char* body = nullptr;
+    DWORD len = 0;
+    const wchar_t* ct = L"text/plain";
+    if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT) {
+        ct = L"application/javascript";
+    } else if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) {
+        ct = L"image/gif"; body = kGif; len = (DWORD)sizeof(kGif);
+    } else if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING) {
+        ct = L"application/json"; body = reinterpret_cast<const unsigned char*>("{}"); len = 2;
+    }
+    IStream* stm = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stm)) || !stm) return;
+    if (body && len) { ULONG wr = 0; stm->Write(body, len, &wr); }
+    LARGE_INTEGER zero{};
+    stm->Seek(zero, STREAM_SEEK_SET, nullptr);
+    std::wstring hdr = std::wstring(L"Content-Type: ") + ct +
+        L"\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://www.youtube.com\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: *\r\nContent-Length: " + std::to_wstring(len) + L"\r\n";
+    ICoreWebView2WebResourceResponse* resp = nullptr;
+    if (SUCCEEDED(env->CreateWebResourceResponse(stm, 200, L"OK", hdr.c_str(), &resp)) && resp) {
+        args->put_Response(resp);
+        resp->Release();
+    }
+    stm->Release();
+}
+
 void App::OnWebResource(int id, ICoreWebView2WebResourceRequestedEventArgs* args) {
     if (!args || !shields_ready_) return;
     Tab* t = FindTab(id);
@@ -24798,7 +26181,12 @@ void App::OnWebResource(int id, ICoreWebView2WebResourceRequestedEventArgs* args
         return;
     }
     if (dec.kind == 1) { // Block
-        BlockRequest(args);
+        // On YouTube pages, answer blocked ad/tracking subresources with an empty 200 so the
+        // player's ad module finishes immediately instead of stalling on network errors.
+        std::wstring page_host = SiteKeyOfUrl(t->url);
+        bool yt_page = page_host == L"youtube.com" || (page_host.size() > 12 && page_host.compare(page_host.size() - 12, 12, L".youtube.com") == 0);
+        if (yt_page && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) ServeEmptyOk(env_, args, ctx);
+        else BlockRequest(args);
         blocked_++;
         t->tab_blocked++;
         ScheduleState();
@@ -24835,6 +26223,9 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     }
     std::wstring msg = s;
     FreeString(s);
+    // Keyboard-sound signal: any webview that registered the keyping script (main UI, tabs, sidebar,
+    // Peek, command bar, Little Blake, extensions panel, ...) reports a plain key press here.
+    if (msg == L"keyping") { OnKeyPing(); return; }
     if (id == 0) OnUiMessage(msg);
     else if (id == -1) OnMenuMessage(msg);
     else if (id == -2) OnSubmenuMessage(msg);
@@ -25600,6 +26991,8 @@ void App::OnUiMessage(const std::wstring& raw) {
         SetZoom(_wtoi(arg.c_str()));
     } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
         if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
+    } else if (cmd == L"mplay" || cmd == L"mpause" || cmd == L"mnext" || cmd == L"mprev" || cmd == L"mseek" || cmd == L"mplayindex" || cmd == L"mremovetrack" || cmd == L"mloadyt") {
+        HandleMusicCommand(cmd, arg);
     } else if (cmd == L"pickkeysound") {
         wchar_t file[MAX_PATH * 2];
         file[0] = 0;
@@ -25725,6 +27118,25 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     Tab* t = FindTab(id);
     if (!t || msg.empty()) return;
+    // --- YouTube watch-to-watch full navigation from kYtFullNavJs: "lbwatch <url>" ---
+    if (StartsWithI(msg, L"lbwatch ")) {
+        std::wstring u = Trim(msg.substr(8));
+        if (u.size() < 30 || u.size() > 2048) return;
+        bool bad = false;
+        for (wchar_t ch : u) { if (ch < 0x20) { bad = true; break; } }
+        if (bad) return;
+        std::wstring low = u;
+        for (auto& ch : low) ch = (wchar_t)towlower(ch);
+        static const wchar_t* kOk[] = {
+            L"https://www.youtube.com/watch", L"https://youtube.com/watch",
+            L"https://m.youtube.com/watch", L"https://music.youtube.com/watch",
+        };
+        bool ok = false;
+        for (const wchar_t* pre : kOk) { if (StartsWithI(low, pre)) { ok = true; break; } }
+        if (!ok) return;
+        NavigateWithYtReset(t, u);
+        return;
+    }
     // --- Key-pressed signal from the injected keyping script (never says which key) ---
     if (msg == L"keyping") { OnKeyPing(); return; }
     // --- Peek link preview (lbi::kPeekJs): "peekopen <url> <x> <y>" ---
@@ -25969,6 +27381,8 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
         std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
         if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
             if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
+        } else if (cmd == L"mplay" || cmd == L"mpause" || cmd == L"mnext" || cmd == L"mprev" || cmd == L"mseek" || cmd == L"mplayindex" || cmd == L"mremovetrack" || cmd == L"mloadyt") {
+            HandleMusicCommand(cmd, arg);
         } else if (cmd == L"sccapture") {
             // Keyboard-shortcut recording in Settings > System: "sccapture 1" starts, "sccapture 0" ends.
             shortcut_capture_tab_ = (arg == L"1") ? t->id : 0;
@@ -26487,7 +27901,7 @@ void App::Shutdown() {
     shutting_down_ = true;
     RefreshGlobalHotkeys(false);
     CloseLittleForShutdown_();
-    music_.Stop();
+    StopMusicPlayback_();
     key_sounds_.Shutdown();
     // Hide the owned popup windows first: WebView teardown below can take a moment, and the popups
     // must vanish together with their own browser window, not linger on screen during Shutdown.
@@ -26877,6 +28291,7 @@ void App::OnLittleBarController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, little_bar_webview_);
+    { auto* h = new ScriptAddedCb(); little_bar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new MessageCb(this, kLittleBarCtlId); little_bar_webview_->add_WebMessageReceived(h, &little_tok_msg_); h->Release(); }
     { auto* h = new NavDoneCb(this, kLittleBarCtlId); little_bar_webview_->add_NavigationCompleted(h, &little_tok_nav_); h->Release(); }
     { auto* h = new AccelCb(this, kLittleBarCtlId); c->add_AcceleratorKeyPressed(h, nullptr); h->Release(); }
@@ -27781,6 +29196,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app->ReloadWindowChromeFromDisk();
         return 0;
     }
+    if (msg != 0 && msg == MusicChangedMessage()) {
+        app->ReloadMusicFromDisk();
+        return 0;
+    }
     if (msg == WM_APP_THEME_PAL) {
         app->OnThemePaletteJob((unsigned)wp, reinterpret_cast<void*>(lp));
         return 0;
@@ -28084,6 +29503,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kTimerYtNav) {
+                KillTimer(hwnd, kTimerYtNav);
+                if (app) app->ReissueYtNavs();
+                return 0;
+            }
+            if (wp == kTimerYtClean) {
+                if (app) app->CleanYouTubeYnids();
+                return 0;
+            }
             if (wp == kTimerPeekHist) {
                 KillTimer(hwnd, kTimerPeekHist);
                 if (app) {
@@ -28344,6 +29772,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // lParam is the finished job, or 0 for a sign-in progress update from the worker.
             if (lp) app->OnCloudJobDone(reinterpret_cast<cloud::Job*>(lp));
             else app->OnCloudProgress();
+            return 0;
+        case WM_APP_MUSIC:
+            app->OnMusicJobDone((unsigned)wp, reinterpret_cast<MusicJob*>(lp));
             return 0;
         case WM_APP_UPDATE: {
             // Settings > About updater (see UpdateThreadProc / App::CheckForUpdates).

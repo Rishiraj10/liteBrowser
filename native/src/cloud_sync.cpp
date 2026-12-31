@@ -1526,6 +1526,9 @@ bool IsSyncedSettingKey(const std::string& key) {
     if (k.rfind("wallpaper_", 0) == 0) return false; // wallpapers are files on this device
     if (k == "dl_dir") return false;                 // local folder path
     if (k == "key_sounds_custom") return false;      // local file path
+    // Background music (local tracks and music downloaded for online playlists) is local-only:
+    // it never leaves this machine and is never overwritten by Blake Cloud Service.
+    if (k.rfind("bg_music_yt", 0) == 0) return false;   // online playlist queue stays local
     if (k == "pinned_exts") return false;            // refers to extensions installed on this device
     return true;
 }
