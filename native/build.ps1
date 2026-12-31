@@ -88,7 +88,7 @@ $resObj = Join-Path $buildDir 'app.res.o'
 & $windres -I (Join-Path $root 'src') -I (Join-Path $root 'assets') (Join-Path $root 'assets\app.rc') -O coff -o $resObj
 if ($LASTEXITCODE -ne 0) { throw 'windres failed' }
 
-$sources = @('app.cpp', 'filters.cpp', 'util.cpp', 'extensions.cpp', 'chrome_ext.cpp', 'shields_bridge.cpp', 'wall_bridge.cpp', 'cloud_sync.cpp', 'split_layout.cpp', 'theme_palette.cpp', 'audio_engine.cpp') | ForEach-Object {
+$sources = @('app.cpp', 'filters.cpp', 'util.cpp', 'extensions.cpp', 'chrome_ext.cpp', 'shields_bridge.cpp', 'wall_bridge.cpp', 'cloud_sync.cpp', 'split_layout.cpp', 'theme_palette.cpp', 'audio_engine.cpp', 'music_yt.cpp') | ForEach-Object {
     Join-Path $root "src\$_"
 }
 
@@ -119,7 +119,9 @@ $libs = @(
     '-lole32', '-loleaut32', '-lstrmiids', '-luuid', '-lshlwapi', '-lurlmon',
     '-lwinhttp', '-lcrypt32', '-lws2_32', '-lbcrypt', '-lcomdlg32',
     '-luser32', '-lgdi32', '-lcomctl32', '-lpsapi',
-    '-ladvapi32', '-lshell32', '-ldwmapi', '-lwindowscodecs', '-lversion', '-lwinmm'
+    '-ladvapi32', '-lshell32', '-ldwmapi', '-lwindowscodecs', '-lversion', '-lwinmm',
+    # Background music: Media Foundation decoders + WASAPI renderer (audio_engine.cpp)
+    '-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lmf' 
 )
 
 $gppArgs = @() + $cxxFlags + @('-o', $outExe) + $sources + @($resObj) + $ldFlags + $libs

@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <thread>
@@ -53,6 +54,7 @@
 #include "little_reg.h"
 #include <mmsystem.h>
 #include "audio_engine.h"
+#include "music_yt.h"
 #include "split_layout.h"
 #include "theme_palette.h"
 #include "recolor_script.h"
@@ -117,13 +119,14 @@ const int kTimerSidebarRail = 24;              // fallback: collapse the sidebar
 const int kTimerSidebarAnim = 25;              // drives the docked sidebar popup width animation (rail <-> expanded)
 const int kTimerEdgeFast = 26;                 // fast edge polling while an auto-expand hover collapse waits for the rail paint ack
 const int kTimerSideMask = 27;                 // holds / lifts the freeze-frame mask over a page moved by a docked sidebar toggle
-const int kTimerMusic = 28;                    // background music watchdog: advances to the next track when one ends (no loop)
+const int kTimerMusic = 28;                    // background music: feeds the audio device, advances at track end, updates the controller
 const int kTimerPeekReveal = 29;               // Peek link preview: show the card, bar and dim overlay once their WebViews are ready
 const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
 const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
 const int kTimerPeekHist = 33;                 // Peek preview: re-read Back/Forward once the fresh page's history has been reset
 const int kTimerYtNav = 34;                   // YouTube identity reset: navigate after the cookie delete had time to run
 const int kTimerYtClean = 35;                 // YouTube identity reset: keep the flagged __Secure-YNID cleared while a YouTube tab is open
+struct MusicJob;                                 // background music worker job (defined with the music code)
 const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -151,6 +154,7 @@ const UINT WM_APP_SHIELD_JOB = WM_APP + 9;
 const UINT WM_APP_SITE_CERT = WM_APP + 10;
 const UINT WM_APP_CLOUD = cloud::kMsgCloudJob; // lParam: finished cloud::Job*, or 0 for a sign-in progress update
 const UINT WM_APP_THEME_PAL = WM_APP + 14;     // wallpaper-theme worker finished: wParam = job generation, lParam = PaletteJob*
+const UINT WM_APP_MUSIC = WM_APP + 15;         // background music worker finished: wParam = generation, lParam = MusicJob*
 const UINT WM_APP_UPDATE = WM_APP + 12;        // Settings > About updater: lParam = App::UpdateJob*
 const int kUpdEvtProgress = 1;                 // WM_APP_UPDATE wParam: download progress, lParam = job* (not owned)
 const int kUpdEvtCheckDone = 2;                // WM_APP_UPDATE wParam: update check finished, lParam = job* (owned by the handler)
@@ -4397,9 +4401,17 @@ struct AppSettings {
     std::wstring key_sounds_custom;        // optional custom sound file (empty = built-in typewriter SFX)
     bool bg_music = false;
     int bg_music_volume = 70;
-    std::wstring bg_music_tracks;          // pipe-separated track paths
-    int bg_music_index = 0;
-    bool bg_music_loop = true;
+    std::wstring bg_music_tracks;          // pipe-separated local track paths
+    int bg_music_index = 0;                // index into the combined queue (local tracks first, then online tracks)
+    bool bg_music_loop = true;             // repeat all (or repeat one together with bg_music_repeat_one)
+    bool bg_music_repeat_one = false;      // repeat the current track
+    bool bg_music_shuffle = false;         // play the queue in random order
+    // YouTube Music playlist (local-only like the rest of the background music): the playlist link,
+    // its display title, and its tracks. Track entries are joined by '|' with fields separated by '~':
+    // videoId~title~artist~durationSeconds (title and artist are percent-escaped).
+    std::wstring bg_music_yt;
+    std::wstring bg_music_yt_playlist;
+    std::wstring bg_music_yt_title;
     // Little Blake floating link window (little_blake is settings.txt-only for now + remembered window rect).
     bool little_blake = true;
     int little_x = 0, little_y = 0, little_w = 0, little_h = 0;
@@ -6876,6 +6888,23 @@ public:
     lbaudio::MusicPlayer music_;
     bool key_sounds_failed_logged_ = false;
     bool music_paused_by_watcher_ = false;  // true only when the media watcher paused the music
+    // Background music controller state. Everything stays on this machine: online (YouTube Music)
+    // tracks are downloaded to data_dir\music_cache and then played from disk like local files.
+    bool loading_settings_ = false;         // LoadSettings() is applying saved lines: no playback side effects
+    bool music_user_paused_ = false;        // the user pressed Pause: stay paused across automatic refreshes
+    bool music_loading_ = false;            // an online track is being resolved/downloaded right now
+    int music_loading_index_ = -1;          // queue index the running prepare job is for
+    std::wstring music_loading_video_;      // video id the running prepare job is for
+    unsigned music_gen_ = 1;                // bumped whenever the active track/prepare is replaced
+    std::shared_ptr<std::atomic<bool>> music_cancel_;   // cancel flag for the active prepare job
+    std::wstring music_error_;              // last playback / download error (shown in the controller)
+    int music_error_index_ = -1;            // queue index the error belongs to
+    int music_fail_streak_ = 0;             // consecutive failed tracks: auto-skip stops after one full queue
+    bool music_playlist_loading_ = false;   // loading a YouTube Music playlist in the background
+    std::wstring music_playlist_msg_;       // playlist load result / error shown in the Music section
+    unsigned music_playlist_gen_ = 0;       // cancels superseded playlist fetches
+    std::wstring last_music_state_json_;    // dedupe for controller pushes
+    unsigned music_rng_ = 0x9E3779B9u;      // shuffle randomiser state
     // Wallpaper-derived theme store: one palette per current wallpaper, built on a worker thread
     // (one job at a time; rapid wallpaper/slideshow changes coalesce to the newest picture).
     lbtheme::Palette theme_pal_;
@@ -6902,6 +6931,23 @@ public:
     void OnMusicWatchTimer();
     bool AnyTabPlayingAudio() const;
     std::vector<std::wstring> MusicTracks() const;
+    // Background music queue + controller (local files and YouTube Music tracks share one queue).
+    struct MusicTrackView { bool online = false; std::wstring path; std::wstring videoId; std::wstring title; std::wstring artist; int durationSec = 0; };
+    std::vector<MusicTrackView> MusicQueue() const;
+    std::wstring MusicCachePath(const std::wstring& videoId) const;
+    void ApplyMusicAfterSettingsLoad_();
+    void StopMusicPlayback_();
+    void StartMusicTrack_(int idx, bool userAction);
+    bool PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay);
+    void BeginOnlinePrepare_(const std::wstring& videoId, const std::wstring& cachePath, int idx);
+    void CancelMusicPrepare_();
+    void OnMusicTrackFailed_(const std::wstring& message);
+    void AdvanceMusic_(bool manual);
+    void FinishMusicStop_();
+    bool HandleMusicCommand(const std::wstring& cmd, const std::wstring& arg);
+    void OnMusicJobDone(unsigned gen, MusicJob* job);
+    std::wstring MusicStateJson();
+    void PushMusicState(bool force);
     int next_group_id_ = 1;
     std::vector<std::wstring> muted_sites_;
     int next_id_ = 1;
@@ -12330,8 +12376,9 @@ bool App::OnCreate() {
     // GetLastInputInfo/GetForegroundWindow calls) and lower the WebViews' memory priority when idle.
     SetTimer(hwnd_, kTimerIdle, 2000, nullptr);
     // Sound: keyboard clicks open the output device only while the switch is on; background music
-    // starts now if it is enabled, and a one-second watchdog advances to the next track when needed.
-    SetTimer(hwnd_, kTimerMusic, 1000, nullptr);
+    // starts now if it is enabled and a fast timer feeds the audio device, advances at track end and
+    // updates the Music controller in Settings.
+    SetTimer(hwnd_, kTimerMusic, 200, nullptr);
     RefreshKeySounds();
     RefreshMusic(false);
     RequestThemePalette();   // build the wallpaper palette in the background at startup
@@ -12368,6 +12415,10 @@ void App::WriteUiFiles() {
 // Settings, bookmarks, history persistence (plain UTF-8 files in data dir)
 // ---------------------------------------------------------------------------
 void App::LoadSettings() {
+    // Applying saved lines must not trigger playback side effects: with a cloud sync or another
+    // settings reload, re-running "bg_music_tracks" used to restart the current song every time.
+    // Playback is reconciled once at the end (ApplyMusicAfterSettingsLoad_).
+    loading_settings_ = true;
     if (!workspace_id_.empty()) {
         // Workspace window: its complete profile settings live in its own settings.txt inside the
         // workspace data folder (workspaces\<id>); the normal profile's settings.txt is never
@@ -12454,6 +12505,8 @@ void App::LoadSettings() {
     little_enabled_ = settings_.little_blake;
     settings_loaded_ = true;
     EnsureWallLum(CurrentWallToken());
+    loading_settings_ = false;
+    ApplyMusicAfterSettingsLoad_();
 }
 
 // Folder where downloads are saved: the folder picked in Settings > Downloads if it
@@ -13570,6 +13623,7 @@ void App::OnWinCtlController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, wctl_webview_);
+    { auto* h = new ScriptAddedCb(); wctl_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     auto* cb = new MessageCb(this, -13);
     wctl_webview_->add_WebMessageReceived(cb, &wctl_msg_tok_);
     cb->Release();
@@ -14945,7 +14999,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         settings_.pinned_exts = (raw == L"-") ? L"" : CleanLineText(raw);
     } else if (k == L"key_sounds") {
         ok = ParseBoolVal(v, &b);
-        if (ok) { settings_.key_sounds = b; RefreshKeySounds(); }
+        if (ok) { settings_.key_sounds = b; if (!loading_settings_) RefreshKeySounds(); }
     } else if (k == L"key_sounds_custom") {
         std::wstring p = Trim(raw);
         if (p == L"-") p.clear();
@@ -14956,7 +15010,7 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
         key_sounds_.SetVolume(n);
     } else if (k == L"bg_music") {
         ok = ParseBoolVal(v, &b);
-        if (ok) { settings_.bg_music = b; RefreshMusic(false); }
+        if (ok) { settings_.bg_music = b; if (!loading_settings_) RefreshMusic(false); }
     } else if (k == L"bg_music_volume") {
         int n = std::max(0, std::min(100, _wtoi(v.c_str())));
         settings_.bg_music_volume = n;
@@ -14964,19 +15018,50 @@ bool App::SetSetting(const std::wstring& key, const std::wstring& value, bool sa
     } else if (k == L"bg_music_tracks") {
         std::wstring cleaned = CleanLineText(raw);
         settings_.bg_music_tracks = (cleaned == L"-") ? L"" : cleaned;
-        int cnt = (int)MusicTracks().size();
-        if (cnt <= 0) settings_.bg_music_index = 0;
-        else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
-        RefreshMusic(true);
+        if (!loading_settings_) {
+            int cnt = (int)MusicQueue().size();
+            if (cnt <= 0) settings_.bg_music_index = 0;
+            else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
+            music_fail_streak_ = 0;
+            music_user_paused_ = false;
+            RefreshMusic(true);
+        }
+    } else if (k == L"bg_music_yt") {
+        // Local-only online queue (videoId~title~artist~duration entries joined by '|').
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_yt = (cleaned == L"-") ? L"" : cleaned;
+        if (!loading_settings_) {
+            int cnt = (int)MusicQueue().size();
+            if (cnt <= 0) settings_.bg_music_index = 0;
+            else if (settings_.bg_music_index >= cnt) settings_.bg_music_index = 0;
+            music_fail_streak_ = 0;
+            music_user_paused_ = false;
+            RefreshMusic(true);
+        }
+    } else if (k == L"bg_music_yt_playlist") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_yt_playlist = (cleaned == L"-") ? L"" : cleaned;
+    } else if (k == L"bg_music_yt_title") {
+        std::wstring cleaned = CleanLineText(raw);
+        settings_.bg_music_yt_title = (cleaned == L"-") ? L"" : cleaned;
     } else if (k == L"bg_music_index") {
         int n = _wtoi(v.c_str());
-        int cnt = (int)MusicTracks().size();
+        int cnt = (int)MusicQueue().size();
         if (n < 0) n = 0;
         if (cnt > 0 && n >= cnt) n = cnt - 1;
-        if (n != settings_.bg_music_index) { settings_.bg_music_index = n; RefreshMusic(true); }
+        if (n != settings_.bg_music_index) {
+            settings_.bg_music_index = n;
+            if (!loading_settings_) { music_fail_streak_ = 0; music_user_paused_ = false; RefreshMusic(true); }
+        }
     } else if (k == L"bg_music_loop") {
         ok = ParseBoolVal(v, &b);
-        if (ok) { settings_.bg_music_loop = b; if (music_.IsPlaying() || music_.IsPaused()) RefreshMusic(true); }
+        if (ok) settings_.bg_music_loop = b;   // read at track end: no restart needed
+    } else if (k == L"bg_music_repeat_one") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.bg_music_repeat_one = b;
+    } else if (k == L"bg_music_shuffle") {
+        ok = ParseBoolVal(v, &b);
+        if (ok) settings_.bg_music_shuffle = b;
     } else if (k == L"wallpaper_theme") {
         ok = ParseBoolVal(v, &b);
         if (ok) settings_.wallpaper_theme = b;
@@ -15113,6 +15198,11 @@ std::string App::SettingsFileText() const {
     ws("bg_music_tracks", settings_.bg_music_tracks.empty() ? L"-" : settings_.bg_music_tracks);
     data += "bg_music_index=" + std::to_string(settings_.bg_music_index) + "\r\n";
     wb("bg_music_loop", settings_.bg_music_loop);
+    wb("bg_music_repeat_one", settings_.bg_music_repeat_one);
+    wb("bg_music_shuffle", settings_.bg_music_shuffle);
+    ws("bg_music_yt", settings_.bg_music_yt.empty() ? L"-" : settings_.bg_music_yt);
+    ws("bg_music_yt_playlist", settings_.bg_music_yt_playlist.empty() ? L"-" : settings_.bg_music_yt_playlist);
+    ws("bg_music_yt_title", settings_.bg_music_yt_title.empty() ? L"-" : settings_.bg_music_yt_title);
     wb("wallpaper_theme", settings_.wallpaper_theme);
     wb("recolor_pages", settings_.recolor_pages);
     ws("recolor_exceptions", settings_.recolor_exceptions.empty() ? L"-" : settings_.recolor_exceptions);
@@ -15975,6 +16065,7 @@ void App::AfterSettingsChanged() {
     BroadcastSettingsState();
     BroadcastExtensionsState();
     PushAppearanceToPanel();
+    PushMusicState(false);
     ScheduleState();
 }
 
@@ -16210,20 +16301,21 @@ bool App::HandleWallpaperCommand(const std::wstring& cmd, const std::wstring& ar
         }
         if (tracks.empty()) return false;
         settings_.bg_music_tracks = tracks;
-        int cnt = (int)MusicTracks().size();
+        int cnt = (int)MusicQueue().size();
         if (settings_.bg_music_index >= cnt) settings_.bg_music_index = cnt > 0 ? cnt - 1 : 0;
         SaveSettings();
-        RefreshMusic(true);
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        music_error_.clear();
+        music_error_index_ = -1;
+        // Adding tracks never restarts the song that is playing; it only starts music when idle.
+        RefreshMusic(false);
+        PushMusicState(true);
         PostStatus(L"Music added");
         return true;
     }
     if (cmd == L"musicnext") {
-        std::vector<std::wstring> tracks = MusicTracks();
-        if (tracks.size() < 2) return false;
-        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
-        SaveSettings();
-        RefreshMusic(true);
-        return true;
+        return HandleMusicCommand(L"mnext", L"");
     }
     if (cmd == L"wallnext") {
         if (settings_.wallpaper_mode != L"slideshow") return false;
@@ -17011,6 +17103,10 @@ std::wstring App::SettingsJson() const {
             L",\"bg_music_tracks\":\"" + JsonEscape(settings_.bg_music_tracks) + L"\"" +
             L",\"bg_music_index\":" + std::to_wstring(settings_.bg_music_index) +
             L",\"bg_music_loop\":" + jb(settings_.bg_music_loop) +
+            L",\"bg_music_repeat_one\":" + jb(settings_.bg_music_repeat_one) +
+            L",\"bg_music_shuffle\":" + jb(settings_.bg_music_shuffle) +
+            L",\"bg_music_yt_playlist\":\"" + JsonEscape(settings_.bg_music_yt_playlist) + L"\"" +
+            L",\"bg_music_yt_title\":\"" + JsonEscape(settings_.bg_music_yt_title) + L"\"" +
             L",\"sidebar_y\":" + std::to_wstring(SidebarOffsetCssY()) + L"," + ThemeSettingsJson() + L"," + FrameHoleJson() + L"}";
 }
 
@@ -17256,6 +17352,7 @@ std::wstring App::BuildSettingsPageJson() {
         }
     }
     s += L"],\"musicIndex\":" + std::to_wstring(settings_.bg_music_index) +
+         L",\"music\":" + MusicStateJson() +
          L",\"appVersion\":\"" + JsonEscape(AppVersionString()) + L"\"" +
          L",\"update\":" + BuildUpdateJson() + L"}";
     return s;
@@ -19994,54 +20091,627 @@ bool App::AnyTabPlayingAudio() const {
     return false;
 }
 
-void App::RefreshMusic(bool restart) {
-    if (!settings_.bg_music) {
-        music_.Stop();
-        music_paused_by_watcher_ = false;
-        return;
+// --- Background music: queue, workers, playback state machine ---------------------------------
+// Everything here is local to this machine. Local files play straight from disk; YouTube Music
+// tracks (from a playlist link) are downloaded once to data_dir\music_cache and then played from
+// disk exactly like local files. Nothing about the music is synced anywhere.
+
+namespace {
+
+// Percent-encoding for the fields of the bg_music_yt setting (keeps '|' and '~' out of values).
+std::wstring MusicFieldEncode(const std::wstring& s) {
+    static const wchar_t* hex = L"0123456789ABCDEF";
+    std::wstring out;
+    for (const unsigned char c : lb::WideToUtf8(s)) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out += static_cast<wchar_t>(c);
+        } else {
+            out += L'%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
     }
-    std::vector<std::wstring> tracks = MusicTracks();
-    if (tracks.empty()) { music_.Stop(); music_paused_by_watcher_ = false; return; }
-    int idx = settings_.bg_music_index;
-    if (idx < 0 || idx >= (int)tracks.size()) idx = 0;
-    if (!restart && (music_.IsPlaying() || music_.IsPaused())) return;  // already on this track
-    bool was_ducked = music_paused_by_watcher_;
+    return out;
+}
+
+std::wstring MusicFieldDecode(const std::wstring& s) {
+    auto hexv = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        return -1;
+    };
+    std::string bytes;
+    std::wstring pending;
+    auto flush = [&]() {
+        if (!pending.empty()) { bytes += lb::WideToUtf8(pending); pending.clear(); }
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'%' && i + 2 < s.size()) {
+            const int h = hexv(s[i + 1]), l = hexv(s[i + 2]);
+            if (h >= 0 && l >= 0) { flush(); bytes.push_back(static_cast<char>((h << 4) | l)); i += 2; continue; }
+        }
+        pending.push_back(s[i]);
+    }
+    flush();
+    return lb::Utf8ToWide(bytes);
+}
+
+} // namespace
+
+struct MusicJob {
+    enum Kind { Fetch, Prepare };
+    Kind kind = Fetch;
+    HWND hwnd = nullptr;
+    unsigned gen = 0;
+    int index = -1;
+    std::wstring playlistId;
+    std::wstring playlistUrl;
+    std::wstring videoId;
+    std::wstring cachePath;
+    std::shared_ptr<std::atomic<bool>> cancel;
+    bool ok = false;
+    std::wstring error;
+    ytmusic::Playlist playlist;
+};
+
+// Worker: fetches a YouTube Music playlist (blocking network I/O) and posts the result back.
+static DWORD WINAPI MusicFetchWorker(LPVOID param) {
+    MusicJob* job = static_cast<MusicJob*>(param);
+    job->ok = ytmusic::FetchPlaylist(job->playlistId, &job->playlist, &job->error);
+    if (!job->hwnd || !PostMessageW(job->hwnd, WM_APP_MUSIC, static_cast<WPARAM>(job->gen), reinterpret_cast<LPARAM>(job))) delete job;
+    return 0;
+}
+
+// Worker: makes sure one online track is on disk (resolves the audio stream, downloads it to the
+// cache path). Already-cached tracks never reach this thread.
+static DWORD WINAPI MusicPrepareWorker(LPVOID param) {
+    MusicJob* job = static_cast<MusicJob*>(param);
+    auto cancelled = [&]() { return job->cancel && job->cancel->load(); };
+    if (GetFileAttributesW(job->cachePath.c_str()) == INVALID_FILE_ATTRIBUTES && !cancelled()) {
+        std::wstring url, err;
+        int dur = 0;
+        if (ytmusic::ResolveAudio(job->videoId, &url, &dur, &err)) {
+            if (!cancelled()) {
+                if (!ytmusic::DownloadAudio(url, job->cachePath, &err, job->cancel ? job->cancel.get() : nullptr)) job->error = err;
+            }
+        } else {
+            job->error = err;
+        }
+    }
+    if (job->error.empty() && cancelled()) job->error = L"Cancelled";
+    job->ok = job->error.empty() && GetFileAttributesW(job->cachePath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!job->ok && job->error.empty()) job->error = L"The audio download did not finish.";
+    if (!job->hwnd || !PostMessageW(job->hwnd, WM_APP_MUSIC, static_cast<WPARAM>(job->gen), reinterpret_cast<LPARAM>(job))) delete job;
+    return 0;
+}
+
+std::vector<App::MusicTrackView> App::MusicQueue() const {
+    std::vector<MusicTrackView> q;
+    for (const auto& path : MusicTracks()) {
+        MusicTrackView t;
+        t.online = false;
+        t.path = path;
+        t.title = FileNamePart(path);
+        q.push_back(std::move(t));
+    }
+    size_t pos = 0;
+    while (pos <= settings_.bg_music_yt.size()) {
+        size_t bar = settings_.bg_music_yt.find(L'|', pos);
+        std::wstring ent = settings_.bg_music_yt.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos);
+        if (!ent.empty() && ent != L"-") {
+            std::vector<std::wstring> f;
+            size_t a = 0;
+            while (a <= ent.size() && f.size() < 4) {
+                size_t t = ent.find(L'~', a);
+                f.push_back(ent.substr(a, t == std::wstring::npos ? std::wstring::npos : t - a));
+                if (t == std::wstring::npos) break;
+                a = t + 1;
+            }
+            std::wstring vid = f.empty() ? std::wstring() : Trim(f[0]);
+            bool valid = !vid.empty() && vid.size() <= 32;
+            for (const wchar_t c : vid) {
+                const bool okc = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_';
+                if (!okc) { valid = false; break; }
+            }
+            if (valid) {
+                MusicTrackView t;
+                t.online = true;
+                t.videoId = vid;
+                t.title = f.size() > 1 ? MusicFieldDecode(f[1]) : std::wstring();
+                t.artist = f.size() > 2 ? MusicFieldDecode(f[2]) : std::wstring();
+                t.durationSec = f.size() > 3 ? _wtoi(f[3].c_str()) : 0;
+                if (t.title.empty()) t.title = vid;
+                if (t.durationSec < 0) t.durationSec = 0;
+                q.push_back(std::move(t));
+            }
+        }
+        if (bar == std::wstring::npos) break;
+        pos = bar + 1;
+    }
+    return q;
+}
+
+std::wstring App::MusicCachePath(const std::wstring& videoId) const {
+    // Download cache for YouTube Music tracks: local files inside this profile's own data folder.
+    return data_dir_ + L"\\music_cache\\" + videoId + L".m4a";
+}
+
+void App::CancelMusicPrepare_() {
+    // Invalidate whatever prepare job is running: its result is discarded when it comes back.
+    ++music_gen_;
+    if (music_cancel_) { music_cancel_->store(true); music_cancel_.reset(); }
+    music_loading_ = false;
+    music_loading_index_ = -1;
+    music_loading_video_.clear();
+}
+
+void App::StopMusicPlayback_() {
+    CancelMusicPrepare_();
+    music_.Stop();
     music_paused_by_watcher_ = false;
-    if (!music_.Play(tracks[idx], settings_.bg_music_loop, settings_.bg_music_volume)) {
-        LogAudio("background music: cannot play " + lb::WideToUtf8(tracks[idx]) + ": " + lb::WideToUtf8(music_.LastError()));
+}
+
+void App::FinishMusicStop_() {
+    CancelMusicPrepare_();
+    music_.Stop();
+    music_paused_by_watcher_ = false;
+    music_user_paused_ = false;
+    SaveSettings();
+    PushMusicState(true);
+}
+
+void App::ApplyMusicAfterSettingsLoad_() {
+    music_.SetVolume(settings_.bg_music_volume);
+    RefreshKeySounds();
+    if (!settings_.bg_music) {
+        StopMusicPlayback_();
+        music_user_paused_ = false;
         return;
     }
-    // Restarting while a tab is already making sound must not start music over it.
-    if (was_ducked && AnyTabPlayingAudio()) { music_.Pause(); music_paused_by_watcher_ = true; }
+    if (!hwnd_) return;   // OnCreate starts playback once the window exists
+    RefreshMusic(false);
+}
+
+void App::RefreshMusic(bool restart) {
+    if (loading_settings_) return;
+    if (!settings_.bg_music) {
+        StopMusicPlayback_();
+        music_user_paused_ = false;
+        return;
+    }
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (q.empty()) { StopMusicPlayback_(); music_user_paused_ = false; settings_.bg_music_index = 0; return; }
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= (int)q.size()) { idx = 0; settings_.bg_music_index = 0; }
+    const MusicTrackView& cur = q[idx];
+    if (!restart) {
+        // Already on this track (or preparing it): leave it alone. Cloud sync / settings reloads
+        // call here with restart=false and must never interrupt playback.
+        if (music_loading_ && music_loading_index_ == idx && music_loading_video_ == cur.videoId) return;
+        const std::wstring file = cur.online ? MusicCachePath(cur.videoId) : cur.path;
+        if (music_.IsOpen() && !music_.Ended() && music_.TrackPath() == file) return;
+        if (music_error_index_ == idx && !music_error_.empty() && !music_.IsOpen()) return;  // already failed
+    }
+    StartMusicTrack_(idx, false);
+}
+
+void App::StartMusicTrack_(int idx, bool userAction) {
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (idx < 0 || idx >= (int)q.size()) { FinishMusicStop_(); return; }
+    if (userAction) {
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+    }
+    settings_.bg_music_index = idx;
+    CancelMusicPrepare_();
+    music_paused_by_watcher_ = false;
+    music_.Stop();
+    music_error_.clear();
+    music_error_index_ = -1;
+    const MusicTrackView t = q[idx];
+    if (t.online) {
+        const std::wstring cache = MusicCachePath(t.videoId);
+        const DWORD attrs = GetFileAttributesW(cache.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            PlayMusicFile_(cache, idx, false);
+        } else {
+            BeginOnlinePrepare_(t.videoId, cache, idx);
+        }
+    } else {
+        PlayMusicFile_(t.path, idx, false);
+    }
+    PushMusicState(false);
+}
+
+bool App::PlayMusicFile_(const std::wstring& path, int idx, bool forcePlay) {
+    music_loading_ = false;
+    if (!music_.Play(path, false, settings_.bg_music_volume)) {
+        const std::wstring err = music_.LastError();
+        LogAudio("background music: cannot play " + lb::WideToUtf8(path) + ": " + lb::WideToUtf8(err));
+        OnMusicTrackFailed_(L"\"" + FileNamePart(path) + L"\" could not be played. " + err);
+        return false;
+    }
+    music_fail_streak_ = 0;
+    music_error_.clear();
+    music_error_index_ = -1;
+    if (forcePlay) {
+        music_user_paused_ = false;
+        music_paused_by_watcher_ = false;
+    }
+    // Background music never waits for tab audio: it only stays paused when the user paused it.
+    if (!forcePlay && music_user_paused_) {
+        music_.Pause();
+    }
+    PushMusicState(true);
+    return true;
+}
+
+void App::BeginOnlinePrepare_(const std::wstring& videoId, const std::wstring& cachePath, int idx) {
+    music_loading_ = true;
+    music_loading_index_ = idx;
+    music_loading_video_ = videoId;
+    music_error_.clear();
+    music_error_index_ = -1;
+    CreateDirectoryW((data_dir_ + L"\\music_cache").c_str(), nullptr);
+    MusicJob* job = new MusicJob();
+    job->kind = MusicJob::Prepare;
+    job->hwnd = hwnd_;
+    job->gen = music_gen_;
+    job->index = idx;
+    job->videoId = videoId;
+    job->cachePath = cachePath;
+    job->cancel = std::make_shared<std::atomic<bool>>(false);
+    music_cancel_ = job->cancel;
+    HANDLE th = CreateThread(nullptr, 0, MusicPrepareWorker, job, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        delete job;
+        music_cancel_.reset();
+        music_loading_ = false;
+        OnMusicTrackFailed_(L"Could not start the music download.");
+        return;
+    }
+    PushMusicState(true);
+}
+
+void App::OnMusicTrackFailed_(const std::wstring& message) {
+    const int idx = settings_.bg_music_index;
+    music_error_ = message;
+    music_error_index_ = idx;
+    music_loading_ = false;
+    music_.Stop();
+    music_paused_by_watcher_ = false;
+    ++music_fail_streak_;
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (music_fail_streak_ < (int)q.size()) {
+        AdvanceMusic_(false);   // skip a broken track; the streak stops the skip after one full queue
+        return;
+    }
+    music_fail_streak_ = 0;
+    music_user_paused_ = false;
+    PushMusicState(true);
+}
+
+void App::AdvanceMusic_(bool manual) {
+    std::vector<MusicTrackView> q = MusicQueue();
+    if (q.empty()) { FinishMusicStop_(); return; }
+    const int n = (int)q.size();
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= n) idx = 0;
+    int next = idx;
+    if (settings_.bg_music_shuffle && n > 1) {
+        // xorshift: a different track at random (never the same one twice in a row).
+        music_rng_ ^= music_rng_ << 13; music_rng_ ^= music_rng_ >> 17; music_rng_ ^= music_rng_ << 5;
+        next = idx + 1 + static_cast<int>(music_rng_ % static_cast<unsigned>(n - 1));
+        if (next >= n) next -= n;
+    } else {
+        next = idx + 1;
+        if (next >= n) {
+            if (manual || settings_.bg_music_loop) next = 0;
+            else { FinishMusicStop_(); return; }
+        }
+    }
+    SaveSettings();   // remember the current position in the queue
+    StartMusicTrack_(next, false);
+}
+
+bool App::HandleMusicCommand(const std::wstring& cmd, const std::wstring& arg) {
+    if (cmd == L"mplay") {
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        music_paused_by_watcher_ = false;
+        if (!settings_.bg_music) { settings_.bg_music = true; SaveSettings(); }
+        if (music_loading_) { PushMusicState(true); return true; }   // plays when the download finishes
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (q.empty()) { PushMusicState(true); return true; }
+        int idx = settings_.bg_music_index;
+        if (idx < 0 || idx >= (int)q.size()) idx = 0;
+        if (music_.IsOpen() && music_.IsPaused()) {
+            if (music_.Ended()) StartMusicTrack_(idx, true);
+            else { music_.Resume(); PushMusicState(true); }
+            return true;
+        }
+        if (music_.IsOpen() && music_.IsPlaying() && !music_paused_by_watcher_) { PushMusicState(true); return true; }
+        StartMusicTrack_(idx, true);
+        return true;
+    }
+    if (cmd == L"mpause") {
+        music_user_paused_ = true;
+        music_paused_by_watcher_ = false;
+        if (music_.IsPlaying()) music_.Pause();
+        PushMusicState(true);
+        return true;
+    }
+    if (cmd == L"mnext" || cmd == L"musicnext") {
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (q.empty()) return false;
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        AdvanceMusic_(true);
+        return true;
+    }
+    if (cmd == L"mprev") {
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (q.empty()) return false;
+        music_fail_streak_ = 0;
+        music_user_paused_ = false;
+        int n = (int)q.size();
+        int idx = settings_.bg_music_index;
+        if (idx < 0 || idx >= n) idx = 0;
+        int prev = (idx - 1 + n) % n;
+        // More than a few seconds in: restart the current track like every music player does.
+        if (music_.IsOpen() && music_.PositionMs() > 3000 && !music_.Ended()) prev = idx;
+        if (prev != idx) SaveSettings();
+        StartMusicTrack_(prev, true);
+        return true;
+    }
+    if (cmd == L"mseek") {
+        const int ms = _wtoi(arg.c_str());
+        if (music_.IsOpen() && music_.SeekToMs(ms < 0 ? 0 : ms, !music_user_paused_)) {
+            PushMusicState(true);
+            return true;
+        }
+        return false;
+    }
+    if (cmd == L"mplayindex") {
+        const int i = _wtoi(arg.c_str());
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (i < 0 || i >= (int)q.size()) return false;
+        if (!settings_.bg_music) { settings_.bg_music = true; SaveSettings(); }
+        SaveSettings();
+        StartMusicTrack_(i, true);
+        return true;
+    }
+    if (cmd == L"mremovetrack") {
+        const int i = _wtoi(arg.c_str());
+        std::vector<MusicTrackView> q = MusicQueue();
+        if (i < 0 || i >= (int)q.size()) return false;
+        const MusicTrackView& gone = q[i];
+        const int oldIdx = settings_.bg_music_index;
+        if (gone.online) {
+            std::wstring out;
+            int oi = 0;
+            for (size_t k = 0; k < q.size(); ++k) {
+                if (q[k].online) {
+                    if ((int)k == i) continue;
+                    if (!out.empty()) out += L'|';
+                    out += q[k].videoId + L"~" + MusicFieldEncode(q[k].title) + L"~" + MusicFieldEncode(q[k].artist) + L"~" + std::to_wstring(q[k].durationSec);
+                    ++oi;
+                }
+            }
+            settings_.bg_music_yt = out;
+        } else {
+            std::wstring tracks;
+            int oi = 0;
+            for (size_t k = 0; k < q.size(); ++k) {
+                if (q[k].online) continue;
+                if ((int)k == i) continue;
+                if (!tracks.empty()) tracks += L'|';
+                tracks += q[k].path;
+                ++oi;
+            }
+            settings_.bg_music_tracks = tracks;
+        }
+        int n = (int)MusicQueue().size();
+        if (n <= 0) settings_.bg_music_index = 0;
+        else if (i < oldIdx) settings_.bg_music_index = oldIdx - 1;
+        else if (i == oldIdx) settings_.bg_music_index = oldIdx >= n ? 0 : oldIdx;
+        SaveSettings();
+        if (i == oldIdx) {
+            // The playing track was removed: move on to whatever now sits at this position.
+            music_fail_streak_ = 0;
+            music_user_paused_ = false;
+            if (settings_.bg_music && n > 0) StartMusicTrack_(settings_.bg_music_index, true);
+            else { StopMusicPlayback_(); music_user_paused_ = false; }
+        }
+        PushMusicState(true);
+        AfterSettingsChanged();
+        return true;
+    }
+    if (cmd == L"mloadyt") {
+        const std::wstring id = ytmusic::ExtractPlaylistId(arg);
+        if (id.empty()) {
+            music_playlist_msg_ = L"That is not a YouTube Music playlist link. Paste a playlist link (it contains \"list=\").";
+            PushMusicState(true);
+            return true;
+        }
+        ++music_playlist_gen_;
+        music_playlist_loading_ = true;
+        music_playlist_msg_ = L"Loading playlist\u2026";
+        MusicJob* job = new MusicJob();
+        job->kind = MusicJob::Fetch;
+        job->hwnd = hwnd_;
+        job->gen = music_playlist_gen_;
+        job->playlistId = id;
+        job->playlistUrl = Trim(arg);
+        if (job->playlistUrl.size() > 512) job->playlistUrl.resize(512);
+        HANDLE th = CreateThread(nullptr, 0, MusicFetchWorker, job, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            delete job;
+            music_playlist_loading_ = false;
+            music_playlist_msg_ = L"Could not start loading the playlist.";
+        }
+        PushMusicState(true);
+        return true;
+    }
+    return false;
+}
+
+void App::OnMusicJobDone(unsigned gen, MusicJob* job) {
+    if (!job) return;
+    if (job->kind == MusicJob::Prepare) {
+        const bool current = (job->gen == gen) && (gen == music_gen_) && music_loading_ && job->index == settings_.bg_music_index;
+        const bool ok = job->ok;
+        const int idx = job->index;
+        const std::wstring cachePath = job->cachePath;
+        const std::wstring err = job->error;
+        delete job;
+        if (!current) return;   // the track changed while this was downloading
+        music_cancel_.reset();
+        if (ok) {
+            PlayMusicFile_(cachePath, idx, false);
+        } else {
+            LogAudio("background music: download failed for track " + std::to_string(idx) + ": " + lb::WideToUtf8(err));
+            OnMusicTrackFailed_(L"Could not get this track. " + err);
+        }
+        return;
+    }
+    // Playlist fetch
+    const bool current = (job->gen == music_playlist_gen_);
+    const bool ok = job->ok;
+    const std::wstring err = job->error;
+    const std::wstring url = job->playlistUrl;
+    const bool hadTracks = !settings_.bg_music_yt.empty();
+    if (current) {
+        music_playlist_loading_ = false;
+        if (ok) {
+            std::wstring enc;
+            int count = 0;
+            for (const auto& t : job->playlist.tracks) {
+                if (t.videoId.empty()) continue;
+                std::wstring vid;
+                for (const wchar_t c : t.videoId) {
+                    if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_') vid += c;
+                }
+                if (vid.empty()) continue;
+                if (!enc.empty()) enc += L'|';
+                enc += vid + L"~" + MusicFieldEncode(t.title) + L"~" + MusicFieldEncode(t.artist) + L"~" + std::to_wstring(t.durationSec);
+                ++count;
+            }
+            if (count > 0) {
+                settings_.bg_music_yt = enc;
+                settings_.bg_music_yt_playlist = url;
+                settings_.bg_music_yt_title = job->playlist.title;
+                // The queue lists local tracks first, then the playlist: start at the first online track.
+                settings_.bg_music_index = (int)MusicTracks().size();
+                music_playlist_msg_ = L"Loaded " + std::to_wstring(count) + (count == 1 ? L" track" : L" tracks") + L" from \"" + job->playlist.title + L"\"";
+                music_fail_streak_ = 0;
+                music_user_paused_ = false;
+                SaveSettings();
+                if (settings_.bg_music) {
+                    RefreshMusic(true);
+                } else {
+                    music_playlist_msg_ += L". Turn on Background music and press play.";
+                }
+            } else {
+                music_playlist_msg_ = L"Playlist loaded but it has no playable tracks.";
+            }
+        } else {
+            music_playlist_msg_ = err.empty() ? L"Could not load that playlist." : err;
+            LogAudio("background music: playlist load failed: " + lb::WideToUtf8(music_playlist_msg_));
+        }
+        (void)hadTracks;
+        PushMusicState(true);
+        BroadcastSettingsState();   // the playlist link/title settings changed
+    }
+    delete job;
+}
+
+std::wstring App::MusicStateJson() {
+    auto jb = [](bool v) { return std::wstring(v ? L"true" : L"false"); };
+    std::vector<MusicTrackView> q = MusicQueue();
+    int n = (int)q.size();
+    int idx = settings_.bg_music_index;
+    if (idx < 0 || idx >= n) idx = n > 0 ? 0 : 0;
+    std::wstring stage;
+    if (!settings_.bg_music) stage = L"off";
+    else if (n == 0) stage = L"empty";
+    else if (music_loading_) stage = L"loading";
+    else if (music_.IsPlaying() && !music_.Ended()) stage = L"playing";
+    else if (music_.IsPaused() && music_.IsOpen()) stage = L"paused";
+    else if (!music_error_.empty() && music_error_index_ == idx) stage = L"error";
+    else stage = L"stopped";
+    int pos = (music_.IsOpen() && idx == (int)settings_.bg_music_index) ? music_.PositionMs() : 0;
+    int len = (music_.IsOpen() && idx == (int)settings_.bg_music_index) ? music_.LengthMs() : 0;
+    if (pos < 0) pos = 0;
+    if (len < 0) len = 0;
+    if (len == 0 && stage != L"playing" && stage != L"paused" && idx < n) len = q[idx].online ? q[idx].durationSec * 1000 : 0;
+    std::wstring s = L"{\"stage\":\"" + stage + L"\",\"index\":" + std::to_wstring(n ? idx : 0) +
+                     L",\"position\":" + std::to_wstring(pos) +
+                     L",\"length\":" + std::to_wstring(len) +
+                     L",\"volume\":" + std::to_wstring(settings_.bg_music_volume) +
+                     L",\"shuffle\":" + jb(settings_.bg_music_shuffle) +
+                     L",\"loop\":" + jb(settings_.bg_music_loop) +
+                     L",\"repeatOne\":" + jb(settings_.bg_music_repeat_one) +
+                     L",\"userPaused\":" + jb(music_user_paused_) +
+                     L",\"error\":\"" + JsonEscape(music_error_index_ == idx ? music_error_ : std::wstring()) + L"\"" +
+                     L",\"playlistLoading\":" + jb(music_playlist_loading_) +
+                     L",\"playlistMessage\":\"" + JsonEscape(music_playlist_msg_) + L"\"" +
+                     L",\"playlistTitle\":\"" + JsonEscape(settings_.bg_music_yt_title) + L"\"" +
+                     L",\"playlistUrl\":\"" + JsonEscape(settings_.bg_music_yt_playlist) + L"\"" +
+                     L",\"tracks\":[";
+    for (int i = 0; i < n; ++i) {
+        if (i) s += L",";
+        const MusicTrackView& t = q[i];
+        s += L"{\"online\":" + jb(t.online) +
+             L",\"videoId\":\"" + JsonEscape(t.videoId) + L"\"" +
+             L",\"title\":\"" + JsonEscape(t.title) + L"\"" +
+             L",\"artist\":\"" + JsonEscape(t.artist) + L"\"" +
+             L",\"name\":\"" + JsonEscape(t.title) + L"\"" +
+             L",\"durationSec\":" + std::to_wstring(t.durationSec) + L"}";
+    }
+    s += L"]}";
+    return s;
+}
+
+void App::PushMusicState(bool force) {
+    std::wstring m = MusicStateJson();
+    if (!force && m == last_music_state_json_) return;
+    last_music_state_json_ = m;
+    if (shutting_down_ || !hwnd_) return;
+    std::wstring j = L"{\"type\":\"musicstate\",\"music\":" + m + L"}";
+    for (auto& t : tabs_) {
+        if (t && t->webview && (t->is_settings || IsSettingsUrl(t->url))) t->webview->PostWebMessageAsJson(j.c_str());
+    }
 }
 
 void App::UpdateMusicDuck() {
-    if (!settings_.bg_music) { music_paused_by_watcher_ = false; return; }
-    if (AnyTabPlayingAudio()) {
-        if (music_.IsPlaying()) { music_.Pause(); music_paused_by_watcher_ = true; }
-    } else if (music_paused_by_watcher_) {
-        music_paused_by_watcher_ = false;
-        if (music_.IsPaused()) music_.Resume();   // resumes only because Blake paused it
-    }
+    // Background music is independent of tab audio: it keeps playing while tabs play sound and
+    // while tabs or the window are in the background. Only the user pauses it.
+    music_paused_by_watcher_ = false;
 }
 
 void App::OnMusicWatchTimer() {
-    if (!settings_.bg_music || music_paused_by_watcher_ || music_.IsPaused() || !music_.IsPlaying()) return;
-    wchar_t buf[48] = {0};
-    if (mciSendStringW(L"status lbmus mode", buf, 47, nullptr) != 0) return;
-    if (_wcsicmp(buf, L"stopped") != 0) return;   // still playing (or MCI busy)
-    // The track reached its end without looping: play the next one, or stop when looping is off.
-    std::vector<std::wstring> tracks = MusicTracks();
-    if (tracks.empty()) return;
-    if (settings_.bg_music_loop) {
-        RefreshMusic(true);
-    } else if (tracks.size() > 1) {
-        settings_.bg_music_index = (settings_.bg_music_index + 1) % (int)tracks.size();
-        SaveSettings();
-        RefreshMusic(true);
-    } else {
-        music_.Stop();
+    // Runs a few times per second: feeds the audio device, moves on at the end of a track and
+    // keeps the Music controller in Settings up to date.
+    if (settings_.bg_music && !loading_settings_) {
+        const bool active = music_.IsOpen() && !music_.Ended();
+        if (active) {
+            if (music_.IsPlaying()) {
+                music_.Pump();
+                if (music_.Ended()) {
+                    // Natural end of the track: repeat one, next track, or stop (repeat off at the end).
+                    if (settings_.bg_music_repeat_one) StartMusicTrack_(settings_.bg_music_index, false);
+                    else AdvanceMusic_(false);
+                }
+            }
+        }
     }
+    PushMusicState(false);
 }
 
 void App::OnTabAudioChanged(int id) {
@@ -20706,6 +21376,7 @@ void App::OnExtPopupController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, extview_webview_);
+    { auto* h = new ScriptAddedCb(); extview_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new NavDoneCb(this, -4); extview_webview_->add_NavigationCompleted(h, &extview_done_tok_); h->Release(); }
     { auto* h = new WindowCloseCb(this, -4); extview_webview_->add_WindowCloseRequested(h, &extview_close_tok_); h->Release(); }
     { auto* h = new NewWinCb(this, -4); extview_webview_->add_NewWindowRequested(h, &extview_newwin_tok_); h->Release(); }
@@ -21440,6 +22111,7 @@ void App::OnPeekBarController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, peek_bar_webview_);
+    { auto* h = new ScriptAddedCb(); peek_bar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new MessageCb(this, -16); peek_bar_webview_->add_WebMessageReceived(h, &peek_tok_bar_msg_); h->Release(); }
     { auto* h = new AccelCb(this, -16); c->add_AcceleratorKeyPressed(h, &peek_tok_bar_key_); h->Release(); }
     { auto* h = new NavDoneCb(this, -16); peek_bar_webview_->add_NavigationCompleted(h, &peek_tok_bar_done_); h->Release(); }
@@ -22122,6 +22794,7 @@ void App::OnCmdBarController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, cmdbar_webview_);
+    { auto* h = new ScriptAddedCb(); cmdbar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new MessageCb(this, -14); cmdbar_webview_->add_WebMessageReceived(h, &cmdbar_tok_msg_); h->Release(); }
     { auto* h = new AccelCb(this, -14); c->add_AcceleratorKeyPressed(h, &cmdbar_tok_key_); h->Release(); }
     { auto* h = new NavDoneCb(this, -14); cmdbar_webview_->add_NavigationCompleted(h, &cmdbar_tok_done_); h->Release(); }
@@ -23469,9 +24142,10 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kDevicePickJs, h); h->Release(); }
     // Codec policy: on YouTube, steer playback to hardware-decoded VP9/H.264 when AV1 is software-only.
     { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(kCodecPolicyJs, h); h->Release(); }
-    // Keyboard-sound signal (keyping) and Alt+click Peek link detector run in every frame (main window only).
+    // Keyboard-sound signal (keyping) runs in every frame, including Little Blake; Alt+click Peek
+    // link detector runs in main windows only.
+    { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     if (!t->is_little) {
-        { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
         { auto* h = new ScriptAddedCb(); wv->AddScriptToExecuteOnDocumentCreated(lbi::kPeekJs, h); h->Release(); }
         // Peek modifier prelude (window.__lbPeekMod) for this tab's detector.
         RefreshPeekModScript(t);
@@ -25430,6 +26104,9 @@ void App::OnWebMessage(int id, ICoreWebView2WebMessageReceivedEventArgs* args) {
     }
     std::wstring msg = s;
     FreeString(s);
+    // Keyboard-sound signal: any webview that registered the keyping script (main UI, tabs, sidebar,
+    // Peek, command bar, Little Blake, extensions panel, ...) reports a plain key press here.
+    if (msg == L"keyping") { OnKeyPing(); return; }
     if (id == 0) OnUiMessage(msg);
     else if (id == -1) OnMenuMessage(msg);
     else if (id == -2) OnSubmenuMessage(msg);
@@ -26195,6 +26872,8 @@ void App::OnUiMessage(const std::wstring& raw) {
         SetZoom(_wtoi(arg.c_str()));
     } else if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
         if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
+    } else if (cmd == L"mplay" || cmd == L"mpause" || cmd == L"mnext" || cmd == L"mprev" || cmd == L"mseek" || cmd == L"mplayindex" || cmd == L"mremovetrack" || cmd == L"mloadyt") {
+        HandleMusicCommand(cmd, arg);
     } else if (cmd == L"pickkeysound") {
         wchar_t file[MAX_PATH * 2];
         file[0] = 0;
@@ -26583,6 +27262,8 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
         std::wstring arg = sp == std::wstring::npos ? std::wstring() : Trim(msg.substr(sp + 1));
         if (cmd == L"pickwallpaper" || cmd == L"pickwallalbum" || cmd == L"wallnext" || cmd == L"wallremove" || cmd == L"pickmusic" || cmd == L"musicnext") {
             if (HandleWallpaperCommand(cmd, arg)) AfterSettingsChanged();
+        } else if (cmd == L"mplay" || cmd == L"mpause" || cmd == L"mnext" || cmd == L"mprev" || cmd == L"mseek" || cmd == L"mplayindex" || cmd == L"mremovetrack" || cmd == L"mloadyt") {
+            HandleMusicCommand(cmd, arg);
         } else if (cmd == L"sccapture") {
             // Keyboard-shortcut recording in Settings > System: "sccapture 1" starts, "sccapture 0" ends.
             shortcut_capture_tab_ = (arg == L"1") ? t->id : 0;
@@ -27101,7 +27782,7 @@ void App::Shutdown() {
     shutting_down_ = true;
     RefreshGlobalHotkeys(false);
     CloseLittleForShutdown_();
-    music_.Stop();
+    StopMusicPlayback_();
     key_sounds_.Shutdown();
     // Hide the owned popup windows first: WebView teardown below can take a moment, and the popups
     // must vanish together with their own browser window, not linger on screen during Shutdown.
@@ -27491,6 +28172,7 @@ void App::OnLittleBarController(HRESULT hr, ICoreWebView2Controller* c) {
         st->Release();
     }
     LockShellZoom(c, little_bar_webview_);
+    { auto* h = new ScriptAddedCb(); little_bar_webview_->AddScriptToExecuteOnDocumentCreated(lbi::kKeyPingJs, h); h->Release(); }
     { auto* h = new MessageCb(this, kLittleBarCtlId); little_bar_webview_->add_WebMessageReceived(h, &little_tok_msg_); h->Release(); }
     { auto* h = new NavDoneCb(this, kLittleBarCtlId); little_bar_webview_->add_NavigationCompleted(h, &little_tok_nav_); h->Release(); }
     { auto* h = new AccelCb(this, kLittleBarCtlId); c->add_AcceleratorKeyPressed(h, nullptr); h->Release(); }
@@ -28967,6 +29649,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // lParam is the finished job, or 0 for a sign-in progress update from the worker.
             if (lp) app->OnCloudJobDone(reinterpret_cast<cloud::Job*>(lp));
             else app->OnCloudProgress();
+            return 0;
+        case WM_APP_MUSIC:
+            app->OnMusicJobDone((unsigned)wp, reinterpret_cast<MusicJob*>(lp));
             return 0;
         case WM_APP_UPDATE: {
             // Settings > About updater (see UpdateThreadProc / App::CheckForUpdates).

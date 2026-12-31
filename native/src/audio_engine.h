@@ -39,29 +39,39 @@ private:
     KeySoundPlayer& operator=(const KeySoundPlayer&) = delete;
 };
 
-// Background music player on top of MCI (mciSendStringW) with a single fixed alias ("lbmus").
-// Only one MusicPlayer should be actively playing at a time (the alias is process-wide).
+// Background music player: Media Foundation source reader (mp3 / wav / wma / m4a AAC) decoded to
+// PCM and played through WASAPI shared mode. Supports real position, length and seeking so the
+// host can drive repeat/shuffle and the controller UI. One player per process.
 class MusicPlayer {
 public:
     MusicPlayer();
-    ~MusicPlayer();                  // Stop() + closes MCI device
-    // Open `path` and start playing. loop=true -> repeats forever (MCI "play <alias> repeat").
-    // volumePercent 0..100 applied. If something is already playing it is stopped first.
-    // Returns false on failure (file missing / MCI open or play failed) and sets LastError().
-    // .wav files are opened with MCI type "waveaudio"; because that driver rejects volume and
-    // repeat commands, the player transparently retries the file with type "mpegvideo".
+    ~MusicPlayer();                  // Stop() + releases the audio device
+    // Open `path` and start playing; volumePercent 0..100 applied. Anything already open is stopped
+    // first. `loop` is accepted for source compatibility and ignored: the host drives looping.
+    // Returns false on failure (file missing / cannot decode / no output device) and sets LastError().
     bool Play(const std::wstring& path, bool loop, int volumePercent);
     void Pause();                    // no-op when not playing / already paused
-    void Resume();                   // resume only when paused by Pause()
-    void Stop();                     // stop + close the MCI device; Play() can be called again
-    bool IsPlaying() const;          // open and playing (not paused, not stopped)
+    void Resume();                   // resume only when paused by Pause(); restarts when ended
+    void Stop();                     // stop + release the device; Play() can be called again
+    bool IsPlaying() const;          // open and playing (not paused, not stopped); check Ended() too
     bool IsPaused() const;
+    bool IsOpen() const;             // playing or paused (a track is loaded)
     void SetVolume(int percent);     // 0..100; applies immediately when a track is open
     int  Volume() const;
+    // Jump to `ms` in the current track. keepPlaying=true (or a playing player) continues playback
+    // from there; otherwise the player is left paused at that position.
+    bool SeekToMs(int ms, bool keepPlaying);
+    int  PositionMs() const;         // current position in ms (-1 when no track is open)
+    int  LengthMs() const;           // track length in ms (-1 when no track is open, 0 when unknown)
+    // Feed the render buffer; call periodically (e.g. every 100-250 ms) while open. Returns false
+    // once the track has reached its end and all queued audio has been played (Ended() is true).
+    bool Pump();
+    bool Ended() const;
     const std::wstring& TrackPath() const; // current (or last) track path
     std::wstring LastError() const;
 private:
     struct Impl; Impl* impl_;
+    void PumpImpl_();
     MusicPlayer(const MusicPlayer&) = delete;
     MusicPlayer& operator=(const MusicPlayer&) = delete;
 };
