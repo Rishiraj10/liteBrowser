@@ -4858,6 +4858,24 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   var host = (location.hostname || '').toLowerCase();
   var isYT = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(host);
   var isYTMain = /(^|\.)youtube\.com$/.test(host);
+  // YouTube's own dark-mode toggle handler (onDarkModeToggledAction) sometimes reloads the
+  // watch page with themeRefresh=1 shortly after load to re-fetch theme-dependent data. In
+  // this browser it fires on every load, reloading the page every few seconds: the player
+  // restarts, then stalls on a ~20 s SABR hold each time, so the video buffers or never
+  // plays. Keep the current page instead of reloading - theme CSS still applies locally.
+  if (isYTMain) {
+    try {
+      var navApi = window.navigation;
+      if (navApi && navApi.addEventListener) {
+        navApi.addEventListener('navigate', function (e) {
+          try {
+            var d = e.destination && e.destination.url || '';
+            if (/[?&]themeRefresh=/.test(d) && e.cancelable) e.preventDefault();
+          } catch (x) {}
+        });
+      }
+    } catch (x) {}
+  }
   var lastReport = 0;
   function report(n) {
     var now = Date.now();
