@@ -4888,7 +4888,12 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   try { document.addEventListener('DOMContentLoaded', ensureStyle, { once: true }); } catch (e) {}
 
   var AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+  // YouTube holds back video playback (SABR ad hold, 5-30 s) when the player response no
+  // longer carries its ad placement data. So don't strip ad keys from player responses on
+  // YouTube; let the player start the ad and force-skip it in the player instead.
+  var PRUNE_ADS = false;
   function hasRealAds(o) {
+    if (!PRUNE_ADS) return false;
     if (!o || typeof o !== 'object') return false;
     try {
       if (o.adPlacements && o.adPlacements.length) return true;
@@ -4900,6 +4905,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     return false;
   }
   function prune(o, depth) {
+    if (!PRUNE_ADS) return;
     if (!o || typeof o !== 'object') return;
     try {
       for (var i = 0; i < AD_KEYS.length; i++) {
@@ -5262,19 +5268,27 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
           var ts = new TransformStream({
             transform: function (chunk, ctrl) {
               var data = concat(pending, chunk);
-              var pos = 0, parts = [], total = 0;
+              var pos = 0, parts = [], total = 0, has57 = false;
               for (;;) {
                 var t = rv(data, pos); if (!t) break;
                 var sz = rv(data, t[1]); if (!sz) break;
                 var end = sz[1] + sz[0];
                 if (end > data.length) break;
-                if (t[0] !== 35) { var pp = data.subarray(pos, end); parts.push(pp); total += pp.length; }
+                if (t[0] === 57) has57 = true;
+                parts.push([pos, end, t[0]]);
                 pos = end;
               }
               pending = data.slice(pos);
+              if (!parts.length) return;
+              var keep = [];
+              for (var i = 0; i < parts.length; i++) {
+                if (has57 && parts[i][2] === 35) continue;
+                keep.push(data.subarray(parts[i][0], parts[i][1]));
+                total += parts[i][1] - parts[i][0];
+              }
               if (total) {
                 var out = new Uint8Array(total), o = 0;
-                for (var k = 0; k < parts.length; k++) { out.set(parts[k], o); o += parts[k].length; }
+                for (var k = 0; k < keep.length; k++) { out.set(keep[k], o); o += keep[k].length; }
                 ctrl.enqueue(out);
               }
             },
