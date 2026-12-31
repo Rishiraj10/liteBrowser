@@ -4888,7 +4888,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     } catch (e) {}
   }
   var cssGeneric = 'ins.adsbygoogle,.adsbygoogle,[id^="google_ads_iframe"],[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],iframe[src*="amazon-adsystem.com"],iframe[src*="googletagmanager.com"],[data-ad],[data-ad-slot],[data-ad-unit],[aria-label="Advertisement"],[id^="ad-banner"],[id^="ad-wrapper"],[class^="ad-banner"],[class*="ad-banner"],[class^="ad-wrapper"],[class*="sponsored-ad"],[id^="taboola-"],[class^="trc_related_container"],.adsbox,.advertisement,[id^="adngin-"]{display:none !important}';
-  var cssYT = '#masthead-ad,#player-ads,#panels-full-bleed-header,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-statement-banner-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-video-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-search-pyv-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-video-masthead-ad-v3-renderer,ytd-sticky-header-ad-renderer,ytd-mealbar-promo-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ytd-display-ad-renderer),ytd-rich-item-renderer:has(ytd-promoted-sparkles-web-renderer),ytd-rich-item-renderer:has(ytd-promoted-video-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-banner-promo-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-brand-video-singleton-renderer),ytd-rich-section-renderer:has(ytd-primetime-promo-renderer),ytd-rich-section-renderer:has(ytd-mealbar-promo-renderer),ytd-rich-section-renderer:has(ytd-sticky-header-ad-renderer),ytd-reel-item-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-watch-next-secondary-results-renderer ytd-ad-slot-renderer,ytd-watch-next-secondary-results-renderer ytd-display-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-promoted-sparkles-web-renderer,ytd-watch-next-secondary-results-renderer ytd-action-companion-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-companion-slot-renderer,#related ytd-action-companion-ad-renderer,.ytp-ad-module,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-image-overlay,.ytp-ad-text-overlay,.ytp-ad-overlay-slot,.ytp-ad-overlay-container,.ytp-ad-progress-list,.ytp-ad-persistent-progress-bar-container,.ytp-ad-survey,.ytp-ad-duration-remaining,.video-ads,ytd-enforcement-message-view-model,yt-enforcement-message-view-model,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),tp-yt-paper-dialog:has(yt-enforcement-message-view-model),ytd-popup-container:has(ytd-enforcement-message-view-model),ytd-popup-container:has(yt-enforcement-message-view-model),ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer,ytmusic-carousel-shelf-renderer:has(ytmusic-display-ad-renderer){display:none !important}';
+  var cssYT = '#masthead-ad,#player-ads,#panels-full-bleed-header,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-statement-banner-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-video-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-search-pyv-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-video-masthead-ad-v3-renderer,ytd-sticky-header-ad-renderer,ytd-mealbar-promo-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ytd-display-ad-renderer),ytd-rich-item-renderer:has(ytd-promoted-sparkles-web-renderer),ytd-rich-item-renderer:has(ytd-promoted-video-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-banner-promo-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-brand-video-singleton-renderer),ytd-rich-section-renderer:has(ytd-primetime-promo-renderer),ytd-rich-section-renderer:has(ytd-mealbar-promo-renderer),ytd-rich-section-renderer:has(ytd-sticky-header-ad-renderer),ytd-reel-item-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-watch-next-secondary-results-renderer ytd-ad-slot-renderer,ytd-watch-next-secondary-results-renderer ytd-display-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-promoted-sparkles-web-renderer,ytd-watch-next-secondary-results-renderer ytd-action-companion-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-companion-slot-renderer,#related ytd-action-companion-ad-renderer,.ytp-ad-module,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-image-overlay,.ytp-ad-text-overlay,.ytp-ad-overlay-slot,.ytp-ad-overlay-container,.ytp-ad-progress-list,.ytp-ad-persistent-progress-bar-container,.ytp-ad-survey,.ytp-ad-duration-remaining,.video-ads,snackbar-view-model:has(a[href*="support.google.com/youtube/answer/3037019"]),ytd-enforcement-message-view-model,yt-enforcement-message-view-model,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),tp-yt-paper-dialog:has(yt-enforcement-message-view-model),ytd-popup-container:has(ytd-enforcement-message-view-model),ytd-popup-container:has(yt-enforcement-message-view-model),ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer,ytmusic-carousel-shelf-renderer:has(ytmusic-display-ad-renderer){display:none !important}';
   var style = document.createElement('style');
   style.id = '__lb_adblock_style';
   style.textContent = cssGeneric + (isYT ? cssYT : '');
@@ -4958,7 +4958,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   //     once media data is available.
   // NOTE: never strip enforcementMessageViewModel from player responses - YouTube stamps the
   // player response and shows error 282054944 (then skips the playlist) when it is missing.
-  var lbLastInput = 0, lbUserPaused = false, lbResumeAt = 0, lbEnfAt = 0;
+  var lbLastInput = 0, lbUserPaused = false, lbResumeAt = 0, lbEnfAt = 0, lbStallSince = 0, lbStallTries = 0, lbStallId = '';
   function lbHasEnf(o) {
     try {
       if (!o || typeof o !== 'object') return false;
@@ -5008,14 +5008,33 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
       if (!window.__lbResumeTimer) {
         window.__lbResumeTimer = setInterval(function () {
           try {
-            if (!on || !isYTMain || document.hidden || lbUserPaused || lbAdShowing() || (Date.now() - lbEnfAt) > 12000) return;
+            if (!on || !isYTMain || document.hidden || lbUserPaused || lbAdShowing()) return;
             var lp = location.pathname || '';
             if (lp.indexOf('/watch') !== 0 && lp.indexOf('/embed') !== 0 && lp.indexOf('/shorts') !== 0) return;
             var pl = q('#movie_player'); if (!pl) return;
             var v = q('video.html5-main-video', pl) || q('video', pl);
-            if (!v || v.ended || v.error) return;
+            if (!v || v.ended || v.error) { lbStallSince = 0; return; }
             var ps = -1;
             try { ps = (typeof pl.getPlayerState === 'function') ? pl.getPlayerState() : -1; } catch (x) {}
+            // YouTube's anti-adblock holdback can reject SABR media requests so the video sits
+            // on a spinner at 0:00 with no data, sometimes for good. Re-issue the load (same as
+            // clicking the video again) after 6 s of no progress, at most twice per video.
+            var vid = '';
+            try { vid = (pl.getVideoData ? (pl.getVideoData().video_id || '') : ''); } catch (x) {}
+            if (vid !== lbStallId) { lbStallId = vid; lbStallSince = 0; lbStallTries = 0; }
+            var noData = v.currentTime < 0.05 && v.readyState < 2 && (v.paused || ps === 3 || ps === 1 || ps === 5);
+            if (!noData) {
+              lbStallSince = 0;
+              if (v.currentTime > 0.5) lbStallTries = 0;
+            } else if (!lbStallSince) {
+              lbStallSince = Date.now();
+            } else if ((Date.now() - lbStallSince) > 12000 && lbStallTries < 2 && (Date.now() - lbLastInput) > 2500 && vid) {
+              lbStallTries++;
+              lbStallSince = Date.now();
+              try { if (typeof pl.loadVideoById === 'function') pl.loadVideoById(vid); } catch (x) {}
+              return;
+            }
+            if ((Date.now() - lbEnfAt) > 12000) return;
             var stuck = v.paused || (ps === 3 && v.readyState >= 2 && v.currentTime < 0.05);
             if (!stuck) return;
             var bh = 0;
@@ -5142,7 +5161,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
           if (wrap) hideEl(wrap);
         } catch (e) {}
       }
-      var prompts = document.querySelectorAll('yt-enforcement-message-view-model,ytd-enforcement-message-view-model,ytd-snackbar,yt-snackbar,tp-yt-paper-toast');
+      var prompts = document.querySelectorAll('snackbar-view-model,yt-enforcement-message-view-model,ytd-enforcement-message-view-model,ytd-snackbar,yt-snackbar,tp-yt-paper-toast');
       for (var pi = 0; pi < prompts.length; pi++) {
         var pe = prompts[pi];
         var ptxt = '';
@@ -5447,12 +5466,55 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
       for (k = 0; k < res.length; k++) { outb.set(res[k], o); o += res[k].length; }
       return outb;
     }
+    function bodyReusable(init) {
+      try {
+        var b = init && init.body;
+        if (!b) return true;
+        if (typeof b === 'string') return true;
+        if (typeof ArrayBuffer !== 'undefined' && (b instanceof ArrayBuffer || ArrayBuffer.isView(b))) return true;
+        if (typeof Blob !== 'undefined' && b instanceof Blob) return true;
+        if (typeof URLSearchParams !== 'undefined' && b instanceof URLSearchParams) return true;
+        if (typeof FormData !== 'undefined' && b instanceof FormData) return true;
+        return false;
+      } catch (e) { return false; }
+    }
+    // YouTube answers flagged sessions with part 67 (the 'Experiencing interruptions?' toast)
+    // and then rejects the follow-up SABR media requests (403 / network error) for several
+    // seconds. The player waits its own long backoff before retrying, and on some sessions
+    // keeps failing, leaving the video on a spinner at 0:00. Retry the request ourselves with
+    // short delays until YouTube lets it through (abort and non-reusable bodies excepted).
+    function fetchSabrRetry(input, init) {
+      var self = this, t0 = Date.now(), delay = 200;
+      function attempt() {
+        if (init && init.signal && init.signal.aborted) {
+          return orig.call(self, input, init);
+        }
+        var pr;
+        try { pr = orig.call(self, input, init); }
+        catch (e) { pr = Promise.reject(e); }
+        return pr.then(function (resp) {
+          if (resp && resp.ok) return resp;
+          if ((Date.now() - t0) > 25000 || !bodyReusable(init)) return resp;
+          return new Promise(function (res) { setTimeout(res, delay); }).then(function () {
+            delay = Math.min(800, Math.round(delay * 1.5));
+            return attempt();
+          });
+        }, function (err) {
+          if ((Date.now() - t0) > 25000 || !bodyReusable(init)) throw err;
+          if (init && init.signal && init.signal.aborted) throw err;
+          return new Promise(function (res) { setTimeout(res, delay); }).then(function () {
+            delay = Math.min(800, Math.round(delay * 1.5));
+            return attempt();
+          });
+        });
+      }
+      return attempt();
+    }
     window.fetch = function (input, init) {
       var url = '';
       try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
-      var p = orig.apply(this, arguments);
-      if (!isSabr(url)) return p;
-      return p.then(function (resp) {
+      if (!isSabr(url)) return orig.apply(this, arguments);
+      return fetchSabrRetry.call(this, input, init).then(function (resp) {
         try {
           var ct = resp.headers.get('content-type') || '';
           if (ct.indexOf('vnd.yt-ump') === -1 || resp.headers.get('content-encoding') || !resp.body) return resp;
@@ -5477,6 +5539,7 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
               if (has57) seen57 = true;
               var keep = [];
               for (var i = 0; i < parts.length; i++) {
+                if (parts[i][2] === 67) continue;
                 if (parts[i][2] === 35) {
                   if (has57 || seen57) continue;
                   var shr = shrink35(data.subarray(parts[i][0], parts[i][1]));
