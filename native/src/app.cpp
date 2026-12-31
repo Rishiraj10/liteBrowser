@@ -4958,7 +4958,17 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   //     once media data is available.
   // NOTE: never strip enforcementMessageViewModel from player responses - YouTube stamps the
   // player response and shows error 282054944 (then skips the playlist) when it is missing.
-  var lbLastInput = 0, lbUserPaused = false, lbResumeAt = 0;
+  var lbLastInput = 0, lbUserPaused = false, lbResumeAt = 0, lbEnfAt = 0;
+  function lbHasEnf(o) {
+    try {
+      if (!o || typeof o !== 'object') return false;
+      if (o.auxiliaryUi && o.auxiliaryUi.messageRenderers && (o.auxiliaryUi.messageRenderers.enforcementMessageViewModel || o.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel)) return true;
+      if (o.overlay && o.overlay.enforcementMessageViewModel) return true;
+      if (o.response && lbHasEnf(o.response)) return true;
+      if (o.playerResponse && lbHasEnf(o.playerResponse)) return true;
+    } catch (e) {}
+    return false;
+  }
   function lbAdShowing() {
     var pl = q('#movie_player, .html5-video-player');
     if (!pl) return false;
@@ -4989,7 +4999,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
           if (on && this && this.tagName === 'VIDEO' && !document.hidden && !this.ended) {
             var lp = location.pathname || '';
             if (lp.indexOf('/watch') === 0 || lp.indexOf('/embed') === 0 || lp.indexOf('/shorts') === 0 || host === 'youtube.com' || host === 'www.youtube.com') {
-              if (!lbAdShowing() && (Date.now() - lbLastInput) > 1500 && !lbUserPaused) return;
+              if (!lbAdShowing() && (Date.now() - lbLastInput) > 1500 && !lbUserPaused && (Date.now() - lbEnfAt) < 12000) return;
             }
           }
         } catch (x) {}
@@ -4998,7 +5008,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
       if (!window.__lbResumeTimer) {
         window.__lbResumeTimer = setInterval(function () {
           try {
-            if (!on || !isYTMain || document.hidden || lbUserPaused || lbAdShowing()) return;
+            if (!on || !isYTMain || document.hidden || lbUserPaused || lbAdShowing() || (Date.now() - lbEnfAt) > 12000) return;
             var lp = location.pathname || '';
             if (lp.indexOf('/watch') !== 0 && lp.indexOf('/embed') !== 0 && lp.indexOf('/shorts') !== 0) return;
             var pl = q('#movie_player'); if (!pl) return;
@@ -5140,6 +5150,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         var ptag = pe.tagName || '';
         var isEnf = ptag.indexOf('ENFORCEMENT') !== -1 || /Experiencing interruptions|Ad blockers|Find out why|ads are (blocked|not allowed)/i.test(ptxt);
         if (!isEnf) continue;
+        lbEnfAt = Date.now();
         try {
           var pd = pe.closest('tp-yt-paper-dialog');
           if (pd) { if (typeof pd.close === 'function') { try { pd.close(); } catch (e) {} } hideEl(pd); pd.remove(); }
@@ -5258,6 +5269,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     JSON.parse = function (text, reviver) {
       var r = origParse.apply(this, arguments);
       if (on && r && typeof r === 'object') {
+        if (lbHasEnf(r)) lbEnfAt = Date.now();
         var had = hasRealAds(r);
         prune(r, 0);
         if (had) report(1);
@@ -5279,6 +5291,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
             if (ct.indexOf('json') === -1) return res;
             return res.clone().text().then(function (txt) {
               if (!on) return res;
+              if (txt.indexOf('enforcementMessageViewModel') !== -1) lbEnfAt = Date.now();
               if (txt.indexOf('adPlacements') === -1 && txt.indexOf('playerAds') === -1 && txt.indexOf('adSlots') === -1 && txt.indexOf('adBreakHeartbeatParams') === -1) return res;
               try {
                 var j = origParse(txt);
@@ -5312,6 +5325,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
           if (xhr.readyState !== 4 || !on) return;
           try {
             var t = (xhr.responseType === '' || xhr.responseType === 'text') ? xhr.responseText : '';
+            if (t && t.indexOf('enforcementMessageViewModel') !== -1) lbEnfAt = Date.now();
             if (!t || (t.indexOf('adPlacements') === -1 && t.indexOf('playerAds') === -1 && t.indexOf('adSlots') === -1 && t.indexOf('adBreakHeartbeatParams') === -1)) return;
             var j = origParse(t);
             var had = hasRealAds(j);
@@ -5337,6 +5351,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         get: function () { return val; },
         set: function (v) {
           if (on && v && typeof v === 'object') {
+            if (lbHasEnf(v)) lbEnfAt = Date.now();
             var had = hasRealAds(v);
             prune(v, 0);
             if (had) report(1);
