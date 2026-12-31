@@ -14500,7 +14500,7 @@ void App::ReloadWindowChromeFromDisk() {
 // settings.txt and apply them here (volume reaches this window's audio session; queue and flags
 // refresh the player). Workspace and incognito windows keep their own values.
 void App::ReloadMusicFromDisk() {
-    if (incognito_ || !hwnd_ || !workspace_id_.empty()) return;
+    if (!hwnd_) return;
     std::string raw;
     if (!lb::ReadFileUtf8(data_dir_ + L"\\settings.txt", &raw)) return;
     bool chan = false, vol = false, repl = false;

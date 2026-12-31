@@ -679,7 +679,9 @@ bool MusicPlayer::Play(const std::wstring& path, bool loop, int volumePercent) {
     d.bufferFrames = frames;
     d.render = rc;
     d.simpleVol = sv;
-    if (d.simpleVol) d.simpleVol->SetMasterVolume(static_cast<float>(d.volume) / 100.0f, nullptr);
+    // Volume is applied in software to the PCM samples (PumpImpl_), which works on every output
+    // device and never depends on the per-session mixer; keep the session itself at unity.
+    if (d.simpleVol) d.simpleVol->SetMasterVolume(1.0f, nullptr);
     d.state = Impl::Playing; // open from here on: it must be torn down on failure
 
     // Fill the render buffer and start the device.
@@ -742,8 +744,17 @@ bool MusicPlayer::IsOpen() const { return impl_ && impl_->state != Impl::Closed;
 void MusicPlayer::SetVolume(int percent) {
     if (!impl_) return;
     Impl& d = *impl_;
+    const int prev = d.volume;
     d.volume = ClampPercent(percent);
-    if (d.simpleVol) d.simpleVol->SetMasterVolume(static_cast<float>(d.volume) / 100.0f, nullptr);
+    if (d.volume == prev) return;
+    // Muting or unmuting should be heard right away: drop the already-queued audio (up to the 1 s
+    // render buffer) and refill it at the new gain.
+    if (d.state == Impl::Playing && d.audio && d.render && ((prev == 0) != (d.volume == 0))) {
+        d.audio->Stop();
+        d.audio->Reset();
+        PumpImpl_();
+        d.audio->Start();
+    }
 }
 
 int MusicPlayer::Volume() const { return impl_ ? impl_->volume : 0; }
@@ -831,7 +842,20 @@ void MusicPlayer::PumpImpl_() {
             UINT32 n = have < freeFrames ? have : freeFrames;
             BYTE* dst = nullptr;
             if (FAILED(d.render->GetBuffer(n, &dst)) || !dst) break;
-            memcpy(dst, d.pending.data() + d.pendingOffset, static_cast<size_t>(n) * d.blockAlign);
+            const size_t copyBytes = static_cast<size_t>(n) * d.blockAlign;
+            if (d.volume >= 100) {
+                memcpy(dst, d.pending.data() + d.pendingOffset, copyBytes);
+            } else if (d.volume <= 0) {
+                memset(dst, 0, copyBytes);
+            } else {
+                // Software gain: scale every 16-bit sample by volume/100 (16-bit PCM is what the
+                // source reader was asked for; the low byte of a scaled sample is rounded in).
+                const short* src = reinterpret_cast<const short*>(d.pending.data() + d.pendingOffset);
+                short* out = reinterpret_cast<short*>(dst);
+                const size_t count = copyBytes / sizeof(short);
+                const int gain = d.volume;
+                for (size_t i = 0; i < count; ++i) out[i] = static_cast<short>((static_cast<int>(src[i]) * gain) / 100);
+            }
             if (FAILED(d.render->ReleaseBuffer(n, 0))) break;
             d.pendingOffset += static_cast<size_t>(n) * d.blockAlign;
             if (d.pendingOffset >= d.pending.size()) { d.pending.clear(); d.pendingOffset = 0; }
