@@ -23077,7 +23077,11 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         h->Release();
     };
     add_script(kSabrPolicyJs);
-    
+    {
+        std::wstring ad = blocker_.enabled() ? kAdblockFlagOn : kAdblockFlagOff;
+        ad += kAdblockJs;
+        add_script(ad);
+    }
     add_script(injected::kPageToolsJs);
     if (!t->is_little) add_script(injected::kCwsButtonJs);
     InstallTabExtensions(t);
