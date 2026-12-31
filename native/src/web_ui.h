@@ -5921,16 +5921,31 @@ function renderMusicController(){
   }
   var vol=g('mpVol');
   if(vol){
-    vol.addEventListener('input',function(){
-      mpVolDrag=true;var v=+vol.value||0;mpRangeFill(vol,v);
+    window.__mpVolApply=function(done){
+      var v=Math.max(0,Math.min(100,+vol.value||0));
+      if(v>0)mpLastVol=v;
+      mpVolDrag=!done;
+      mpRangeFill(vol,v);
       var vl=g('mpVolLbl');if(vl)vl.textContent=v+'%';
-    });
-    vol.addEventListener('change',function(){
-      mpVolDrag=false;var v=Math.max(0,Math.min(100,+vol.value||0));setSetting('bg_music_volume',String(v));
-    });
+      if(!musicState)musicState={};
+      musicState.volume=v;
+      var mt=g('mpMute');if(mt){mt.title=v===0?'Unmute':'Mute';mt.setAttribute('aria-label',mt.title);}
+      setSetting('bg_music_volume',String(v));
+    };
+    vol.addEventListener('input',function(){window.__mpVolApply(false);});
+    vol.addEventListener('change',function(){window.__mpVolApply(true);});
+    vol.addEventListener('pointerup',function(){window.__mpVolApply(true);});
+    vol.addEventListener('touchend',function(){window.__mpVolApply(true);});
+    vol.addEventListener('blur',function(){window.__mpVolApply(true);});
   }
   var mute=g('mpMute');
-  if(mute)mute.onclick=function(){var v=+(musicState&&musicState.volume)||0;setSetting('bg_music_volume',String(v>0?0:(mpLastVol||70)));};
+  if(mute)mute.onclick=function(){
+    var cur=Math.max(0,Math.min(100,+(g('mpVol')&&g('mpVol').value)||0));
+    if(cur>0)mpLastVol=cur;
+    var next=cur>0?0:(mpLastVol>0?mpLastVol:70);
+    var vv=g('mpVol');if(vv)vv.value=String(next);
+    if(window.__mpVolApply)window.__mpVolApply(true);
+  };
   var plUrl=g('mpPlUrl'),plBtn=g('mpPlLoad');
   function loadPl(){
     if(!plUrl)return;var v=plUrl.value.trim();if(!v)return;
