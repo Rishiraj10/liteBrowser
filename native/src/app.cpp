@@ -122,6 +122,8 @@ const int kTimerPeekReveal = 29;               // Peek link preview: show the ca
 const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
 const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
 const int kTimerPeekHist = 33;                 // Peek preview: re-read Back/Forward once the fresh page's history has been reset
+const int kTimerYtNav = 34;                   // YouTube identity reset: navigate after the cookie delete had time to run
+const int kTimerYtClean = 35;                 // YouTube identity reset: keep the flagged __Secure-YNID cleared while a YouTube tab is open
 const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -5574,6 +5576,92 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
   } catch (e) {}
 })();)LBSABR";
 
+// YouTube keeps a flagged visitor identity in the page for the whole watch session, so moving to
+// the next video inside the same page (click on a recommendation/playlist item, Next, autoplay,
+// radio) stalls for several seconds even when the identity cookie has already been cleared.
+// For a watch-to-watch change on YouTube, skip the in-page router and load the target watch URL
+// as a fresh document instead. Blake's identity reset then gives that page a fresh visitor, so
+// every video starts in about two seconds. Modifier clicks (new tab/window) are left alone.
+const wchar_t* kYtFullNavJs = LR"LBNAV((function () {
+  'use strict';
+  try {
+    var host = (location.hostname || '').toLowerCase();
+    if (!/(^|\.)youtube\.com$/.test(host)) return;
+    if (window.top !== window) return;
+    if (window.__lbYtFullNav) return;
+    window.__lbYtFullNav = true;
+    var bootT = Date.now();
+    function vid(u) {
+      try {
+        var x = new URL(u, location.href);
+        if (!/(^|\.)youtube\.com$/.test(x.hostname)) return '';
+        return x.searchParams.get('v') || '';
+      } catch (e) { return ''; }
+    }
+    // Ask the app to open the URL through its YouTube identity reset (delete __Secure-YNID, then
+    // navigate), so the new document cannot race a freshly re-issued flagged cookie.
+    function nav(u) {
+      try {
+        var abs = new URL(u, location.href).href;
+        if (!/^https:\/\/(www\.|m\.|music\.)?youtube\.com\/watch\b/.test(abs)) return false;
+        if (window.chrome && chrome.webview && chrome.webview.postMessage) {
+          chrome.webview.postMessage('lbwatch ' + abs);
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+    function go(u) {
+      try {
+        var abs = new URL(u, location.origin).href;
+        if (!/\/watch\b/.test(abs)) return false;
+        if (!vid(abs) || vid(abs) === vid(location.href)) return false;
+        if (!nav(abs)) location.href = abs;
+        return true;
+      } catch (e) { return false; }
+    }
+    document.addEventListener('click', function (e) {
+      try {
+        if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        if (a.target && a.target !== '' && a.target !== '_self') return;
+        var href = a.href || '';
+        var cur = vid(location.href);
+        var next = vid(href);
+        if (!cur || !next || next === cur) return;
+        if (!/\/watch\b/.test(href)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!nav(href)) location.href = href;
+      } catch (err) {}
+    }, true);
+    var knownVid = vid(location.href);
+    function checkNav(before) {
+      var t0 = Date.now();
+      var iv = setInterval(function () {
+        var now = vid(location.href);
+        if (now && now !== before) { clearInterval(iv); if (!nav(location.href)) location.reload(); return; }
+        if (Date.now() - t0 > 1500) clearInterval(iv);
+      }, 25);
+    }
+    window.addEventListener('yt-navigate-start', function () {
+      try {
+        var before = vid(location.href);
+        if (!before || !knownVid || Date.now() < bootT + 1200) return;
+        checkNav(before);
+      } catch (err) {}
+    }, true);
+    window.addEventListener('yt-navigate-finish', function () {
+      try {
+        if (!knownVid || Date.now() < bootT + 1200) return;
+        var now = vid(location.href);
+        if (now && now !== knownVid) { if (!nav(location.href)) location.reload(); }
+      } catch (err) {}
+    }, true);
+  } catch (e) {}
+})();)LBNAV";
+
 const wchar_t* kAdblockFlagOn = L"window.__lbAdblockEnabled = true;";
 const wchar_t* kAdblockFlagOff = L"window.__lbAdblockEnabled = false;";
 const wchar_t* kAdblockEnableJs = L"window.__lbAdblockSet && window.__lbAdblockSet(true);";
@@ -5636,6 +5724,10 @@ struct Tab {
     std::wstring peek_mod_script_js;   // body currently registered (or being registered) for the Peek modifier; empty = none
     std::wstring peek_mod_applied;     // last Peek modifier pushed to the live document (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
+    // YouTube identity reset: pending Blake-initiated navigation, issued from a short timer
+    // once the __Secure-YNID cookie delete has gone out.
+    bool yt_nav_pending = false;
+    std::wstring yt_nav_url;
 };
 
 struct LittleSavedItem {
@@ -7246,6 +7338,11 @@ public:
     // Browser-wide Chrome identity (UA string + UA client hints) applied by CDP to every controller.
     void ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* done);
     void OnTabIdentityReady(int tab_id, const std::wstring& url);
+    // YouTube anti-adblock holdback: drops the flagged __Secure-YNID cookie before a YouTube load.
+    void ResetYouTubeYnid(ICoreWebView2* wv);
+    void NavigateWithYtReset(Tab* t, const std::wstring& url);
+    void ReissueYtNavs();
+    void CleanYouTubeYnids();
     // Chrome Web Store / native WebView2 browser extensions
     struct ExtInstallJob {
         HWND hwnd = nullptr;
@@ -7676,6 +7773,77 @@ void App::ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtoc
     std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + L".0.0.0 Safari/537.36";
     std::wstring p = L"{\"userAgent\":\"" + ua + L"\"}";
     wv->CallDevToolsProtocolMethod(L"Emulation.setUserAgentOverride", p.c_str(), done);
+}
+
+// True for http(s) pages on youtube.com or any subdomain.
+static bool IsYouTubePageUrl(const std::wstring& url) {
+    std::wstring h = lb::ToLowerAscii(url);
+    if (h.rfind(L"https://", 0) != 0 && h.rfind(L"http://", 0) != 0) return false;
+    size_t s = h.find(L"://") + 3;
+    size_t e = h.find_first_of(L"/?#", s);
+    std::wstring host = h.substr(s, e == std::wstring::npos ? std::wstring::npos : e - s);
+    return host == L"youtube.com" || (host.size() > 12 && host.compare(host.size() - 12, 12, L".youtube.com") == 0);
+}
+
+
+// YouTube ties its anti-adblock holdback to the __Secure-YNID identity cookie: once that
+// identity is flagged, the player gets policy-only replies and stalls 5-10 s or more before the
+// video starts. Dropping the cookie before a YouTube page request makes YouTube issue a fresh,
+// unflagged identity for the visit, so playback starts in about a second. Sign-in, preferences
+// and visitor cookies are left alone.
+void App::ResetYouTubeYnid(ICoreWebView2* wv) {
+    if (!wv) return;
+    static const wchar_t* kDel[] = {
+        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/"})",
+        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/","partitionKey":{"topLevelSite":"https://youtube.com","hasCrossSiteAncestor":false}})",
+        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/","partitionKey":{"topLevelSite":"https://google.com","hasCrossSiteAncestor":true}})",
+    };
+    for (const wchar_t* p : kDel) wv->CallDevToolsProtocolMethod(L"Network.deleteCookies", p, nullptr);
+}
+
+// Navigation started by Blake itself (address bar, new tab, bookmark, restored tab): for a
+// YouTube URL, delete the identity cookie first and navigate a few ms later, once the delete
+// went out. No navigation is ever cancelled, so page loading cannot get stuck.
+void App::NavigateWithYtReset(Tab* t, const std::wstring& url) {
+    if (!t || !t->webview || url.empty()) return;
+    if (IsYouTubePageUrl(url)) {
+        ResetYouTubeYnid(t->webview);
+        t->yt_nav_pending = true;
+        t->yt_nav_url = url;
+        if (hwnd_) { SetTimer(hwnd_, kTimerYtNav, 55, nullptr); return; }
+    }
+    t->webview->Navigate(url.c_str());
+}
+
+// Timer tick: re-issue the Blake-initiated YouTube navigations that waited for the cookie delete.
+void App::ReissueYtNavs() {
+    for (auto& up : tabs_) {
+        Tab* t = up.get();
+        if (!t || !t->yt_nav_pending || !t->webview) continue;
+        t->yt_nav_pending = false;
+        std::wstring u = t->yt_nav_url;
+        if (!u.empty()) {
+            // Delete again right before navigating: the page may have re-issued its identity
+            // cookie during the short wait, and that copy would otherwise ride along.
+            ResetYouTubeYnid(t->webview);
+            t->webview->Navigate(u.c_str());
+        }
+    }
+}
+
+// Timer tick while a YouTube tab is open: YouTube flags its identity cookie during playback and
+// then reuses it for the next video, which is what stalls SPA/next-video loads. Keep deleting it
+// so every player request starts as a fresh, unflagged visit. Only the identity cookie is
+// touched; sign-in, preferences and visitor cookies stay.
+void App::CleanYouTubeYnids() {
+    bool any = false;
+    for (auto& up : tabs_) {
+        Tab* t = up.get();
+        if (!t || !t->webview || !IsYouTubePageUrl(t->url)) continue;
+        ResetYouTubeYnid(t->webview);
+        any = true;
+    }
+    if (!any && hwnd_) KillTimer(hwnd_, kTimerYtClean);
 }
 
 // Fires when the identity override has been installed on a new tab's controller, then starts the
@@ -23218,7 +23386,7 @@ void App::OnTabIdentityReady(int tab_id, const std::wstring& url) {
     if (shutting_down_) return;
     Tab* t = FindTab(tab_id);
     if (!t || !t->webview) return;
-    t->webview->Navigate(url.c_str());
+    NavigateWithYtReset(t, url);
 }
 
 void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
@@ -23355,6 +23523,7 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         h->Release();
     };
     add_script(kSabrPolicyJs);
+    add_script(kYtFullNavJs);
     {
         std::wstring ad = blocker_.enabled() ? kAdblockFlagOn : kAdblockFlagOff;
         ad += kAdblockJs;
@@ -23717,7 +23886,7 @@ void App::NavigateTab(Tab* t, const std::wstring& url) {
         t->pending_url = url;
         return;
     }
-    t->webview->Navigate(url.c_str());
+    NavigateWithYtReset(t, url);
 }
 
 void App::NavigateActive(const std::wstring& raw) {
@@ -24624,6 +24793,11 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
             t->is_settings = !t->is_extensions && IsSettingsUrl(url);
             t->is_newtab = !t->is_settings && !t->is_extensions && IsNewTabUrl(url);
             if (!t->is_newtab && !t->is_settings && !t->is_extensions) t->url = url;
+            // Keep YouTube's flagged identity cookie cleared while browsing other sites, so a
+            // link that opens YouTube starts without it.
+            if (url.rfind(L"http", 0) == 0 && !IsYouTubePageUrl(url)) ResetYouTubeYnid(sender);
+            // YouTube is open: keep its identity cookie cleared while it plays so the next video (SPA / autoplay / radio) does not reuse a flagged identity.
+            if (IsYouTubePageUrl(url) && hwnd_) SetTimer(hwnd_, kTimerYtClean, 150, nullptr);
             FreeString(src);
         } else {
             FreeString(src);
@@ -26146,6 +26320,25 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     Tab* t = FindTab(id);
     if (!t || msg.empty()) return;
+    // --- YouTube watch-to-watch full navigation from kYtFullNavJs: "lbwatch <url>" ---
+    if (StartsWithI(msg, L"lbwatch ")) {
+        std::wstring u = Trim(msg.substr(8));
+        if (u.size() < 30 || u.size() > 2048) return;
+        bool bad = false;
+        for (wchar_t ch : u) { if (ch < 0x20) { bad = true; break; } }
+        if (bad) return;
+        std::wstring low = u;
+        for (auto& ch : low) ch = (wchar_t)towlower(ch);
+        static const wchar_t* kOk[] = {
+            L"https://www.youtube.com/watch", L"https://youtube.com/watch",
+            L"https://m.youtube.com/watch", L"https://music.youtube.com/watch",
+        };
+        bool ok = false;
+        for (const wchar_t* pre : kOk) { if (StartsWithI(low, pre)) { ok = true; break; } }
+        if (!ok) return;
+        NavigateWithYtReset(t, u);
+        return;
+    }
     // --- Key-pressed signal from the injected keyping script (never says which key) ---
     if (msg == L"keyping") { OnKeyPing(); return; }
     // --- Peek link preview (lbi::kPeekJs): "peekopen <url> <x> <y>" ---
@@ -28505,6 +28698,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kTimerYtNav) {
+                KillTimer(hwnd, kTimerYtNav);
+                if (app) app->ReissueYtNavs();
+                return 0;
+            }
+            if (wp == kTimerYtClean) {
+                if (app) app->CleanYouTubeYnids();
+                return 0;
+            }
             if (wp == kTimerPeekHist) {
                 KillTimer(hwnd, kTimerPeekHist);
                 if (app) {
