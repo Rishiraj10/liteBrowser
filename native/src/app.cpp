@@ -4888,10 +4888,11 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   try { document.addEventListener('DOMContentLoaded', ensureStyle, { once: true }); } catch (e) {}
 
   var AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
-  // YouTube holds back video playback (SABR ad hold, 5-30 s) when the player response no
-  // longer carries its ad placement data. So don't strip ad keys from player responses on
-  // YouTube; let the player start the ad and force-skip it in the player instead.
-  var PRUNE_ADS = false;
+  // Strip ad placement keys out of player responses, like uBlock Origin does on YouTube
+  // (json-prune / json-prune-fetch-response). The long startup stall that pruning alone used
+  // to cause is not solved by letting ads through - it is solved below by compressing the
+  // player's 17 s ad-countdown timer (uBO's nano-stb) and by the SABR policy strip.
+  var PRUNE_ADS = true;
   function hasRealAds(o) {
     if (!PRUNE_ADS) return false;
     if (!o || typeof o !== 'object') return false;
@@ -5117,6 +5118,18 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   };
 
   if (!isYT) return;
+
+  // uBO "nano-stb" (adjust-setTimeout): once the ad placement data is gone the player arms a
+  // 17 000 ms fallback countdown while it would have played the ad, and sits on a spinner for
+  // the whole time. Scaling that one timer down to 17 ms makes the player move on at once.
+  try {
+    var origST = window.setTimeout;
+    window.setTimeout = function (fn, delay) {
+      var a = Array.prototype.slice.call(arguments);
+      if (on && a[1] === 17000) a[1] = 17;
+      return origST.apply(this, a);
+    };
+  } catch (e) {}
 
   var origParse = JSON.parse;
   try {
