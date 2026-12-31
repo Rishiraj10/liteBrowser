@@ -4236,7 +4236,6 @@ std::wstring DefaultDownloadsFolderPath() {
 // depend on __uuidof support in the MinGW toolchain).
 const GUID kIIDWebView2Controller2 = {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}};
 const GUID kIIDWebView2Controller3 = {0xf9614724, 0x5d2b, 0x41dc, {0xae, 0xf7, 0x73, 0xd6, 0x2b, 0x51, 0x54, 0x3b}};
-const GUID kIIDWebView2Settings2 = {0xee9a0f68, 0xf46c, 0x4e32, {0xac, 0x23, 0xef, 0x8c, 0xac, 0x22, 0x4d, 0x2a}};
 const GUID kIIDWebView2Settings5 = {0x183e7052, 0x1d03, 0x43a0, {0xab, 0x99, 0x98, 0xe0, 0x43, 0xb6, 0x6b, 0x39}};
 const GUID kIIDWebView2_3 = {0xa0d6df20, 0x3b92, 0x416d, {0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57}};
 const GUID kIIDWebView2_8 = {0xe9632730, 0x6e1e, 0x43ab, {0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94}};
@@ -6882,9 +6881,9 @@ public:
     void OnFpScriptAdded(int tab_id, int gen, LPCWSTR id);
     void RefreshFpScript(Tab* t, const std::wstring& url);
     void RefreshAllFpScripts();
-    // User-Agent protection uses the real WebView2 User-Agent setting (header + JS stay in step).
-    std::wstring real_ua_cache_;  // runtime default User-Agent, captured before any override
-    std::wstring fake_ua_cache_;  // generic Chrome UA built from the default by dropping Edge tokens
+    // Browser-wide Chrome identity (UA string + UA client hints) applied by CDP to every controller.
+    void ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* done);
+    void OnTabIdentityReady(int tab_id, const std::wstring& url);
     // Chrome Web Store / native WebView2 browser extensions
     struct ExtInstallJob {
         HWND hwnd = nullptr;
@@ -7295,12 +7294,55 @@ struct EnvCb : ComBase<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandle
         return S_OK;
     }
 };
+// Browser-wide Chrome identity. WebView2 advertises Edge through User-Agent Client Hints (the
+// Sec-CH-UA* request headers and navigator.userAgentData) even when the UA string is switched to
+// Chrome, and sends the high-entropy hints to every site by default. YouTube reacts to that
+// identity by answering the first video playback request with a tiny "wait/redirect" reply and
+// stalling playback for ~10-20 s before retrying; without UA client hints the same video starts
+// in about a second. Overriding only userAgent via CDP (deliberately no userAgentMetadata) makes
+// Chromium stop sending UA client hints on this target altogether and keeps the plain Chrome UA
+// string. Applied to every controller as soon as it is created; tabs wait for this before their
+// first navigation.
+void App::ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* done) {
+    if (!wv) return;
+    std::wstring major;
+    for (wchar_t ch : wv2_version_) {
+        if (ch >= L'0' && ch <= L'9') major += ch;
+        else break;
+    }
+    if (major.empty()) major = L"134";
+    std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + L".0.0.0 Safari/537.36";
+    std::wstring p = L"{\"userAgent\":\"" + ua + L"\"}";
+    wv->CallDevToolsProtocolMethod(L"Emulation.setUserAgentOverride", p.c_str(), done);
+}
+
+// Fires when the identity override has been installed on a new tab's controller, then starts the
+// tab's first navigation so even the very first document request goes out under the Chrome identity.
+struct IdentityReadyCb : ComBase<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
+    App* app;
+    int id;
+    std::wstring url;
+    IdentityReadyCb(App* a, int i, const std::wstring& u) : app(a), id(i), url(u) {}
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT, LPCWSTR) override {
+        if (app) app->OnTabIdentityReady(id, url);
+        return S_OK;
+    }
+};
+
 struct ControllerCb : ComBase<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
     App* app;
     int id;
     ControllerCb(App* a, int i) : app(a), id(i) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* c) override {
         if (!app) return S_OK;
+        if (id <= 0 && SUCCEEDED(hr) && c) {
+            // Shell / popup webviews (tabs apply the identity themselves before navigating).
+            ICoreWebView2* wv = nullptr;
+            if (SUCCEEDED(c->get_CoreWebView2(&wv)) && wv) {
+                app->ApplyChromeIdentity(wv, nullptr);
+                wv->Release();
+            }
+        }
         if (id == 0) app->OnUiController(hr, c);
         else if (id == -1) app->OnMenuController(hr, c);
         else if (id == -2) app->OnSubmenuController(hr, c);
@@ -19616,7 +19658,6 @@ void App::OnFpScriptAdded(int tab_id, int gen, LPCWSTR id) {
 void App::RefreshFpScript(Tab* t, const std::wstring& url) {
     if (!t || !t->webview) return;
     std::wstring js;
-    bool want_fake_ua = false;
     // Privacy signals (Network and security): GPC / DNT exposed to page scripts at document start,
     // independent of fingerprinting protection.
     if (settings_.gpc || settings_.dnt) {
@@ -19636,46 +19677,12 @@ void App::RefreshFpScript(Tab* t, const std::wstring& url) {
                 js += std::wstring(L",fp_screen:") + (ShieldsExtractJsonBool(rw, L"fp_screen", true) ? L"true" : L"false");
                 js += std::wstring(L",fp_user_agent:") + (ShieldsExtractJsonBool(rw, L"fp_user_agent", true) ? L"true" : L"false");
                 js += L"};if(window.__lbFpApply)window.__lbFpApply(f);})();}catch(e){}";
-                want_fake_ua = ShieldsExtractJsonBool(rw, L"fp_user_agent", true);
             }
         }
     }
-    // User-Agent protection switches WebView2's real User-Agent setting rather than only
-    // overriding navigator.userAgent in JavaScript: the request header and navigator.userAgent
-    // then always carry the same string. A JS-only spoof left the header saying "Edg/..." while
-    // the page saw a Chrome UA, and Cloudflare Turnstile treated that as a bot (endless loop).
-    {
-        ICoreWebView2Settings* st = nullptr;
-        if (SUCCEEDED(t->webview->get_Settings(&st)) && st) {
-            ICoreWebView2Settings2* st2 = nullptr;
-            if (SUCCEEDED(st->QueryInterface(kIIDWebView2Settings2, reinterpret_cast<void**>(&st2))) && st2) {
-                if (fake_ua_cache_.empty()) {
-                    LPWSTR cur = nullptr;
-                    if (SUCCEEDED(st2->get_UserAgent(&cur)) && cur) {
-                        real_ua_cache_ = cur;
-                        FreeString(cur);
-                        std::wstring fake = real_ua_cache_;
-                        for (const wchar_t* tok : {L" Edg/", L" EdgA/"}) {
-                            size_t p = fake.find(tok);
-                            if (p != std::wstring::npos) fake.erase(p);
-                        }
-                        if (!fake.empty() && fake != real_ua_cache_) fake_ua_cache_ = fake;
-                    }
-                }
-                if (!fake_ua_cache_.empty()) {
-                    LPWSTR cur = nullptr;
-                    bool same = false;
-                    if (SUCCEEDED(st2->get_UserAgent(&cur)) && cur) {
-                        same = want_fake_ua ? (fake_ua_cache_ == cur) : (real_ua_cache_ == cur);
-                        FreeString(cur);
-                    }
-                    if (!same) st2->put_UserAgent(want_fake_ua ? fake_ua_cache_.c_str() : L"");
-                }
-                st2->Release();
-            }
-            st->Release();
-        }
-    }
+    // The User-Agent itself (request header, navigator.userAgent and the UA client hints) is set
+    // browser-wide by ApplyChromeIdentity() through CDP, so the per-site "fp_user_agent" toggle only
+    // adds the JavaScript-level platform/vendor/oscpu adjustments above and never touches the UA.
     if (js == t->fp_script_js) return;
     t->fp_script_js = js;
     int gen = ++t->fp_gen;
@@ -22845,6 +22852,13 @@ void App::OnUiController(HRESULT hr, ICoreWebView2Controller* c) {
     SyncEnginePerms(); // older builds let the engine remember answers: reset them so Blake always asks
 }
 
+void App::OnTabIdentityReady(int tab_id, const std::wstring& url) {
+    if (shutting_down_) return;
+    Tab* t = FindTab(tab_id);
+    if (!t || !t->webview) return;
+    t->webview->Navigate(url.c_str());
+}
+
 void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     Tab* t = FindTab(id);
     if (shutting_down_ || FAILED(hr) || !c || !t) {
@@ -23011,7 +23025,11 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
     }
     std::wstring target = t->pending_url.empty() ? CurrentNewTabUrl() : t->pending_url;
     t->pending_url.clear();
-    wv->Navigate(target.c_str());
+    {
+        auto* ready = new IdentityReadyCb(this, id, target);
+        ApplyChromeIdentity(wv, ready);
+        ready->Release();
+    }
     if (t->is_little) {
         if (t->controller) t->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         ScheduleState();

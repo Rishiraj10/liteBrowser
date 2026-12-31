@@ -53,4 +53,5 @@ template <> inline const GUID& wv_iid<ICoreWebView2CustomItemSelectedEventHandle
 template <> inline const GUID& wv_iid<ICoreWebView2ContextMenuItem>() { static const GUID g = { 0x7aed49e3, 0xa93f, 0x497a, { 0x81, 0x1c, 0x74, 0x9c, 0x6b, 0x6b, 0x6c, 0x65 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2ContextMenuItemCollection>() { static const GUID g = { 0xf562a2f5, 0xc415, 0x45cf, { 0xb9, 0x09, 0xd4, 0xb7, 0xc1, 0xe2, 0x76, 0xd3 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2ContextMenuRequestedEventArgs>() { static const GUID g = { 0xa1d309ee, 0xc03f, 0x11eb, { 0x85, 0x29, 0x02, 0x42, 0xac, 0x13, 0x00, 0x03 } }; return g; }
+template <> inline const GUID& wv_iid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>() { static const GUID g = { 0x5c4889f0, 0x5ef6, 0x4c5a, { 0x95, 0x2c, 0xd8, 0xf1, 0xb9, 0x2d, 0x05, 0x74 } }; return g; }
 template <> inline const GUID& wv_iid<ICoreWebView2ContextMenuTarget>() { static const GUID g = { 0xb8611d99, 0xeed6, 0x4f3f, { 0x90, 0x2c, 0xa1, 0x98, 0x50, 0x2a, 0xd4, 0x72 } }; return g; }
