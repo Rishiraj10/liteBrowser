@@ -24,6 +24,7 @@ namespace ytmusic {
 namespace {
 
 const wchar_t* const kVrUserAgent = L"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; GB) gzip";
+const wchar_t* const kIosUserAgent = L"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const wchar_t* const kBrowserUserAgent = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const int kMaxPages = 30;
 const int kMaxTracks = 500;
@@ -557,66 +558,103 @@ bool ResolveAudio(const std::wstring& videoId, std::wstring* url, int* durationS
     if (error) error->clear();
     if (!url || videoId.empty()) { if (error) *error = L"Missing video id."; return false; }
 
-    std::wstring ua = kVrUserAgent;
-    std::wstring body = L"{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\","
-                        L"\"androidVersion\":\"12\",\"osName\":\"Android\",\"osVersion\":\"12\","
-                        L"\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"hl\":\"en\",\"gl\":\"US\","
-                        L"\"userAgent\":\"" + JsonEscapeW(ua) + L"\"}},"
-                        L"\"videoId\":\"" + JsonEscapeW(videoId) + L"\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
-    HttpResponse resp;
-    if (!HttpPostJson(L"https://www.youtube.com/youtubei/v1/player?prettyPrint=false", lb::WideToUtf8(body), kVrUserAgent, &resp)) {
-        if (error) *error = resp.error.empty() ? L"Could not reach YouTube." : resp.error;
-        return false;
-    }
-    if (resp.status != 200) {
-        if (error) *error = L"YouTube returned HTTP " + std::to_wstring(resp.status) + L" for this track.";
-        return false;
-    }
-    JVal root;
-    // Keep the decoded text alive: JParser holds a reference to it while parsing.
-    const std::wstring respText = lb::Utf8ToWide(resp.body);
-    JParser parser(respText);
-    if (!parser.Parse(&root)) { if (error) *error = L"YouTube sent a response Blake could not read."; return false; }
-
-    if (const JVal* ps = root.get(L"playabilityStatus")) {
-        const JVal* st = ps->get(L"status");
-        if (st && st->type == JVal::Str && st->str != L"OK") {
-            const JVal* reason = ps->get(L"reason");
-            if (error) *error = (reason && reason->type == JVal::Str && !reason->str.empty()) ? reason->str : (L"This track is not playable (" + st->str + L").");
-            return false;
+    // Player clients tried in order. The iOS client answers without a bot check for normal tracks
+    // and returns direct audio URLs; Android and Android VR are fallbacks for anything else.
+    struct PlayerClient { const wchar_t* name; const wchar_t* version; const wchar_t* extra; const wchar_t* ua; };
+    static const PlayerClient kClients[] = {
+        { L"IOS", L"20.10.4",
+          L"\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",",
+          kIosUserAgent },
+        { L"ANDROID", L"20.10.38",
+          L"\"androidVersion\":\"14\",\"osName\":\"Android\",\"osVersion\":\"14\",",
+          L"com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip" },
+        { L"ANDROID_VR", L"1.60.19",
+          L"\"androidVersion\":\"12\",\"osName\":\"Android\",\"osVersion\":\"12\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",",
+          kVrUserAgent },
+    };
+    std::wstring firstError;
+    for (const PlayerClient& cl : kClients) {
+        std::wstring body = L"{\"context\":{\"client\":{\"clientName\":\"" + std::wstring(cl.name) + L"\",\"clientVersion\":\"" + cl.version + L"\","
+                            + cl.extra + L"\"hl\":\"en\",\"gl\":\"US\",\"userAgent\":\"" + JsonEscapeW(cl.ua) + L"\"}},"
+                            L"\"videoId\":\"" + JsonEscapeW(videoId) + L"\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+        HttpResponse resp;
+        if (!HttpPostJson(L"https://www.youtube.com/youtubei/v1/player?prettyPrint=false", lb::WideToUtf8(body), cl.ua, &resp)) {
+            if (firstError.empty()) firstError = resp.error.empty() ? L"Could not reach YouTube." : resp.error;
+            continue;
         }
-    }
-    if (durationSec) {
-        if (const JVal* vd = root.get(L"videoDetails")) {
-            if (const JVal* len = vd->get(L"lengthSeconds")) {
-                if (len->type == JVal::Str) *durationSec = _wtoi(len->str.c_str());
-                else if (len->type == JVal::Num) *durationSec = static_cast<int>(len->num);
+        if (resp.status != 200) {
+            if (firstError.empty()) firstError = L"YouTube returned HTTP " + std::to_wstring(resp.status) + L" for this track.";
+            continue;
+        }
+        JVal root;
+        // Keep the decoded text alive: JParser reads from it while parsing.
+        const std::wstring respText = lb::Utf8ToWide(resp.body);
+        JParser parser(respText);
+        if (!parser.Parse(&root)) { if (firstError.empty()) firstError = L"YouTube sent a response Blake could not read."; continue; }
+
+        if (const JVal* ps = root.get(L"playabilityStatus")) {
+            const JVal* st = ps->get(L"status");
+            if (st && st->type == JVal::Str && st->str != L"OK") {
+                if (firstError.empty()) {
+                    const JVal* reason = ps->get(L"reason");
+                    firstError = (reason && reason->type == JVal::Str && !reason->str.empty()) ? reason->str : (L"This track is not playable (" + st->str + L").");
+                }
+                continue;
             }
         }
-    }
-    const JVal* sd = root.get(L"streamingData");
-    if (!sd) { if (error) *error = L"YouTube offered no audio stream for this track."; return false; }
-    const JVal* af = sd->get(L"adaptiveFormats");
-    std::wstring best;
-    int bestRank = 0;
-    if (af && af->type == JVal::Arr) {
-        for (const auto& f : af->arr) {
-            const JVal* mime = f.get(L"mimeType");
-            if (!mime || mime->type != JVal::Str || mime->str.compare(0, 5, L"audio") != 0) continue;
-            const JVal* u = f.get(L"url");
-            if (!u || u->type != JVal::Str || u->str.empty()) continue;
-            const JVal* itagV = f.get(L"itag");
-            const int itag = itagV ? static_cast<int>(itagV->num) : 0;
-            int rank = 1;
-            if (itag == 139) rank = 3;
-            if (itag == 140) rank = 4;
-            if (rank == 1 && mime->str.find(L"mp4") != std::wstring::npos) rank = 2;
-            if (rank > bestRank) { bestRank = rank; best = u->str; if (rank == 4) break; }
+        const JVal* sd = root.get(L"streamingData");
+        if (!sd) { if (firstError.empty()) firstError = L"YouTube offered no audio stream for this track."; continue; }
+        const JVal* af = sd->get(L"adaptiveFormats");
+        std::wstring best;
+        int bestRank = 0;
+        if (af && af->type == JVal::Arr) {
+            for (const auto& f : af->arr) {
+                const JVal* mime = f.get(L"mimeType");
+                if (!mime || mime->type != JVal::Str || mime->str.compare(0, 5, L"audio") != 0) continue;
+                const JVal* u = f.get(L"url");
+                if (!u || u->type != JVal::Str || u->str.empty()) continue;
+                const JVal* itagV = f.get(L"itag");
+                const int itag = itagV ? static_cast<int>(itagV->num) : 0;
+                int rank = 1;
+                if (itag == 139) rank = 3;
+                if (itag == 140) rank = 4;
+                if (rank == 1 && mime->str.find(L"mp4") != std::wstring::npos) rank = 2;
+                if (rank > bestRank) { bestRank = rank; best = u->str; if (rank == 4) break; }
+            }
         }
+        if (best.empty()) { if (firstError.empty()) firstError = L"YouTube offered no playable audio stream for this track."; continue; }
+        *url = best;
+        if (durationSec) {
+            if (const JVal* vd = root.get(L"videoDetails")) {
+                if (const JVal* len = vd->get(L"lengthSeconds")) {
+                    if (len->type == JVal::Str) *durationSec = _wtoi(len->str.c_str());
+                    else if (len->type == JVal::Num) *durationSec = static_cast<int>(len->num);
+                }
+            }
+        }
+        return true;
     }
-    if (best.empty()) { if (error) *error = L"YouTube offered no playable audio stream for this track."; return false; }
-    *url = best;
-    return true;
+    if (error) *error = firstError.empty() ? L"YouTube offered no playable audio stream for this track." : firstError;
+    return false;
+}
+
+// Googlevideo refuses byte-range headers on app-client URLs (HTTP 403 for anything past the
+// first 1 MB), but it honours its own unsigned "range=start-end" query parameter and returns
+// exactly that slice. These helpers build such URLs and read the total size from "clen".
+std::wstring RangeSliceUrl(const std::wstring& url, unsigned long long a, unsigned long long b) {
+    std::wstring base = url;
+    const size_t p = base.find(L"&range=");
+    if (p != std::wstring::npos) {
+        const size_t q = base.find(L'&', p + 7);
+        base.erase(p, q == std::wstring::npos ? std::wstring::npos : q - p);
+    }
+    return base + L"&range=" + std::to_wstring(a) + L"-" + std::to_wstring(b);
+}
+
+unsigned long long ClenFromAudioUrl(const std::wstring& url) {
+    const size_t p = url.find(L"&clen=");
+    if (p == std::wstring::npos) return 0;
+    return _wcstoui64(url.c_str() + p + 6, nullptr, 10);
 }
 
 bool DownloadAudio(const std::wstring& url, const std::wstring& destPath, std::wstring* error, const std::atomic<bool>* cancel) {
@@ -624,57 +662,83 @@ bool DownloadAudio(const std::wstring& url, const std::wstring& destPath, std::w
     if (url.empty() || destPath.empty()) { if (error) *error = L"Nothing to download."; return false; }
     const std::wstring partPath = destPath + L".part";
     DeleteFileW(partPath.c_str());
-    HINTERNET sess = OpenSession(kVrUserAgent);
+    HINTERNET sess = OpenSession(kIosUserAgent);
     if (!sess) { if (error) *error = L"Could not initialize WinHTTP"; return false; }
-    HINTERNET req = OpenRequestForUrl(sess, url, L"GET");
-    if (!req) { WinHttpCloseHandle(sess); if (error) *error = L"Invalid audio stream URL"; return false; }
-    BOOL ok = WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr);
-    if (!ok) {
-        const DWORD e = GetLastError();
-        WinHttpCloseHandle(req);
-        WinHttpCloseHandle(sess);
-        if (error) *error = L"Audio download failed (error " + std::to_wstring(e) + L")";
-        return false;
-    }
-    DWORD status = 0, slen = sizeof(status);
-    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
-    if (status != 200 && status != 206) {
-        WinHttpCloseHandle(req);
-        WinHttpCloseHandle(sess);
-        if (error) *error = L"Audio download was refused (HTTP " + std::to_wstring(status) + L")";
-        return false;
-    }
     HANDLE hf = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
-        WinHttpCloseHandle(req);
         WinHttpCloseHandle(sess);
         if (error) *error = L"Could not create the music cache file";
         return false;
     }
+    // Fetch the track in slices chosen through the URL "range" parameter (no Range header).
+    const unsigned long long kChunk = 8ull * 1024ull * 1024ull;
     const size_t kMaxBytes = 64u * 1024u * 1024u;
-    size_t total = 0;
-    std::vector<char> buf(65536);
+    unsigned long long totalSize = ClenFromAudioUrl(url);
+    unsigned long long have = 0;
     bool writeOk = true;
     bool cancelled = false;
-    for (;;) {
+    std::wstring failMsg;
+    std::vector<char> buf(65536);
+    if (totalSize == 0) {
+        // No "clen" in the URL: ask for one byte and read the total from Content-Range.
+        HINTERNET probe = OpenRequestForUrl(sess, RangeSliceUrl(url, 0, 0), L"GET");
+        if (probe && WinHttpSendRequest(probe, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(probe, nullptr)) {
+            wchar_t cr[128] = {0};
+            DWORD crlen = sizeof(cr);
+            if (WinHttpQueryHeaders(probe, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, cr, &crlen, WINHTTP_NO_HEADER_INDEX) && crlen) {
+                const std::wstring s(cr, wcsnlen(cr, 127));
+                const size_t slash = s.rfind(L'/');
+                if (slash != std::wstring::npos) totalSize = _wcstoui64(s.c_str() + slash + 1, nullptr, 10);
+            }
+        }
+        if (probe) WinHttpCloseHandle(probe);
+        if (totalSize == 0) { writeOk = false; failMsg = L"Audio download did not finish"; }
+    }
+    while (writeOk && have < totalSize) {
         if (cancel && cancel->load()) { cancelled = true; writeOk = false; break; }
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req, &avail)) { writeOk = false; break; }
-        if (avail == 0) break;
-        const DWORD want = avail > buf.size() ? static_cast<DWORD>(buf.size()) : avail;
-        DWORD got = 0;
-        if (!WinHttpReadData(req, buf.data(), want, &got) || got == 0) { writeOk = false; break; }
-        if (total + got > kMaxBytes) { writeOk = false; break; }
-        DWORD wrote = 0;
-        if (!WriteFile(hf, buf.data(), got, &wrote, nullptr) || wrote != got) { writeOk = false; break; }
-        total += got;
+        const unsigned long long end = (have + kChunk - 1 < totalSize - 1) ? have + kChunk - 1 : totalSize - 1;
+        HINTERNET req = OpenRequestForUrl(sess, RangeSliceUrl(url, have, end), L"GET");
+        if (!req) { writeOk = false; failMsg = L"Invalid audio stream URL"; break; }
+        BOOL ok = WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr);
+        if (!ok) {
+            const DWORD e = GetLastError();
+            WinHttpCloseHandle(req);
+            writeOk = false;
+            failMsg = L"Audio download failed (error " + std::to_wstring(e) + L")";
+            break;
+        }
+        DWORD status = 0, slen = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+        if (status != 200 && status != 206) {
+            WinHttpCloseHandle(req);
+            writeOk = false;
+            failMsg = L"Audio download was refused (HTTP " + std::to_wstring(status) + L")";
+            break;
+        }
+        unsigned long long gotChunk = 0;
+        for (;;) {
+            if (cancel && cancel->load()) { cancelled = true; writeOk = false; break; }
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(req, &avail)) { writeOk = false; failMsg = L"Audio download did not finish"; break; }
+            if (avail == 0) break;
+            const DWORD want = avail > buf.size() ? static_cast<DWORD>(buf.size()) : avail;
+            DWORD got = 0;
+            if (!WinHttpReadData(req, buf.data(), want, &got) || got == 0) { writeOk = false; failMsg = L"Audio download did not finish"; break; }
+            if (have + got > kMaxBytes) { writeOk = false; failMsg = L"The track is too large to cache"; break; }
+            DWORD wrote = 0;
+            if (!WriteFile(hf, buf.data(), got, &wrote, nullptr) || wrote != got) { writeOk = false; failMsg = L"Could not save the music cache file"; break; }
+            have += got;
+            gotChunk += got;
+        }
+        WinHttpCloseHandle(req);
+        if (!writeOk) break;
+        if (gotChunk == 0) { writeOk = false; failMsg = L"Audio download did not finish"; break; }
     }
     CloseHandle(hf);
-    WinHttpCloseHandle(req);
     WinHttpCloseHandle(sess);
-    if (!writeOk || total < 4096) {
+    if (!writeOk || have < 4096) {
         DeleteFileW(partPath.c_str());
-        if (error) *error = cancelled ? L"Download cancelled" : L"Audio download did not finish";
+        if (error) *error = cancelled ? L"Download cancelled" : (failMsg.empty() ? L"Audio download did not finish" : failMsg);
         return false;
     }
     if (!MoveFileExW(partPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {

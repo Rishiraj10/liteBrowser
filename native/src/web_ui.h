@@ -3281,7 +3281,7 @@ select.sel:focus,.inp:focus{border-color:color-mix(in srgb,var(--accent) 70%,tra
 
         <div class="sec-h">YouTube Music playlist</div>
         <div class="card">
-          <div class="srow"><div class="lbl"><div class="t">Playlist link</div><div class="d">Paste a playlist link from music.youtube.com (or youtube.com). Its tracks are added to your queue after any local files, and their audio is saved in this profile on this PC. Nothing is uploaded or synced.</div></div></div>
+          <div class="srow"><div class="lbl"><div class="t">Playlist link</div><div class="d">Paste a playlist link from music.youtube.com (or youtube.com). Its tracks are listed in the Queue above after any local files: click any song there to play it. Audio is saved in this profile on this PC. Nothing is uploaded or synced.</div></div></div>
           <div class="mp-plrow"><input class="inp" id="mpPlUrl" type="text" placeholder="https://music.youtube.com/playlist?list=..." spellcheck="false" autocomplete="off"><button class="btn primary" id="mpPlLoad" type="button">Load playlist</button></div>
           <div class="mp-plmsg" id="mpPlMsg">No playlist loaded yet.</div>
         </div>

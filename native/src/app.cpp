@@ -20384,13 +20384,17 @@ void App::OnMusicTrackFailed_(const std::wstring& message) {
     music_.Stop();
     music_paused_by_watcher_ = false;
     ++music_fail_streak_;
-    std::vector<MusicTrackView> q = MusicQueue();
-    if (music_fail_streak_ < (int)q.size()) {
-        AdvanceMusic_(false);   // skip a broken track; the streak stops the skip after one full queue
+    // Skip a broken track, but stop after a few failures in a row instead of racing through the
+    // whole queue (e.g. when YouTube is temporarily refusing to send audio for this connection).
+    if (music_fail_streak_ < 3) {
+        AdvanceMusic_(false);
         return;
     }
     music_fail_streak_ = 0;
     music_user_paused_ = false;
+    if (message.find(L"refused") != std::wstring::npos || message.find(L"HTTP 403") != std::wstring::npos) {
+        music_error_ = L"YouTube is not sending this track's audio right now. Wait a minute or two, then press Play again.";
+    }
     PushMusicState(true);
 }
 
