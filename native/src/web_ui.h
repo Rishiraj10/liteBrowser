@@ -5849,7 +5849,9 @@ function renderMusicController(){
   if(!mpVolDrag){vol.value=String(v);mpRangeFill(vol,v);vl.textContent=v+'%';}
   var mute=g('mpMute');mute.title=v===0?'Unmute':'Mute';mute.setAttribute('aria-label',mute.title);
   var qEl=g('mpQueue');
-  if(qEl){
+  var qSig=st+'|'+idx+'|'+tracks.map(function(tr){return [tr.title||tr.name||'',tr.name||'',tr.videoId||'',tr.online?1:0,tr.durationSec||0].join('~');}).join('|');
+  if(qEl&&qEl.dataset.sig!==qSig){
+    qEl.dataset.sig=qSig;
     qEl.textContent='';
     g('mqCount').textContent=tracks.length+(tracks.length===1?' track':' tracks');
     if(!tracks.length){var em=document.createElement('div');em.className='mus-empty';em.style.padding='4px 8px 6px';em.textContent='No tracks yet. Add local music files to get started.';qEl.appendChild(em);}
