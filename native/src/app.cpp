@@ -4923,9 +4923,14 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     } catch (e) {}
     return false;
   }
+  // NOTE: never strip auxiliaryUi.messageRenderers.enforcementMessageViewModel /
+  // bkaEnforcementMessageViewModel from player responses. YouTube stamps the player response
+  // and verifies those paths client-side (Vn0 / Km7); removing them makes the player show
+  // error 282054944 and skip through the playlist. The enforcement popup's pause is blocked
+  // separately below by guarding early pause() calls on the video element.
   function prune(o, depth) {
-    if (!PRUNE_ADS) return;
-    if (!o || typeof o !== 'object') return;
+    if (!PRUNE_ADS) return false;
+    if (!o || typeof o !== 'object') return false;
     try {
       for (var i = 0; i < AD_KEYS.length; i++) {
         var k = AD_KEYS[i];
@@ -4938,6 +4943,46 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         if (o.playerResponse) prune(o.playerResponse, (depth || 0) + 1);
         if (o.response && o.response.playerResponse) prune(o.response.playerResponse, (depth || 0) + 1);
       }
+    } catch (e) {}
+  }
+
+  // YouTube's anti-adblock popup handler (pendingEnforcementPromo -> cPN) opens a LOCKED_MODAL
+  // and then calls playerManager.pause() ~4-5 s after load, before any video data has arrived
+  // (currentTime 0, readyState 0). The popup itself is hidden by the CSS above (and removed by
+  // sweep()), but that pause left the player at 0:00 forever even after 27 s of buffer arrived.
+  // Ignore page-initiated pauses of a video that has never started playing unless the user has
+  // interacted in the last 1.5 s (player controls, click-to-play, space/k keys still pause).
+  if (isYTMain) {
+    try {
+      var lbLastInput = 0;
+      ['pointerdown', 'mousedown', 'touchstart', 'keydown'].forEach(function (n) {
+        window.addEventListener(n, function () { lbLastInput = Date.now(); }, true);
+      });
+      document.addEventListener('playing', function (e) {
+        try { var t = e.target; if (t && t.tagName === 'VIDEO') t.__lbPlayed = true; } catch (x) {}
+      }, true);
+      var lbReset = function (e) {
+        try { var t = e.target; if (t && t.tagName === 'VIDEO') t.__lbPlayed = false; } catch (x) {}
+      };
+      document.addEventListener('emptied', lbReset, true);
+      document.addEventListener('loadstart', lbReset, true);
+      var lbOrigPause = HTMLMediaElement.prototype.pause;
+      HTMLMediaElement.prototype.pause = function () {
+        try {
+          if (on && this && this.tagName === 'VIDEO' && !document.hidden) {
+            var lp = location.pathname || '';
+            if (lp.indexOf('/watch') === 0 || lp.indexOf('/embed') === 0 || lp.indexOf('/shorts') === 0 || host === 'youtube.com' || host === 'www.youtube.com') {
+              if (!this.__lbPlayed && this.currentTime < 0.25 && !this.ended && (Date.now() - lbLastInput) > 1500) {
+                var pl = q('#movie_player');
+                var adNow = false;
+                try { adNow = !!pl && (pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting')); } catch (x) {}
+                if (!adNow) return;
+              }
+            }
+          }
+        } catch (x) {}
+        return lbOrigPause.apply(this, arguments);
+      };
     } catch (e) {}
   }
 
@@ -5285,6 +5330,49 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
       r.set(a, 0); r.set(b, a.length);
       return r;
     }
+    // NEXT_REQUEST_POLICY (UMP type 35) carries a pacing/hold delay in protobuf field 4
+    // (milliseconds). YouTube sends 2 s for normal pacing but 4-20 s when it holds back
+    // playback (ad hold, suspected ad blocker, reload loops), which leaves the player on a
+    // spinner. Shorten any delay over 2.5 s to 100 ms so the player asks for media at once.
+    function shrink35(bytes) {
+      var t = rv(bytes, 0); if (!t || t[0] !== 35) return bytes;
+      var sz = rv(bytes, t[1]); if (!sz) return bytes;
+      var p = sz[1], pend = p + sz[0];
+      if (pend > bytes.length) return bytes;
+      var res = [], i = p, changed = false;
+      while (i < pend) {
+        var key = rv(bytes, i); if (!key) return bytes;
+        var field = Math.floor(key[0] / 8), wire = key[0] & 7, endf;
+        if (wire === 0) {
+          var v = rv(bytes, key[1]); if (!v) return bytes;
+          endf = v[1];
+          if (field === 4 && v[0] > 2500) {
+            res.push(bytes.subarray(i, key[1]));
+            res.push(0x64); // 100 ms
+            changed = true;
+            i = endf;
+            continue;
+          }
+        } else if (wire === 2) {
+          var l = rv(bytes, key[1]); if (!l) return bytes;
+          endf = l[1] + l[0]; if (endf > pend) return bytes;
+        } else if (wire === 5) { endf = key[1] + 4; }
+        else if (wire === 1) { endf = key[1] + 8; }
+        else return bytes;
+        if (endf > pend) return bytes;
+        res.push(bytes.subarray(i, endf));
+        i = endf;
+      }
+      if (!changed) return bytes;
+      var plen = 0, k;
+      for (k = 0; k < res.length; k++) plen += res[k].length;
+      var hdr = [0x23], n = plen;
+      do { var b = n & 0x7f; n >>= 7; if (n) b |= 0x80; hdr.push(b); } while (n);
+      var outb = new Uint8Array(hdr.length + plen), o = 0;
+      for (k = 0; k < hdr.length; k++) outb[o++] = hdr[k];
+      for (k = 0; k < res.length; k++) { outb.set(res[k], o); o += res[k].length; }
+      return outb;
+    }
     window.fetch = function (input, init) {
       var url = '';
       try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
@@ -5296,6 +5384,7 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
           if (ct.indexOf('vnd.yt-ump') === -1 || resp.headers.get('content-encoding') || !resp.body) return resp;
           var reader = resp.body.getReader();
           var pending = new Uint8Array(0);
+          var seen57 = false;
           var ts = new TransformStream({
             transform: function (chunk, ctrl) {
               var data = concat(pending, chunk);
@@ -5311,9 +5400,16 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
               }
               pending = data.slice(pos);
               if (!parts.length) return;
+              if (has57) seen57 = true;
               var keep = [];
               for (var i = 0; i < parts.length; i++) {
-                if (has57 && parts[i][2] === 35) continue;
+                if (parts[i][2] === 35) {
+                  if (has57 || seen57) continue;
+                  var shr = shrink35(data.subarray(parts[i][0], parts[i][1]));
+                  keep.push(shr);
+                  total += shr.length;
+                  continue;
+                }
                 keep.push(data.subarray(parts[i][0], parts[i][1]));
                 total += parts[i][1] - parts[i][0];
               }
@@ -24895,6 +24991,41 @@ void App::BlockRequest(ICoreWebView2WebResourceRequestedEventArgs* args) {
     }
 }
 
+// Answer a blocked subresource with a quiet, empty 200 instead of a failed redirect.
+// Used on YouTube: when ad scripts/XHR/images fail at the network layer the player's ad
+// module keeps waiting/retrying before content starts (the spinner-and-slow-start the
+// user sees). An empty script / 1x1 pixel / {} JSON lets the ad code finish at once.
+static void ServeEmptyOk(ICoreWebView2Environment* env, ICoreWebView2WebResourceRequestedEventArgs* args, COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx) {
+    if (!env || !args) return;
+    static const unsigned char kGif[] = {
+        0x47,0x49,0x46,0x38,0x39,0x61,0x01,0x00,0x01,0x00,0x80,0x00,0x00,0xff,0xff,0xff,0x00,0x00,0x00,
+        0x21,0xf9,0x04,0x01,0x00,0x00,0x00,0x00,0x2c,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,
+        0x02,0x02,0x44,0x01,0x00,0x3b };
+    const unsigned char* body = nullptr;
+    DWORD len = 0;
+    const wchar_t* ct = L"text/plain";
+    if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT) {
+        ct = L"application/javascript";
+    } else if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) {
+        ct = L"image/gif"; body = kGif; len = (DWORD)sizeof(kGif);
+    } else if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING) {
+        ct = L"application/json"; body = reinterpret_cast<const unsigned char*>("{}"); len = 2;
+    }
+    IStream* stm = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stm)) || !stm) return;
+    if (body && len) { ULONG wr = 0; stm->Write(body, len, &wr); }
+    LARGE_INTEGER zero{};
+    stm->Seek(zero, STREAM_SEEK_SET, nullptr);
+    std::wstring hdr = std::wstring(L"Content-Type: ") + ct +
+        L"\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://www.youtube.com\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: *\r\nContent-Length: " + std::to_wstring(len) + L"\r\n";
+    ICoreWebView2WebResourceResponse* resp = nullptr;
+    if (SUCCEEDED(env->CreateWebResourceResponse(stm, 200, L"OK", hdr.c_str(), &resp)) && resp) {
+        args->put_Response(resp);
+        resp->Release();
+    }
+    stm->Release();
+}
+
 void App::OnWebResource(int id, ICoreWebView2WebResourceRequestedEventArgs* args) {
     if (!args || !shields_ready_) return;
     Tab* t = FindTab(id);
@@ -24946,7 +25077,12 @@ void App::OnWebResource(int id, ICoreWebView2WebResourceRequestedEventArgs* args
         return;
     }
     if (dec.kind == 1) { // Block
-        BlockRequest(args);
+        // On YouTube pages, answer blocked ad/tracking subresources with an empty 200 so the
+        // player's ad module finishes immediately instead of stalling on network errors.
+        std::wstring page_host = SiteKeyOfUrl(t->url);
+        bool yt_page = page_host == L"youtube.com" || (page_host.size() > 12 && page_host.compare(page_host.size() - 12, 12, L".youtube.com") == 0);
+        if (yt_page && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) ServeEmptyOk(env_, args, ctx);
+        else BlockRequest(args);
         blocked_++;
         t->tab_blocked++;
         ScheduleState();
