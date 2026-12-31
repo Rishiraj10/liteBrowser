@@ -5212,6 +5212,90 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
   }
 })();)LBAD";
 
+// YouTube SABR playback fix. When YouTube answers the first playback (SABR) request
+// with a tiny policy-only reply (UMP NEXT_REQUEST_POLICY part, type 35, carrying a
+// multi-second backoff), the web player sits on a spinner for the whole backoff
+// before sending its follow-up request with the updated SABR context - which is
+// what actually gets the video data. Real Chrome's player sends that follow-up
+// immediately, so startup is fast. This wrapper strips NEXT_REQUEST_POLICY parts
+// out of googlevideo UMP responses so the player sends its follow-up right away.
+const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
+  'use strict';
+  if (window.__lbSabrPolicyFix) return;
+  try {
+    var host = (location.hostname || '').toLowerCase();
+    if (!/(^|\.)youtube\.com$/.test(host)) return;
+    var orig = window.fetch;
+    if (typeof orig !== 'function' || typeof TransformStream !== 'function') return;
+    window.__lbSabrPolicyFix = true;
+    function isSabr(u) {
+      return typeof u === 'string' && /^https:\/\/[^\/]*\.googlevideo\.com\/videoplayback/.test(u);
+    }
+    function rv(buf, pos) {
+      var r = 0, s = 0, i = pos;
+      while (i < buf.length) {
+        var b = buf[i++];
+        r += (b & 0x7f) * Math.pow(2, s);
+        if (!(b & 0x80)) return [r, i];
+        s += 7;
+        if (s > 49) return null;
+      }
+      return null;
+    }
+    function concat(a, b) {
+      if (!a.length) return b;
+      var r = new Uint8Array(a.length + b.length);
+      r.set(a, 0); r.set(b, a.length);
+      return r;
+    }
+    window.fetch = function (input, init) {
+      var url = '';
+      try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
+      var p = orig.apply(this, arguments);
+      if (!isSabr(url)) return p;
+      return p.then(function (resp) {
+        try {
+          var ct = resp.headers.get('content-type') || '';
+          if (ct.indexOf('vnd.yt-ump') === -1 || resp.headers.get('content-encoding') || !resp.body) return resp;
+          var reader = resp.body.getReader();
+          var pending = new Uint8Array(0);
+          var ts = new TransformStream({
+            transform: function (chunk, ctrl) {
+              var data = concat(pending, chunk);
+              var pos = 0, parts = [], total = 0;
+              for (;;) {
+                var t = rv(data, pos); if (!t) break;
+                var sz = rv(data, t[1]); if (!sz) break;
+                var end = sz[1] + sz[0];
+                if (end > data.length) break;
+                if (t[0] !== 35) { var pp = data.subarray(pos, end); parts.push(pp); total += pp.length; }
+                pos = end;
+              }
+              pending = data.slice(pos);
+              if (total) {
+                var out = new Uint8Array(total), o = 0;
+                for (var k = 0; k < parts.length; k++) { out.set(parts[k], o); o += parts[k].length; }
+                ctrl.enqueue(out);
+              }
+            },
+            flush: function (ctrl) { if (pending.length) ctrl.enqueue(pending); }
+          });
+          var writer = ts.writable.getWriter();
+          (function pump() {
+            reader.read().then(function (r) {
+              if (r.done) { writer.close(); return; }
+              writer.write(r.value).then(pump, function () {});
+            }, function (e) { try { writer.abort(e); } catch (_) {} });
+          })();
+          var h = new Headers(resp.headers);
+          try { h.delete('content-length'); } catch (e) {}
+          return new Response(ts.readable, { status: resp.status, statusText: resp.statusText, headers: h });
+        } catch (e) { return resp; }
+      });
+    };
+  } catch (e) {}
+})();)LBSABR";
+
 const wchar_t* kAdblockFlagOn = L"window.__lbAdblockEnabled = true;";
 const wchar_t* kAdblockFlagOff = L"window.__lbAdblockEnabled = false;";
 const wchar_t* kAdblockEnableJs = L"window.__lbAdblockSet && window.__lbAdblockSet(true);";
@@ -22992,11 +23076,8 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         wv->AddScriptToExecuteOnDocumentCreated(src.c_str(), h);
         h->Release();
     };
-    {
-        std::wstring ad = blocker_.enabled() ? kAdblockFlagOn : kAdblockFlagOff;
-        ad += kAdblockJs;
-        add_script(ad);
-    }
+    add_script(kSabrPolicyJs);
+    
     add_script(injected::kPageToolsJs);
     if (!t->is_little) add_script(injected::kCwsButtonJs);
     InstallTabExtensions(t);
