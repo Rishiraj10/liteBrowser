@@ -122,8 +122,6 @@ const int kTimerPeekReveal = 29;               // Peek link preview: show the ca
 const int kTimerPeekAnim = 31;                 // Peek link preview: popup scale/fade-in animation tick
 const int kTimerRestoreFocus = 32;             // window restored from minimize: retry handing keyboard focus to the page / Peek
 const int kTimerPeekHist = 33;                 // Peek preview: re-read Back/Forward once the fresh page's history has been reset
-const int kTimerYtNav = 34;                   // YouTube identity reset: navigate after the cookie delete had time to run
-const int kTimerYtClean = 35;                 // YouTube identity reset: keep the flagged __Secure-YNID cleared while a YouTube tab is open
 const int kHotkeyIdBase = 0xB300;               // RegisterHotKey ids: kHotkeyIdBase + index into kShortcutDefaults
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
@@ -4890,7 +4888,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     } catch (e) {}
   }
   var cssGeneric = 'ins.adsbygoogle,.adsbygoogle,[id^="google_ads_iframe"],[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],iframe[src*="amazon-adsystem.com"],iframe[src*="googletagmanager.com"],[data-ad],[data-ad-slot],[data-ad-unit],[aria-label="Advertisement"],[id^="ad-banner"],[id^="ad-wrapper"],[class^="ad-banner"],[class*="ad-banner"],[class^="ad-wrapper"],[class*="sponsored-ad"],[id^="taboola-"],[class^="trc_related_container"],.adsbox,.advertisement,[id^="adngin-"]{display:none !important}';
-  var cssYT = '#masthead-ad,#player-ads,#panels-full-bleed-header,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-statement-banner-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-video-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-search-pyv-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-video-masthead-ad-v3-renderer,ytd-sticky-header-ad-renderer,ytd-mealbar-promo-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ytd-display-ad-renderer),ytd-rich-item-renderer:has(ytd-promoted-sparkles-web-renderer),ytd-rich-item-renderer:has(ytd-promoted-video-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-banner-promo-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-brand-video-singleton-renderer),ytd-rich-section-renderer:has(ytd-primetime-promo-renderer),ytd-rich-section-renderer:has(ytd-mealbar-promo-renderer),ytd-rich-section-renderer:has(ytd-sticky-header-ad-renderer),ytd-reel-item-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-watch-next-secondary-results-renderer ytd-ad-slot-renderer,ytd-watch-next-secondary-results-renderer ytd-display-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-promoted-sparkles-web-renderer,ytd-watch-next-secondary-results-renderer ytd-action-companion-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-companion-slot-renderer,#related ytd-action-companion-ad-renderer,.ytp-ad-module,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-image-overlay,.ytp-ad-text-overlay,.ytp-ad-overlay-slot,.ytp-ad-overlay-container,.ytp-ad-progress-list,.ytp-ad-persistent-progress-bar-container,.ytp-ad-survey,.ytp-ad-duration-remaining,.video-ads,snackbar-view-model:has(a[href*="support.google.com/youtube/answer/3037019"]),ytd-enforcement-message-view-model,yt-enforcement-message-view-model,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),tp-yt-paper-dialog:has(yt-enforcement-message-view-model),ytd-popup-container:has(ytd-enforcement-message-view-model),ytd-popup-container:has(yt-enforcement-message-view-model),ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer,ytmusic-carousel-shelf-renderer:has(ytmusic-display-ad-renderer){display:none !important}';
+  var cssYT = '#masthead-ad,#player-ads,#panels-full-bleed-header,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-statement-banner-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-promoted-video-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-search-pyv-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-video-masthead-ad-v3-renderer,ytd-sticky-header-ad-renderer,ytd-mealbar-promo-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ytd-display-ad-renderer),ytd-rich-item-renderer:has(ytd-promoted-sparkles-web-renderer),ytd-rich-item-renderer:has(ytd-promoted-video-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-banner-promo-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-brand-video-singleton-renderer),ytd-rich-section-renderer:has(ytd-primetime-promo-renderer),ytd-rich-section-renderer:has(ytd-mealbar-promo-renderer),ytd-rich-section-renderer:has(ytd-sticky-header-ad-renderer),ytd-reel-item-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-watch-next-secondary-results-renderer ytd-ad-slot-renderer,ytd-watch-next-secondary-results-renderer ytd-display-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-promoted-sparkles-web-renderer,ytd-watch-next-secondary-results-renderer ytd-action-companion-ad-renderer,ytd-watch-next-secondary-results-renderer ytd-companion-slot-renderer,#related ytd-action-companion-ad-renderer,.ytp-ad-module,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-image-overlay,.ytp-ad-text-overlay,.ytp-ad-overlay-slot,.ytp-ad-overlay-container,.ytp-ad-progress-list,.ytp-ad-persistent-progress-bar-container,.ytp-ad-survey,.ytp-ad-duration-remaining,.video-ads,ytd-enforcement-message-view-model,tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),ytd-popup-container:has(ytd-enforcement-message-view-model),ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer,ytmusic-carousel-shelf-renderer:has(ytmusic-display-ad-renderer){display:none !important}';
   var style = document.createElement('style');
   style.id = '__lb_adblock_style';
   style.textContent = cssGeneric + (isYT ? cssYT : '');
@@ -4948,108 +4946,43 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     } catch (e) {}
   }
 
-  // YouTube's anti-adblock enforcement prompt ('Experiencing interruptions?' toast / LOCKED_MODAL
-  // 'Ad blockers violate YouTube's Terms of Service') fires randomly on some sessions. Its
-  // handler (pendingEnforcementPromo -> cPN) opens the prompt and then pauses the player, which
-  // leaves the video stuck at 0:00 or paused mid-load even when the buffer is full. The prompt
-  // nodes are hidden/removed by CSS + sweep(); here we:
-  //  1. ignore page-initiated pause() calls on the video when the user did not just ask for one
-  //     (ads, navigation, hidden tab and ended videos are still allowed to pause);
-  //  2. remember real user pauses so the watchdog below respects them;
-  //  3. resume via the player API if the player still ends up paused/stuck without user intent
-  //     once media data is available.
-  // NOTE: never strip enforcementMessageViewModel from player responses - YouTube stamps the
-  // player response and shows error 282054944 (then skips the playlist) when it is missing.
-  var lbLastInput = 0, lbUserPaused = false, lbResumeAt = 0, lbEnfAt = 0, lbStallSince = 0, lbStallTries = 0, lbStallId = '';
-  function lbHasEnf(o) {
-    try {
-      if (!o || typeof o !== 'object') return false;
-      if (o.auxiliaryUi && o.auxiliaryUi.messageRenderers && (o.auxiliaryUi.messageRenderers.enforcementMessageViewModel || o.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel)) return true;
-      if (o.overlay && o.overlay.enforcementMessageViewModel) return true;
-      if (o.response && lbHasEnf(o.response)) return true;
-      if (o.playerResponse && lbHasEnf(o.playerResponse)) return true;
-    } catch (e) {}
-    return false;
-  }
-  function lbAdShowing() {
-    var pl = q('#movie_player, .html5-video-player');
-    if (!pl) return false;
-    try { return pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting') || !!q('.ytp-ad-player-overlay-layout', pl); } catch (e) { return false; }
-  }
+  // YouTube's anti-adblock popup handler (pendingEnforcementPromo -> cPN) opens a LOCKED_MODAL
+  // and then calls playerManager.pause() ~4-5 s after load, before any video data has arrived
+  // (currentTime 0, readyState 0). The popup itself is hidden by the CSS above (and removed by
+  // sweep()), but that pause left the player at 0:00 forever even after 27 s of buffer arrived.
+  // Ignore page-initiated pauses of a video that has never started playing unless the user has
+  // interacted in the last 1.5 s (player controls, click-to-play, space/k keys still pause).
   if (isYTMain) {
     try {
-      ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'wheel'].forEach(function (n) {
+      var lbLastInput = 0;
+      ['pointerdown', 'mousedown', 'touchstart', 'keydown'].forEach(function (n) {
         window.addEventListener(n, function () { lbLastInput = Date.now(); }, true);
       });
-      window.addEventListener('popstate', function () { lbLastInput = Date.now(); }, true);
-      document.addEventListener('yt-navigate-start', function () { lbLastInput = Date.now(); }, true);
-      document.addEventListener('play', function (e) {
-        try { var t = e.target; if (t && t.tagName === 'VIDEO') lbUserPaused = false; } catch (x) {}
-      }, true);
       document.addEventListener('playing', function (e) {
-        try { var t = e.target; if (t && t.tagName === 'VIDEO') lbUserPaused = false; } catch (x) {}
+        try { var t = e.target; if (t && t.tagName === 'VIDEO') t.__lbPlayed = true; } catch (x) {}
       }, true);
-      document.addEventListener('pause', function (e) {
-        try {
-          var t = e.target;
-          if (t && t.tagName === 'VIDEO' && !document.hidden && (Date.now() - lbLastInput) < 1500) lbUserPaused = true;
-        } catch (x) {}
-      }, true);
+      var lbReset = function (e) {
+        try { var t = e.target; if (t && t.tagName === 'VIDEO') t.__lbPlayed = false; } catch (x) {}
+      };
+      document.addEventListener('emptied', lbReset, true);
+      document.addEventListener('loadstart', lbReset, true);
       var lbOrigPause = HTMLMediaElement.prototype.pause;
       HTMLMediaElement.prototype.pause = function () {
         try {
-          if (on && this && this.tagName === 'VIDEO' && !document.hidden && !this.ended) {
+          if (on && this && this.tagName === 'VIDEO' && !document.hidden) {
             var lp = location.pathname || '';
             if (lp.indexOf('/watch') === 0 || lp.indexOf('/embed') === 0 || lp.indexOf('/shorts') === 0 || host === 'youtube.com' || host === 'www.youtube.com') {
-              if (!lbAdShowing() && (Date.now() - lbLastInput) > 1500 && !lbUserPaused && (Date.now() - lbEnfAt) < 12000) return;
+              if (!this.__lbPlayed && this.currentTime < 0.25 && !this.ended && (Date.now() - lbLastInput) > 1500) {
+                var pl = q('#movie_player');
+                var adNow = false;
+                try { adNow = !!pl && (pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting')); } catch (x) {}
+                if (!adNow) return;
+              }
             }
           }
         } catch (x) {}
         return lbOrigPause.apply(this, arguments);
       };
-      if (!window.__lbResumeTimer) {
-        window.__lbResumeTimer = setInterval(function () {
-          try {
-            if (!on || !isYTMain || document.hidden || lbUserPaused || lbAdShowing()) return;
-            var lp = location.pathname || '';
-            if (lp.indexOf('/watch') !== 0 && lp.indexOf('/embed') !== 0 && lp.indexOf('/shorts') !== 0) return;
-            var pl = q('#movie_player'); if (!pl) return;
-            var v = q('video.html5-main-video', pl) || q('video', pl);
-            if (!v || v.ended || v.error) { lbStallSince = 0; return; }
-            var ps = -1;
-            try { ps = (typeof pl.getPlayerState === 'function') ? pl.getPlayerState() : -1; } catch (x) {}
-            // YouTube's anti-adblock holdback can reject SABR media requests so the video sits
-            // on a spinner at 0:00 with no data, sometimes for good. Re-issue the load (same as
-            // clicking the video again) after 6 s of no progress, at most twice per video.
-            var vid = '';
-            try { vid = (pl.getVideoData ? (pl.getVideoData().video_id || '') : ''); } catch (x) {}
-            if (vid !== lbStallId) { lbStallId = vid; lbStallSince = 0; lbStallTries = 0; }
-            var noData = v.currentTime < 0.05 && v.readyState < 2 && (v.paused || ps === 3 || ps === 1 || ps === 5);
-            if (!noData) {
-              lbStallSince = 0;
-              if (v.currentTime > 0.5) lbStallTries = 0;
-            } else if (!lbStallSince) {
-              lbStallSince = Date.now();
-            } else if ((Date.now() - lbStallSince) > 12000 && lbStallTries < 2 && (Date.now() - lbLastInput) > 2500 && vid) {
-              lbStallTries++;
-              lbStallSince = Date.now();
-              try { if (typeof pl.loadVideoById === 'function') pl.loadVideoById(vid); } catch (x) {}
-              return;
-            }
-            if ((Date.now() - lbEnfAt) > 12000) return;
-            var stuck = v.paused || (ps === 3 && v.readyState >= 2 && v.currentTime < 0.05);
-            if (!stuck) return;
-            var bh = 0;
-            try { if (typeof pl.getStatsForNerds === 'function') bh = parseFloat(pl.getStatsForNerds().buffer_health_seconds) || 0; } catch (x) {}
-            if (v.readyState < 2 && !(bh > 0.5)) return;
-            if ((Date.now() - lbLastInput) < 1500) return;
-            if (Date.now() - lbResumeAt < 1200) return;
-            lbResumeAt = Date.now();
-            try { if (typeof pl.playVideo === 'function') pl.playVideo(); } catch (x) {}
-            try { if (v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); } } catch (x) {}
-          } catch (x) {}
-        }, 700);
-      }
     } catch (e) {}
   }
 
@@ -5114,7 +5047,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         var hasVisibleDlg = false;
         for (var j = 0; j < openDlgs.length; j++) {
           var r = openDlgs[j].getBoundingClientRect();
-          if (r.width > 0 && r.height > 0 && !openDlgs[j].querySelector('ytd-enforcement-message-view-model,yt-enforcement-message-view-model')) {
+          if (r.width > 0 && r.height > 0 && !openDlgs[j].querySelector('ytd-enforcement-message-view-model')) {
             hasVisibleDlg = true;
             break;
           }
@@ -5133,7 +5066,7 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
       var ads = document.querySelectorAll('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-search-pyv-renderer,ytd-statement-banner-renderer,ytd-banner-promo-renderer,ytd-banner-promo-renderer-background,ytd-video-masthead-ad-v3-renderer,ytd-video-masthead-ad-advertiser-info-renderer,ytd-brand-video-shelf-renderer,ytd-brand-video-singleton-renderer,ytd-primetime-promo-renderer,ytd-sticky-header-ad-renderer,ytd-player-legacy-desktop-watch-ads-renderer,ytd-action-companion-ad-renderer,ytd-companion-slot-renderer,ytd-mealbar-promo-renderer,ytd-enforcement-message-view-model,ytmusic-display-ad-renderer,ytmusic-statement-banner-renderer,ytmusic-mealbar-promo-renderer,ytmusic-banner-promo-renderer');
       for (var i = 0; i < ads.length; i++) {
         var a = ads[i];
-        if (a.tagName.indexOf('ENFORCEMENT') !== -1) {
+        if (a.tagName === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL') {
           try {
             var dlg = a.closest('tp-yt-paper-dialog');
             var wasVisible = false;
@@ -5161,30 +5094,6 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         try {
           var wrap = a.closest('ytd-rich-item-renderer,ytd-reel-item-renderer,ytd-reel-video-renderer,ytd-rich-section-renderer');
           if (wrap) hideEl(wrap);
-        } catch (e) {}
-      }
-      var prompts = document.querySelectorAll('snackbar-view-model,yt-enforcement-message-view-model,ytd-enforcement-message-view-model,ytd-snackbar,yt-snackbar,tp-yt-paper-toast');
-      for (var pi = 0; pi < prompts.length; pi++) {
-        var pe = prompts[pi];
-        var ptxt = '';
-        try { ptxt = (pe.innerText || pe.textContent || ''); } catch (e) {}
-        var ptag = pe.tagName || '';
-        var isEnf = ptag.indexOf('ENFORCEMENT') !== -1 || /Experiencing interruptions|Ad blockers|Find out why|ads are (blocked|not allowed)/i.test(ptxt);
-        if (!isEnf) continue;
-        lbEnfAt = Date.now();
-        try {
-          var pd = pe.closest('tp-yt-paper-dialog');
-          if (pd) { if (typeof pd.close === 'function') { try { pd.close(); } catch (e) {} } hideEl(pd); pd.remove(); }
-        } catch (e) {}
-        hideEl(pe);
-        try { pe.remove(); } catch (e) {}
-        unlockScroll();
-        try {
-          var pm = q('#movie_player');
-          if (pm && !playerAdShowing() && !lbUserPaused && typeof pm.playVideo === 'function') {
-            var pmv = q('video.html5-main-video', pm) || q('video', pm);
-            if (pmv && pmv.paused && !pmv.ended && pmv.readyState >= 2) pm.playVideo();
-          }
         } catch (e) {}
       }
       unlockScroll();
@@ -5290,7 +5199,6 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
     JSON.parse = function (text, reviver) {
       var r = origParse.apply(this, arguments);
       if (on && r && typeof r === 'object') {
-        if (lbHasEnf(r)) lbEnfAt = Date.now();
         var had = hasRealAds(r);
         prune(r, 0);
         if (had) report(1);
@@ -5312,7 +5220,6 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
             if (ct.indexOf('json') === -1) return res;
             return res.clone().text().then(function (txt) {
               if (!on) return res;
-              if (txt.indexOf('enforcementMessageViewModel') !== -1) lbEnfAt = Date.now();
               if (txt.indexOf('adPlacements') === -1 && txt.indexOf('playerAds') === -1 && txt.indexOf('adSlots') === -1 && txt.indexOf('adBreakHeartbeatParams') === -1) return res;
               try {
                 var j = origParse(txt);
@@ -5346,7 +5253,6 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
           if (xhr.readyState !== 4 || !on) return;
           try {
             var t = (xhr.responseType === '' || xhr.responseType === 'text') ? xhr.responseText : '';
-            if (t && t.indexOf('enforcementMessageViewModel') !== -1) lbEnfAt = Date.now();
             if (!t || (t.indexOf('adPlacements') === -1 && t.indexOf('playerAds') === -1 && t.indexOf('adSlots') === -1 && t.indexOf('adBreakHeartbeatParams') === -1)) return;
             var j = origParse(t);
             var had = hasRealAds(j);
@@ -5372,7 +5278,6 @@ const wchar_t* kAdblockJs = LR"LBAD((function () {
         get: function () { return val; },
         set: function (v) {
           if (on && v && typeof v === 'object') {
-            if (lbHasEnf(v)) lbEnfAt = Date.now();
             var had = hasRealAds(v);
             prune(v, 0);
             if (had) report(1);
@@ -5468,55 +5373,12 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
       for (k = 0; k < res.length; k++) { outb.set(res[k], o); o += res[k].length; }
       return outb;
     }
-    function bodyReusable(init) {
-      try {
-        var b = init && init.body;
-        if (!b) return true;
-        if (typeof b === 'string') return true;
-        if (typeof ArrayBuffer !== 'undefined' && (b instanceof ArrayBuffer || ArrayBuffer.isView(b))) return true;
-        if (typeof Blob !== 'undefined' && b instanceof Blob) return true;
-        if (typeof URLSearchParams !== 'undefined' && b instanceof URLSearchParams) return true;
-        if (typeof FormData !== 'undefined' && b instanceof FormData) return true;
-        return false;
-      } catch (e) { return false; }
-    }
-    // YouTube answers flagged sessions with part 67 (the 'Experiencing interruptions?' toast)
-    // and then rejects the follow-up SABR media requests (403 / network error) for several
-    // seconds. The player waits its own long backoff before retrying, and on some sessions
-    // keeps failing, leaving the video on a spinner at 0:00. Retry the request ourselves with
-    // short delays until YouTube lets it through (abort and non-reusable bodies excepted).
-    function fetchSabrRetry(input, init) {
-      var self = this, t0 = Date.now(), delay = 200;
-      function attempt() {
-        if (init && init.signal && init.signal.aborted) {
-          return orig.call(self, input, init);
-        }
-        var pr;
-        try { pr = orig.call(self, input, init); }
-        catch (e) { pr = Promise.reject(e); }
-        return pr.then(function (resp) {
-          if (resp && resp.ok) return resp;
-          if ((Date.now() - t0) > 25000 || !bodyReusable(init)) return resp;
-          return new Promise(function (res) { setTimeout(res, delay); }).then(function () {
-            delay = Math.min(800, Math.round(delay * 1.5));
-            return attempt();
-          });
-        }, function (err) {
-          if ((Date.now() - t0) > 25000 || !bodyReusable(init)) throw err;
-          if (init && init.signal && init.signal.aborted) throw err;
-          return new Promise(function (res) { setTimeout(res, delay); }).then(function () {
-            delay = Math.min(800, Math.round(delay * 1.5));
-            return attempt();
-          });
-        });
-      }
-      return attempt();
-    }
     window.fetch = function (input, init) {
       var url = '';
       try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
-      if (!isSabr(url)) return orig.apply(this, arguments);
-      return fetchSabrRetry.call(this, input, init).then(function (resp) {
+      var p = orig.apply(this, arguments);
+      if (!isSabr(url)) return p;
+      return p.then(function (resp) {
         try {
           var ct = resp.headers.get('content-type') || '';
           if (ct.indexOf('vnd.yt-ump') === -1 || resp.headers.get('content-encoding') || !resp.body) return resp;
@@ -5541,7 +5403,6 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
               if (has57) seen57 = true;
               var keep = [];
               for (var i = 0; i < parts.length; i++) {
-                if (parts[i][2] === 67) continue;
                 if (parts[i][2] === 35) {
                   if (has57 || seen57) continue;
                   var shr = shrink35(data.subarray(parts[i][0], parts[i][1]));
@@ -5575,92 +5436,6 @@ const wchar_t* kSabrPolicyJs = LR"LBSABR((function () {
     };
   } catch (e) {}
 })();)LBSABR";
-
-// YouTube keeps a flagged visitor identity in the page for the whole watch session, so moving to
-// the next video inside the same page (click on a recommendation/playlist item, Next, autoplay,
-// radio) stalls for several seconds even when the identity cookie has already been cleared.
-// For a watch-to-watch change on YouTube, skip the in-page router and load the target watch URL
-// as a fresh document instead. Blake's identity reset then gives that page a fresh visitor, so
-// every video starts in about two seconds. Modifier clicks (new tab/window) are left alone.
-const wchar_t* kYtFullNavJs = LR"LBNAV((function () {
-  'use strict';
-  try {
-    var host = (location.hostname || '').toLowerCase();
-    if (!/(^|\.)youtube\.com$/.test(host)) return;
-    if (window.top !== window) return;
-    if (window.__lbYtFullNav) return;
-    window.__lbYtFullNav = true;
-    var bootT = Date.now();
-    function vid(u) {
-      try {
-        var x = new URL(u, location.href);
-        if (!/(^|\.)youtube\.com$/.test(x.hostname)) return '';
-        return x.searchParams.get('v') || '';
-      } catch (e) { return ''; }
-    }
-    // Ask the app to open the URL through its YouTube identity reset (delete __Secure-YNID, then
-    // navigate), so the new document cannot race a freshly re-issued flagged cookie.
-    function nav(u) {
-      try {
-        var abs = new URL(u, location.href).href;
-        if (!/^https:\/\/(www\.|m\.|music\.)?youtube\.com\/watch\b/.test(abs)) return false;
-        if (window.chrome && chrome.webview && chrome.webview.postMessage) {
-          chrome.webview.postMessage('lbwatch ' + abs);
-          return true;
-        }
-      } catch (e) {}
-      return false;
-    }
-    function go(u) {
-      try {
-        var abs = new URL(u, location.origin).href;
-        if (!/\/watch\b/.test(abs)) return false;
-        if (!vid(abs) || vid(abs) === vid(location.href)) return false;
-        if (!nav(abs)) location.href = abs;
-        return true;
-      } catch (e) { return false; }
-    }
-    document.addEventListener('click', function (e) {
-      try {
-        if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-        if (!a) return;
-        if (a.target && a.target !== '' && a.target !== '_self') return;
-        var href = a.href || '';
-        var cur = vid(location.href);
-        var next = vid(href);
-        if (!cur || !next || next === cur) return;
-        if (!/\/watch\b/.test(href)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (!nav(href)) location.href = href;
-      } catch (err) {}
-    }, true);
-    var knownVid = vid(location.href);
-    function checkNav(before) {
-      var t0 = Date.now();
-      var iv = setInterval(function () {
-        var now = vid(location.href);
-        if (now && now !== before) { clearInterval(iv); if (!nav(location.href)) location.reload(); return; }
-        if (Date.now() - t0 > 1500) clearInterval(iv);
-      }, 25);
-    }
-    window.addEventListener('yt-navigate-start', function () {
-      try {
-        var before = vid(location.href);
-        if (!before || !knownVid || Date.now() < bootT + 1200) return;
-        checkNav(before);
-      } catch (err) {}
-    }, true);
-    window.addEventListener('yt-navigate-finish', function () {
-      try {
-        if (!knownVid || Date.now() < bootT + 1200) return;
-        var now = vid(location.href);
-        if (now && now !== knownVid) { if (!nav(location.href)) location.reload(); }
-      } catch (err) {}
-    }, true);
-  } catch (e) {}
-})();)LBNAV";
 
 const wchar_t* kAdblockFlagOn = L"window.__lbAdblockEnabled = true;";
 const wchar_t* kAdblockFlagOff = L"window.__lbAdblockEnabled = false;";
@@ -5724,10 +5499,6 @@ struct Tab {
     std::wstring peek_mod_script_js;   // body currently registered (or being registered) for the Peek modifier; empty = none
     std::wstring peek_mod_applied;     // last Peek modifier pushed to the live document (skip identical resends)
     std::map<std::wstring, std::chrono::steady_clock::time_point> https_rewrites; // HTTPS upgrade loop guard
-    // YouTube identity reset: pending Blake-initiated navigation, issued from a short timer
-    // once the __Secure-YNID cookie delete has gone out.
-    bool yt_nav_pending = false;
-    std::wstring yt_nav_url;
 };
 
 struct LittleSavedItem {
@@ -7338,11 +7109,6 @@ public:
     // Browser-wide Chrome identity (UA string + UA client hints) applied by CDP to every controller.
     void ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler* done);
     void OnTabIdentityReady(int tab_id, const std::wstring& url);
-    // YouTube anti-adblock holdback: drops the flagged __Secure-YNID cookie before a YouTube load.
-    void ResetYouTubeYnid(ICoreWebView2* wv);
-    void NavigateWithYtReset(Tab* t, const std::wstring& url);
-    void ReissueYtNavs();
-    void CleanYouTubeYnids();
     // Chrome Web Store / native WebView2 browser extensions
     struct ExtInstallJob {
         HWND hwnd = nullptr;
@@ -7773,77 +7539,6 @@ void App::ApplyChromeIdentity(ICoreWebView2* wv, ICoreWebView2CallDevToolsProtoc
     std::wstring ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + L".0.0.0 Safari/537.36";
     std::wstring p = L"{\"userAgent\":\"" + ua + L"\"}";
     wv->CallDevToolsProtocolMethod(L"Emulation.setUserAgentOverride", p.c_str(), done);
-}
-
-// True for http(s) pages on youtube.com or any subdomain.
-static bool IsYouTubePageUrl(const std::wstring& url) {
-    std::wstring h = lb::ToLowerAscii(url);
-    if (h.rfind(L"https://", 0) != 0 && h.rfind(L"http://", 0) != 0) return false;
-    size_t s = h.find(L"://") + 3;
-    size_t e = h.find_first_of(L"/?#", s);
-    std::wstring host = h.substr(s, e == std::wstring::npos ? std::wstring::npos : e - s);
-    return host == L"youtube.com" || (host.size() > 12 && host.compare(host.size() - 12, 12, L".youtube.com") == 0);
-}
-
-
-// YouTube ties its anti-adblock holdback to the __Secure-YNID identity cookie: once that
-// identity is flagged, the player gets policy-only replies and stalls 5-10 s or more before the
-// video starts. Dropping the cookie before a YouTube page request makes YouTube issue a fresh,
-// unflagged identity for the visit, so playback starts in about a second. Sign-in, preferences
-// and visitor cookies are left alone.
-void App::ResetYouTubeYnid(ICoreWebView2* wv) {
-    if (!wv) return;
-    static const wchar_t* kDel[] = {
-        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/"})",
-        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/","partitionKey":{"topLevelSite":"https://youtube.com","hasCrossSiteAncestor":false}})",
-        LR"({"name":"__Secure-YNID","domain":".youtube.com","path":"/","partitionKey":{"topLevelSite":"https://google.com","hasCrossSiteAncestor":true}})",
-    };
-    for (const wchar_t* p : kDel) wv->CallDevToolsProtocolMethod(L"Network.deleteCookies", p, nullptr);
-}
-
-// Navigation started by Blake itself (address bar, new tab, bookmark, restored tab): for a
-// YouTube URL, delete the identity cookie first and navigate a few ms later, once the delete
-// went out. No navigation is ever cancelled, so page loading cannot get stuck.
-void App::NavigateWithYtReset(Tab* t, const std::wstring& url) {
-    if (!t || !t->webview || url.empty()) return;
-    if (IsYouTubePageUrl(url)) {
-        ResetYouTubeYnid(t->webview);
-        t->yt_nav_pending = true;
-        t->yt_nav_url = url;
-        if (hwnd_) { SetTimer(hwnd_, kTimerYtNav, 55, nullptr); return; }
-    }
-    t->webview->Navigate(url.c_str());
-}
-
-// Timer tick: re-issue the Blake-initiated YouTube navigations that waited for the cookie delete.
-void App::ReissueYtNavs() {
-    for (auto& up : tabs_) {
-        Tab* t = up.get();
-        if (!t || !t->yt_nav_pending || !t->webview) continue;
-        t->yt_nav_pending = false;
-        std::wstring u = t->yt_nav_url;
-        if (!u.empty()) {
-            // Delete again right before navigating: the page may have re-issued its identity
-            // cookie during the short wait, and that copy would otherwise ride along.
-            ResetYouTubeYnid(t->webview);
-            t->webview->Navigate(u.c_str());
-        }
-    }
-}
-
-// Timer tick while a YouTube tab is open: YouTube flags its identity cookie during playback and
-// then reuses it for the next video, which is what stalls SPA/next-video loads. Keep deleting it
-// so every player request starts as a fresh, unflagged visit. Only the identity cookie is
-// touched; sign-in, preferences and visitor cookies stay.
-void App::CleanYouTubeYnids() {
-    bool any = false;
-    for (auto& up : tabs_) {
-        Tab* t = up.get();
-        if (!t || !t->webview || !IsYouTubePageUrl(t->url)) continue;
-        ResetYouTubeYnid(t->webview);
-        any = true;
-    }
-    if (!any && hwnd_) KillTimer(hwnd_, kTimerYtClean);
 }
 
 // Fires when the identity override has been installed on a new tab's controller, then starts the
@@ -23386,7 +23081,7 @@ void App::OnTabIdentityReady(int tab_id, const std::wstring& url) {
     if (shutting_down_) return;
     Tab* t = FindTab(tab_id);
     if (!t || !t->webview) return;
-    NavigateWithYtReset(t, url);
+    t->webview->Navigate(url.c_str());
 }
 
 void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
@@ -23523,7 +23218,6 @@ void App::OnTabController(int id, HRESULT hr, ICoreWebView2Controller* c) {
         h->Release();
     };
     add_script(kSabrPolicyJs);
-    add_script(kYtFullNavJs);
     {
         std::wstring ad = blocker_.enabled() ? kAdblockFlagOn : kAdblockFlagOff;
         ad += kAdblockJs;
@@ -23886,7 +23580,7 @@ void App::NavigateTab(Tab* t, const std::wstring& url) {
         t->pending_url = url;
         return;
     }
-    NavigateWithYtReset(t, url);
+    t->webview->Navigate(url.c_str());
 }
 
 void App::NavigateActive(const std::wstring& raw) {
@@ -24793,11 +24487,6 @@ void App::OnNavDone(int id, ICoreWebView2NavigationCompletedEventArgs* args, ICo
             t->is_settings = !t->is_extensions && IsSettingsUrl(url);
             t->is_newtab = !t->is_settings && !t->is_extensions && IsNewTabUrl(url);
             if (!t->is_newtab && !t->is_settings && !t->is_extensions) t->url = url;
-            // Keep YouTube's flagged identity cookie cleared while browsing other sites, so a
-            // link that opens YouTube starts without it.
-            if (url.rfind(L"http", 0) == 0 && !IsYouTubePageUrl(url)) ResetYouTubeYnid(sender);
-            // YouTube is open: keep its identity cookie cleared while it plays so the next video (SPA / autoplay / radio) does not reuse a flagged identity.
-            if (IsYouTubePageUrl(url) && hwnd_) SetTimer(hwnd_, kTimerYtClean, 150, nullptr);
             FreeString(src);
         } else {
             FreeString(src);
@@ -26320,25 +26009,6 @@ void App::OnTabMessage(int id, const std::wstring& raw) {
     std::wstring msg = Trim(raw);
     Tab* t = FindTab(id);
     if (!t || msg.empty()) return;
-    // --- YouTube watch-to-watch full navigation from kYtFullNavJs: "lbwatch <url>" ---
-    if (StartsWithI(msg, L"lbwatch ")) {
-        std::wstring u = Trim(msg.substr(8));
-        if (u.size() < 30 || u.size() > 2048) return;
-        bool bad = false;
-        for (wchar_t ch : u) { if (ch < 0x20) { bad = true; break; } }
-        if (bad) return;
-        std::wstring low = u;
-        for (auto& ch : low) ch = (wchar_t)towlower(ch);
-        static const wchar_t* kOk[] = {
-            L"https://www.youtube.com/watch", L"https://youtube.com/watch",
-            L"https://m.youtube.com/watch", L"https://music.youtube.com/watch",
-        };
-        bool ok = false;
-        for (const wchar_t* pre : kOk) { if (StartsWithI(low, pre)) { ok = true; break; } }
-        if (!ok) return;
-        NavigateWithYtReset(t, u);
-        return;
-    }
     // --- Key-pressed signal from the injected keyping script (never says which key) ---
     if (msg == L"keyping") { OnKeyPing(); return; }
     // --- Peek link preview (lbi::kPeekJs): "peekopen <url> <x> <y>" ---
@@ -28698,15 +28368,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
-            if (wp == kTimerYtNav) {
-                KillTimer(hwnd, kTimerYtNav);
-                if (app) app->ReissueYtNavs();
-                return 0;
-            }
-            if (wp == kTimerYtClean) {
-                if (app) app->CleanYouTubeYnids();
-                return 0;
-            }
             if (wp == kTimerPeekHist) {
                 KillTimer(hwnd, kTimerPeekHist);
                 if (app) {
